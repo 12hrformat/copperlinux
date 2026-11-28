@@ -187,6 +187,12 @@ static void bring_up_network(void) {
     char ifname[IFNAMSIZ] = "";
     int tries;
 
+/* Loopback stays administratively down until userspace raises it. Services
+   that bind 127.0.0.1 (the OpenCode server, local helpers) otherwise fail with
+   EADDRNOTAVAIL on a live session. Do it before looking for a wired NIC: lo is
+   skipped by first_nonloop_iface(), so it cannot be picked by mistake. */
+    link_up("lo");
+
 /* A VMware NIC can appear just after boot; give the bus a moment. */
     for (tries = 0; tries < 20 && !ifname[0]; tries++) {
         const char *found = first_nonloop_iface();

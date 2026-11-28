@@ -39,11 +39,19 @@ case " $cmdline " in
 esac
 /bin/busybox mount -t sysfs sysfs /sys 2>/dev/null
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+# Loopback is not raised by the kernel: local-only services bind 127.0.0.1 and
+# fail with EADDRNOTAVAIL until something says `ip link set lo up`. There is no
+# network manager in the initramfs, so do it here for both init choices.
+/bin/busybox ip link set lo up 2>/dev/null || :
 # FUSE is built in, so devtmpfs normally publishes /dev/fuse; make the node
-# explicitly for kernels that expose it late (major 10, minor 229).
+# explicitly for kernels that expose it late (major 10, minor 229). mknod
+# inherits the init's umask, so a hand-made node can come out 0644 and
+# fusermount's open() then fails with EPERM for the logged-in user. Force the
+# mode devtmpfs would have given it, for both the kernel and fallback cases.
 if [ ! -c /dev/fuse ]; then
     /bin/busybox mknod /dev/fuse c 10 229 2>/dev/null || :
 fi
+/bin/busybox chmod 666 /dev/fuse 2>/dev/null || :
 /bin/busybox mkdir -p /mnt/root /mnt/upper /mnt/merged /run
 
 # Once in a shell there is no display and no ssh, so name the step that broke
@@ -150,6 +158,9 @@ fi
 /bin/busybox mount -t proc proc /mnt/merged/proc 2>/dev/null
 /bin/busybox mount -t sysfs sysfs /mnt/merged/sys 2>/dev/null
 /bin/busybox mount -t devtmpfs devtmpfs /mnt/merged/dev 2>/dev/null
+# Some kernels mount a fresh devtmpfs here rather than reusing the initramfs
+# one; repeat the FUSE mode so AppImages work after switch_root either way.
+[ ! -c /mnt/merged/dev/fuse ] || /bin/busybox chmod 666 /mnt/merged/dev/fuse 2>/dev/null || :
 # devtmpfs gives device nodes, not ptys: without devpts, sudo dies with "unable to
 # allocate pty" and every terminal emulator fails. Mount it on the merged root's
 # /dev and link /dev/ptmx to pts/ptmx in case the legacy node is missing.

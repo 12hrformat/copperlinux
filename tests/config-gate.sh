@@ -232,6 +232,10 @@ echo "config: AppImages can mount themselves"
 has iso/build.sh 'FUSE_FS' "the kernel config enables FUSE_FS"
 has iso/live/init 'mknod /dev/fuse c 10 229' \
     "the live init makes /dev/fuse even if devtmpfs came up late"
+has iso/live/init 'chmod 666 /dev/fuse' \
+    "the fallback /dev/fuse node is writable by the logged-in user"
+has iso/live/init 'chmod 666 /mnt/merged/dev/fuse' \
+    "the merged root's /dev/fuse is writable too"
 has iso/build.sh 'for p in libfuse2t64 libfuse2; do' \
     "the gui stage probes both names of libfuse.so.2"
 has iso/build.sh 'for p in fuse; do' \
@@ -246,6 +250,17 @@ has iso/build.sh 'ln -s ../usr/bin/bash "$TGT/bin/bash"' \
     "the gui stage links /bin/bash for AppRun shebangs"
 has iso/build.sh 'usr/bin/bash bin/bash' \
     "the gui stage asserts the /bin/bash link landed"
+
+echo
+echo "config: loopback is up for local-only services"
+# The kernel leaves lo administratively down. Anything binding 127.0.0.1 then
+# fails with EADDRNOTAVAIL (the OpenCode server did on a live niri session).
+has iso/live/init 'ip link set lo up' \
+    "the live init raises lo before either init takes over"
+has iso/src-init/copper-init.c 'link_up("lo")' \
+    "the busybox init raises lo before looking for a wired NIC"
+has iso/systemd/copper-dhcp 'ip link set dev lo up' \
+    "the systemd path raises lo in its only network helper"
 
 echo
 echo "config: GTK's fallback names themes that exist"

@@ -35,6 +35,11 @@ say() {
 # ARPHRD_ETHER, the wired link layer.
 ether_type=1
 
+# Loopback is down until userspace raises it; local-only services bind
+# 127.0.0.1 and get EADDRNOTAVAIL without it. copper-dhcp is the only network
+# helper on the systemd path, so raise lo before asking sysfs for a wired NIC.
+ip link set dev lo up 2>/dev/null || true
+
 # The link-layer type of an interface, or nothing if sysfs has no answer.
 iface_type() {
     cat "/sys/class/net/$1/type" 2>/dev/null
