@@ -3044,7 +3044,7 @@ build_iso() {
   # read-back below had nothing to find. Generate it from the staged group
   # file first; locked passwords and the group members are all gshadow needs.
   if [ ! -e "$TGT/etc/gshadow" ]; then
-    awk -F: 'NF && $1 !~ /^#/ { printf "%s:*:%s:%s\n", $1, "", $4 }' \
+    awk -F: 'NF && $1 !~ /^#/ { printf "%s:*:%s:%s\n", $1, $4, "" }' \
         "$TGT/etc/group" > "$TGT/etc/gshadow"
   fi
   if [ -e "$TGT/etc/gshadow" ]; then
