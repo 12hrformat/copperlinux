@@ -3040,6 +3040,13 @@ build_iso() {
   # root-only is right. /etc/gshadow is different: root:shadow at 0640, using
   # the shadow group declared in our staged /etc/group.
   chmod 0600 "$TGT/etc/shadow"
+  # None of the staged packages actually ships gshadow on this image, so the
+  # read-back below had nothing to find. Generate it from the staged group
+  # file first; locked passwords and the group members are all gshadow needs.
+  if [ ! -e "$TGT/etc/gshadow" ]; then
+    awk -F: 'NF && $1 !~ /^#/ { printf "%s:*:%s:%s\n", $1, "", $4 }' \
+        "$TGT/etc/group" > "$TGT/etc/gshadow"
+  fi
   if [ -e "$TGT/etc/gshadow" ]; then
     # Root:shadow, 0640: the packaging error reported against the live image
     # was 0000 root:root. Use the staged group's numeric gid: chown on the

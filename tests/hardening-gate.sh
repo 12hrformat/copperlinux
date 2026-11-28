@@ -84,6 +84,8 @@ has iso/starthyprland.sh 'dbus-launch --print-address=1' \
     "hyprland takes the bus address as data"
 has iso/rootfs-overlay/etc/group 'shadow:x:42:' \
     "the shadow group exists for gshadow"
+has iso/build.sh 'if [ ! -e "$TGT/etc/gshadow" ]; then' \
+    "gshadow is generated when no staged package provides it"
 has iso/build.sh 'chmod 0640 "$TGT/etc/gshadow"' \
     "gshadow is pinned to 0640 root:shadow"
 has iso/copper.sh 'cmd_help; exit 1' \
