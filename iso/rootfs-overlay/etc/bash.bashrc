@@ -31,3 +31,9 @@ shopt -s checkwinsize
 # Who and where. The shell runs as the wizard's user; the old literal prompt
 # only showed the machine.
 PS1='\u@\h:\w\$ '
+
+# Non-login interactive shells (kitty, xterm, a terminal in niri) do not read
+# /etc/profile, so set the private executable TMPDIR here too.
+if [ -r /etc/profile.d/copper-tmpdir.sh ]; then
+    . /etc/profile.d/copper-tmpdir.sh
+fi

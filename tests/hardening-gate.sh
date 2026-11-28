@@ -71,6 +71,26 @@ hasnt_any 'SESSIONLOG=${COPPER_SESSIONLOG:-/tmp/' \
 hasnt iso/startxfce.sh 'xorgconf2=${COPPER_XORGCONF_FALLBACK:-/tmp/xorg.conf}' \
     "no fixed fallback xorg.conf path"
 
+# /tmp stays noexec, but runtimes that mmap what they unpack need somewhere
+# executable. Each login gets a private directory under $HOME instead of
+# weakening the shared mount.
+has iso/rootfs-overlay/etc/profile.d/copper-tmpdir.sh \
+    'COPPER_TMP=$HOME/.copper-tmp' \
+    "the executable temp dir is private to the login's home"
+has iso/rootfs-overlay/etc/profile.d/copper-tmpdir.sh \
+    'chmod 700 "$COPPER_TMP"' \
+    "the private temp dir is 0700"
+has iso/rootfs-overlay/etc/profile.d/copper-tmpdir.sh \
+    'export TMPDIR=$COPPER_TMP' \
+    "TMPDIR points runtimes at the private dir"
+has iso/rootfs-overlay/etc/profile.d/copper-tmpdir.sh \
+    '[ -z "${TMPDIR:-}" ]' \
+    "an explicit TMPDIR is respected"
+for f in etc/profile etc/bash.bashrc etc/skel/.zshrc; do
+    has "iso/rootfs-overlay/$f" 'profile.d/copper-tmpdir.sh' \
+        "$(basename "$f") sources the private temp dir snippet"
+done
+
 # Finding 2 (the eval smell) and finding 7's remaining small items.
 hasnt_any 'dbus-launch --sh-syntax' \
     "no launcher evals dbus-launch output" \

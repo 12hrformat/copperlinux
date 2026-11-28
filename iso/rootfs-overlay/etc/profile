@@ -32,3 +32,9 @@ fi
 if [ -n "$PS1" ]; then
     export PS1='\u@\h:\w\$ '
 fi
+
+# Private executable TMPDIR for runtimes that mmap files they unpack. /tmp
+# itself stays nosuid,nodev,noexec.
+if [ -r /etc/profile.d/copper-tmpdir.sh ]; then
+    . /etc/profile.d/copper-tmpdir.sh
+fi

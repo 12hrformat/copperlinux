@@ -26,3 +26,9 @@ setopt hist_ignore_dups share_history
 
 # Who and where, matching the Bash prompt Copper ships.
 PROMPT='%n@%m:%~%# '
+
+# zsh does not read Bash's startup files. Use the same private executable
+# TMPDIR so Bun/OpenTUI behave the same in either shell.
+if [ -r /etc/profile.d/copper-tmpdir.sh ]; then
+    . /etc/profile.d/copper-tmpdir.sh
+fi
