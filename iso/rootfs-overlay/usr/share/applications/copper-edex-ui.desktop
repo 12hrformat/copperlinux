@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=eDEX-UI (Copper)
+Comment=Launch eDEX-UI with the sandbox and Xwayland workarounds Copper needs
+Exec=edex-ui-launch
+TryExec=edex-ui-launch
+Terminal=false
+Categories=Utility;TerminalEmulator;

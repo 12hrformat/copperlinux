@@ -26,6 +26,16 @@
 
 set -u
 
+# Electron/AppImage runtimes unpack native modules into TMPDIR and mmap them
+# PROT_EXEC. /tmp is mounted noexec, so a desktop launch without a login shell
+# leaves those modules unusable; give the session a private exec-capable dir.
+if [ -z "${TMPDIR:-}" ] && [ -n "${HOME:-}" ]; then
+    TMPDIR=$HOME/.copper-tmp
+    mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=$HOME
+    chmod 700 "$TMPDIR" 2>/dev/null || :
+    export TMPDIR
+fi
+
 HYPRLAND=${COPPER_HYPRLAND:-/usr/bin/Hyprland}
 WAYBAR=${COPPER_WAYBAR:-/usr/bin/waybar}
 SKEL=${COPPER_HYPRLAND_SKEL:-/usr/share/copper/hyprland-skel}

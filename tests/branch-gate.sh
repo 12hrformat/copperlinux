@@ -214,6 +214,18 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/ingot-security-gate.sh: ingot destructive-path regressions ---"
+# Same fake-repo model, aimed at shared ownership, traversal, tar modes and JSON.
+if out=$(bash tests/ingot-security-gate.sh 2>&1); then
+    record ingot-security-gate.sh ok "all ingot security checks passed"
+else
+    nfail=$(printf '%s\n' "$out" | grep -c '^  FAIL ' || true)
+    record ingot-security-gate.sh bad "exit $? with $nfail failed assertions"
+    printf '%s\n' "$out" | grep -E '^  FAIL |^    summary' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "--- tests/systemd-gate.sh: the systemd PID-1 swap, structurally ---"
 # Root: chroots into the staged tree so ExecStart resolves as at boot. Runs the
 # real build_systemd with apt/dpkg stubbed; structural, not a boot claim.

@@ -1,0 +1,65 @@
+#!/bin/sh
+# edex-ui-launch -- launch an eDEX-UI AppImage in a Copper session.
+#
+# The upstream AppImage cannot start here by default: its chrome-sandbox is not
+# root-owned setuid, and Electron 12 aborts on native Wayland without DISPLAY.
+# This launcher does not rewrite the AppImage; it supplies the two things the
+# session can supply: --no-sandbox, and an Xwayland DISPLAY when one exists.
+# When neither is usable it says so instead of leaving a futex abort on screen.
+
+set -u
+
+# /tmp is noexec; Electron unpacks pty.node into TMPDIR and mmaps it PROT_EXEC.
+if [ -z "${TMPDIR:-}" ] && [ -n "${HOME:-}" ]; then
+    TMPDIR=$HOME/.copper-tmp
+    mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=$HOME
+    chmod 700 "$TMPDIR" 2>/dev/null || :
+    export TMPDIR
+fi
+
+image=${EDEX_APPIMAGE:-}
+if [ -z "$image" ] && [ $# -gt 0 ]; then
+    image=$1
+    shift
+fi
+
+if [ -z "$image" ]; then
+    for candidate in \
+        "$HOME/Downloads"/eDEX-UI*.AppImage \
+        "$HOME/Downloads"/edex-ui*.AppImage \
+        "$HOME/Applications"/eDEX-UI*.AppImage \
+        /opt/eDEX-UI*.AppImage \
+        /usr/share/edex-ui/eDEX-UI*.AppImage; do
+        [ -f "$candidate" ] || continue
+        image=$candidate
+        break
+    done
+fi
+
+if [ ! -f "$image" ]; then
+    echo "edex-ui-launch: no eDEX-UI AppImage found" >&2
+    echo "  put it in ~/Downloads or set EDEX_APPIMAGE=/path/to/eDEX-UI.AppImage" >&2
+    exit 20
+fi
+[ -x "$image" ] || chmod u+x "$image" 2>/dev/null || :
+
+# A native Wayland session has no DISPLAY; Electron 12's Ozone backend aborts
+# with a futex error in that case. Xwayland usually provides :0 -- use it.
+if [ -z "${DISPLAY:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    for sock in /tmp/.X11-unix/X0 "${XDG_RUNTIME_DIR:-}/.X11-unix/X0"; do
+        if [ -S "$sock" ]; then
+            DISPLAY=:0
+            export DISPLAY
+            echo "edex-ui-launch: using Xwayland on $DISPLAY" >&2
+            break
+        fi
+    done
+    if [ -z "${DISPLAY:-}" ]; then
+        echo "edex-ui-launch: no Xwayland display found; the bundled Electron 12 build needs one" >&2
+        echo "  start Xwayland :0, then run this launcher again" >&2
+        exit 21
+    fi
+fi
+
+echo "edex-ui-launch: --no-sandbox is required; the AppImage's chrome-sandbox is not root-owned setuid" >&2
+exec "$image" --no-sandbox "$@"

@@ -1,0 +1,4 @@
+# PAM/system environment for login sessions. The per-user executable temp dir
+# is exported by /etc/profile.d/copper-tmpdir.sh and by the session launchers;
+# /tmp itself stays nosuid,nodev,noexec.
+LANG=C.UTF-8

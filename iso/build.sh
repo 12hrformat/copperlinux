@@ -104,13 +104,26 @@ lint_scripts() {
   for s in "$ROOT/live/init" "$ROOT/rootfs-overlay/usr/share/udhcpc/default.script" \
            "$ROOT/rootfs-overlay/usr/bin/ingot" \
            "$ROOT/rootfs-overlay/usr/bin/copper-audio" \
+           "$ROOT/rootfs-overlay/usr/bin/mimetype" \
+           "$ROOT/rootfs-overlay/usr/bin/edex-ui-launch" \
            "$ROOT/startxfce.sh" "$ROOT/startniri.sh" "$ROOT/starthyprland.sh" \
            "$ROOT/bootloaders/grub/provider.sh"; do
     sh -n "$s" || { echo "build.sh: syntax error in $s"; exit 1; }
   done
-  echo "scripts: live/init, the udhcpc lease script, ingot, copper-audio, startxfce, startniri, starthyprland and the GRUB provider parse clean"
+  echo "scripts: live/init, the udhcpc lease script, ingot, copper-audio, mimetype, edex-ui-launch, startxfce, startniri, starthyprland and the GRUB provider parse clean"
 }
 lint_scripts
+
+# ingot must never delete a file that came from the base image, even when a
+# payload from a Ubuntu .deb happens to overwrite it. Snapshot late enough to
+# include the GUI/systemd payloads, and never snapshot ingot's own database.
+snapshot_base_paths() {
+  mkdir -p "$TGT/var/lib/ingot"
+  ( cd "$TGT" && find . -xdev \( -type f -o -type l \) \
+      ! -path './var/lib/ingot/*' | sed 's|^\./||' ) \
+    | LC_ALL=C sort > "$TGT/var/lib/ingot/base.paths"
+  chmod 0644 "$TGT/var/lib/ingot/base.paths"
+}
 
 # ---- stage caching -----------------------------------------------------
 # A stale cached tree once shipped an old initrd; hash each stage's inputs so a warm cache cannot lie.
@@ -479,11 +492,12 @@ build_musl() {
 # compile a throwaway program before trusting it.
   local musl_ok=0
   if [ -x "$SYS/bin/musl-gcc" ]; then
-    if printf 'int main(void){return 0;}\n' \
-       | "$SYS/bin/musl-gcc" -x c - -o "$WORK/.musl-cc-test" >/dev/null 2>&1; then
+    if [ -e "$SYS/lib/ld-musl-x86_64.so.1" ] \
+       && printf 'int main(void){return 0;}\n' \
+          | "$SYS/bin/musl-gcc" -x c - -o "$WORK/.musl-cc-test" >/dev/null 2>&1; then
       musl_ok=1
     else
-      echo "musl: cached toolchain at $SYS is present but cannot link; rebuilding it"
+      echo "musl: cached toolchain at $SYS cannot link or has no dynamic loader; rebuilding it"
       rm -rf "$SYS"
     fi
   fi
@@ -495,7 +509,10 @@ build_musl() {
     MT=$(fetch "https://musl.libc.org/releases/musl-1.2.5.tar.gz")
     MD=$(unpack "$MT")
     pushd "$MD" >/dev/null
-      CC=gcc ./configure --prefix="$SYS" --disable-shared
+      # The tools stage is linked statically via CFLAGS/LDFLAGS below, but a
+      # libtool package can still emit a dynamically linked musl executable
+      # (xz did). Build the loader too so those binaries are not dead on arrival.
+      CC=gcc ./configure --prefix="$SYS" --enable-shared
       make -j"$JOBS"; make install
     popd >/dev/null
     [ -x "$SYS/bin/musl-gcc" ] || { echo "musl build failed"; exit 1; }
@@ -504,6 +521,11 @@ build_musl() {
       || { echo "musl: freshly built toolchain at $SYS cannot link"; exit 1; }
     rm -f "$WORK/.musl-cc-test"
   fi
+  # Our own binaries are static, but ship the dynamic loader and libc as well:
+  # a configure/libtool quirk can produce a musl-linked xz that otherwise dies
+  # with "required file not found" on a machine with no /lib/ld-musl-*.so.1.
+  mkdir -p "$TGT/lib"
+  cp -a "$SYS"/lib/ld-musl-x86_64.so.1 "$SYS"/lib/libc.musl-x86_64.so.1 "$TGT/lib/" 2>/dev/null || :
   # everything userland from here on is static musl binaries
   export PATH="$SYS/bin:$PATH"
   export CC=musl-gcc
@@ -656,6 +678,16 @@ build_tools() {
   build_gnu tar         "https://mirrors.kernel.org/gnu/tar/tar-1.35.tar.xz"
   build_gnu gzip        "https://mirrors.kernel.org/gnu/gzip/gzip-1.13.tar.xz"
   build_gnu xz          "https://github.com/tukaani-project/xz/releases/download/v5.4.6/xz-5.4.6.tar.xz"
+  # xz used to ship with PT_INTERP=/lib/ld-musl-x86_64.so.1 while the image had
+  # no such loader, so every xz executable failed with rc 127. build_musl now
+  # stages the loader; fail the build if a future toolchain change drops it.
+  if [ -x "$TGT/usr/bin/xz" ] && command -v readelf >/dev/null 2>&1 \
+     && readelf -l "$TGT/usr/bin/xz" 2>/dev/null | grep -q 'ld-musl-x86_64.so.1'; then
+    [ -x "$TGT/lib/ld-musl-x86_64.so.1" ] || {
+      echo "tools: xz needs the musl loader but $TGT/lib/ld-musl-x86_64.so.1 is missing" >&2
+      exit 1
+    }
+  fi
   stamp_set "$WORK/tools.stamp" "$SELF"
 }
 
@@ -885,6 +917,18 @@ build_rootfs() {
   [ -x "$TGT/usr/bin/copper-audio" ] || {
     echo "rootfs: copper-audio is not executable"; exit 1; }
 
+  # xdg-mime's generic backend needs mimetype(1); file/libmagic is not in the
+  # base image, so we ship a small detector in the overlay.
+  chmod 0755 "$TGT/usr/bin/mimetype"
+  [ -x "$TGT/usr/bin/mimetype" ] || {
+    echo "rootfs: mimetype helper is not executable"; exit 1; }
+
+  # eDEX-UI ships as an AppImage with a broken sandbox helper; give the desktop
+  # a launcher that supplies --no-sandbox and an Xwayland display when needed.
+  chmod 0755 "$TGT/usr/bin/edex-ui-launch"
+  [ -x "$TGT/usr/bin/edex-ui-launch" ] || {
+    echo "rootfs: edex-ui-launch is not executable"; exit 1; }
+
   for f in etc/profile etc/bash.bashrc etc/skel/.bashrc; do
     if [ ! -f "$TGT/$f" ]; then
       echo "rootfs: missing Bash startup file /$f" >&2
@@ -902,6 +946,14 @@ build_rootfs() {
     echo "rootfs: ingot has CRLF line endings" >&2
     exit 1
   fi
+  if LC_ALL=C grep -q $'\r' "$TGT/usr/bin/mimetype"; then
+    echo "rootfs: mimetype has CRLF line endings" >&2
+    exit 1
+  fi
+
+  # Early snapshot for stage-only builds (e.g. `build.sh rootfs`); build_iso
+  # regenerates it after the GUI/systemd stages so the shipped list is complete.
+  snapshot_base_paths
 
 # The overlay is copied onto a cached $TGT and cp only adds: compare the manifest against the overlay,
 # not $TGT, to drop files the overlay no longer claims instead of baking them into the next ISO.
@@ -2960,6 +3012,14 @@ build_iso() {
   # copy_stage_in, which takes the bridge off. Put it back before the tree
   # hash, so what is packaged has it. No-op on a tree with no systemd payload.
   make_merged_usr_bridge "$TGT"
+  # A payload that installed a permissive file must not stay that way in the
+  # shipped tree: clear group/other write from every system file. Ingot does the
+  # same per-install, but a tree carried in from a bad run must not ship one.
+  find "$TGT/usr" "$TGT/bin" "$TGT/sbin" "$TGT/lib" "$TGT/etc" "$TGT/var" \
+      -type f -exec chmod go-w {} + 2>/dev/null || true
+  # Regenerate the base snapshot over the FINAL tree: build_gui/systemd add the
+  # glibc files that Ubuntu ingot payloads overlap with most.
+  snapshot_base_paths
 # Pin ownership and modes before the tree hash so packaging hygiene is part of the stamped tree.
 # actions/cache restores iso/work as uid 1000; use chown -h so links are not followed off the tree, and
 # touch only non-root entries so setuid bits survive.

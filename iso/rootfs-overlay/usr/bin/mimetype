@@ -1,0 +1,77 @@
+#!/bin/sh
+# mimetype -- the small piece xdg-utils needs on a niri session.
+#
+# /tmp is deliberately noexec and the base image has no file/libmagic-mgc, so
+# xdg-mime's generic backend had no detector at all: every query returned exit
+# 4 and xdg-open then hung on a browser. Prefer `file` when an ingot payload
+# provides it, then python3, then magic bytes and the common extensions below.
+# Output is just the MIME type, which is all xdg-mime(1) asks of mimetype(1).
+
+set -u
+
+target=
+for arg in "$@"; do
+  case $arg in
+    -*) ;;
+    *)  target=$arg; break ;;
+  esac
+done
+[ -n "$target" ] || exit 1
+[ -f "$target" ] || { echo "mimetype: $target: not a regular file" >&2; exit 1; }
+
+if command -v file >/dev/null 2>&1; then
+  exec file -b --mime-type -- "$target"
+fi
+
+if [ ! -s "$target" ]; then
+  echo inode/x-empty
+  exit 0
+fi
+
+magic=$(od -An -tx1 -N8 "$target" 2>/dev/null | tr -d ' \n')
+case $magic in
+  89504e470d0a1a0a*) echo image/png;    exit 0 ;;
+  25504446*)         echo application/pdf; exit 0 ;;
+  7f454c46*)         echo application/x-executable; exit 0 ;;
+  1f8b*)             echo application/gzip; exit 0 ;;
+  425a68*)           echo application/x-bzip; exit 0 ;;
+  fd377a585a00*)     echo application/x-xz; exit 0 ;;
+  504b0304*)         echo application/zip; exit 0 ;;
+  504b0506*)         echo application/zip; exit 0 ;;
+  504b0708*)         echo application/zip; exit 0 ;;
+  fffe*|feff*)       echo text/plain; exit 0 ;;
+  2321*)             echo text/x-script; exit 0 ;;
+esac
+
+case $target in
+  *.png)  echo image/png ;;
+  *.jpg)  echo image/jpeg ;;
+  *.jpeg) echo image/jpeg ;;
+  *.gif)  echo image/gif ;;
+  *.svg)  echo image/svg+xml ;;
+  *.pdf)  echo application/pdf ;;
+  *.gz)   echo application/gzip ;;
+  *.bz2)  echo application/x-bzip ;;
+  *.xz)   echo application/x-xz ;;
+  *.zip)  echo application/zip ;;
+  *.tar)  echo application/x-tar ;;
+  *.json) echo application/json ;;
+  *.html) echo text/html ;;
+  *.htm)  echo text/html ;;
+  *.css)  echo text/css ;;
+  *.js)   echo text/javascript ;;
+  *.sh)   echo text/x-shellscript ;;
+  *.desktop) echo application/x-desktop ;;
+  *.txt) echo text/plain ;;
+  *.md)  echo text/plain ;;
+  *.log)  echo text/plain ;;
+  *.kdl)  echo text/plain ;;
+  *)
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import mimetypes,sys; print(mimetypes.guess_type(sys.argv[1])[0] or "application/octet-stream")' "$target" 2>/dev/null \
+        || echo application/octet-stream
+    else
+      echo application/octet-stream
+    fi
+    ;;
+esac

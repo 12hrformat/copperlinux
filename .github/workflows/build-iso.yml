@@ -20,7 +20,8 @@ jobs:
           for s in tests/smoke.sh tests/account-gate.sh \
                    tests/persist.sh tests/branch-gate.sh tests/startxfce-gate.sh \
                    tests/account.sh tests/init-session.sh \
-                   tests/ingot-gate.sh tests/shutdown-gate.sh tests/xprobe-gate.sh \
+                   tests/ingot-gate.sh tests/ingot-security-gate.sh \
+                   tests/shutdown-gate.sh tests/xprobe-gate.sh \
                    tests/startniri-gate.sh \
                    tests/plymouth-gate.sh tests/polkit-gate.sh \
                    tests/network-gate.sh tests/console-gate.sh \

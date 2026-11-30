@@ -8,6 +8,10 @@
 # POSIX sh only: no `local` or arrays -- dash rejects them; busybox ash runs this.
 
 set -u
+# A package payload must never be able to install world-writable or setuid files
+# just because the invoking user has a lax umask. This also covers our own files.
+umask 022
+CR=$(printf '\r')
 
 # ---- config ---------------------------------------------------------------
 # /etc/ingot.conf may override the repo URL; INGOT_REPO beats both. This is
@@ -17,11 +21,53 @@ repo_url=$DEFAULT_REPO
 [ -r /etc/ingot.conf ] && . /etc/ingot.conf
 [ -n "${INGOT_REPO:-}" ] && repo_url=$INGOT_REPO
 
-# Where packages land: / by default (the overlay); tests use a scratch tree.
-ROOT=${INGOT_ROOT:-/}
-MAN="$ROOT/var/lib/ingot"
+# ---- root handling ---------------------------------------------------------
+# INGOT_ROOT is a test/build escape hatch, never a way around the root check.
+# Canonicalise it first: "//" is "/" for file operations, so a string compare
+# against "/" alone used to let an unprivileged user write into the live root.
+canonical_root() { # canonical_root <path> -> absolute, symlink-free path
+  _cr_in=$1
+  case $_cr_in in
+    /*) _cr_abs=$_cr_in ;;
+    *)  _cr_abs="$(pwd -P)/$_cr_in" ;;
+  esac
+  _cr_out=
+  _cr_rest=$_cr_abs
+  while :; do
+    case $_cr_rest in
+      */*) _cr_part=${_cr_rest%%/*}; _cr_rest=${_cr_rest#*/} ;;
+      *)   _cr_part=$_cr_rest; _cr_rest= ;;
+    esac
+    case $_cr_part in
+      ''|.) ;;
+      ..)
+        case $_cr_out in
+          */*) _cr_out=${_cr_out%/*} ;;
+          *) echo "ingot: INGOT_ROOT escapes the filesystem root" >&2; return 1 ;;
+        esac
+        ;;
+      *)
+        if [ -z "$_cr_out" ]; then
+          _cr_out=/$_cr_part
+        else
+          _cr_out=$_cr_out/$_cr_part
+        fi
+        ;;
+    esac
+    [ -n "$_cr_rest" ] || break
+  done
+  [ -n "$_cr_out" ] || _cr_out=/
+  # Resolve symlinks when the path exists; a symlink to / must still count as /.
+  if [ -d "$_cr_out" ]; then
+    _cr_out=$(cd "$_cr_out" 2>/dev/null && pwd -P) || return 1
+  fi
+  printf '%s' "$_cr_out"
+}
 
-# ---- privilege --------------------------------------------------------------
+ROOT=$(canonical_root "${INGOT_ROOT:-/}") || exit 1
+MAN="$ROOT/var/lib/ingot"
+BASE="$MAN/base.paths"
+
 # install/remove/update/reinstall write into the target root, so the real /
 # needs sudo; INGOT_ROOT keeps gate tests rootless in a scratch tree.
 require_root() { # require_root <verb>
@@ -171,15 +217,7 @@ dl_attempt() {
   return 1
 }
 
-# jget/category_for/depends_of rely on one-key-per-line JSON in the files we author.
-#
-# wget -q -c -O works on both busybox and GNU; openssl verifies certs on the
-# normal path. Say what we are doing on stderr BEFORE the network: fetch_meta's
-# stdout ends in "/tmp/$name" and cmd_install captures it all for jget.
-#
-# The CDN drops long slow transfers, so retry with -c on each source to resume.
-# Variables are prefixed because POSIX sh has no `local`: a mirror URL must not
-# leak into the manifest's canonical $url/$want.
+# dl() { ... } is kept verbatim: the gate extracts and inspects this function.
 dl() { # dl <file> <url> [size] [sha256]
   dl_file=$1; dl_url=$2; dl_total=${3:-}; dl_want=${4:-}
   if [ -n "$dl_total" ]; then
@@ -195,31 +233,339 @@ dl() { # dl <file> <url> [size] [sha256]
   return 1
 }
 
-# jget: first value of "key" from our one-key-per-line flat JSON (string or int).
-jget() {
-  sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" "$2" | head -n1
+# ---- names, paths and metadata --------------------------------------------
+
+# Names become URLs and file names: keep them boring. No leading dot, no slash,
+# no regex metacharacters that could escape a sed pattern.
+valid_name() { # valid_name <name>
+  case "$1" in
+    ''|.*|..|*[!A-Za-z0-9._+-]*) return 1 ;;
+  esac
+  return 0
 }
 
-# category of a package name, from the one-entry-per-line index.
+# A recorded path must be relative, stay inside $ROOT, and must not point at
+# ingot's own database. Newlines cannot be represented in a line-based record;
+# carriage returns are stripped when records are written and read.
+valid_record_path() { # valid_record_path <relative-path>
+  case "$1" in
+    ''|.|..|/*|*//*|*../*|../*|*/..|./*|*/./*|var/lib/ingot/*) return 1 ;;
+  esac
+  case "$1" in *"$CR"*) return 1 ;; esac
+  return 0
+}
+
+# A tiny POSIX-awk JSON scanner. The repo pages are flat, but they are real
+# JSON: keys may share a line, strings may contain ':' ',' '}' or escapes, and
+# depends may be pretty-printed over several lines. The old sed parser silently
+# lost those cases (and could be steered by a regex metacharacter in a name).
+json_get() { # json_get <key> <file> -> value, rc 1 when absent/invalid
+  awk -v want="$1" '
+function ws(i) {
+  while (i <= len && substr(s, i, 1) ~ /[ \t\r\n]/) i++
+  return i
+}
+function parse_str(i, out, c, h, k, d, v) {
+  if (i > len || substr(s, i, 1) != "\"") { OK = 0; return i }
+  i++
+  out = ""
+  while (i <= len) {
+    c = substr(s, i, 1)
+    if (c == "\"") { OK = 1; VAL = out; POS = i + 1; return i + 1 }
+    if (c == "\\") {
+      i++
+      c = substr(s, i, 1)
+      if (c == "n") out = out "\n"
+      else if (c == "t") out = out "\t"
+      else if (c == "r") out = out "\r"
+      else if (c == "b") out = out "\b"
+      else if (c == "f") out = out "\f"
+      else if (c == "u") {
+        h = substr(s, i + 1, 4)
+        v = 0
+        for (k = 1; k <= 4; k++) {
+          d = substr(h, k, 1)
+          if (d ~ /[0-9]/) d = d + 0
+          else if (d >= "a" && d <= "f") d = index("abcdef", d) + 9
+          else if (d >= "A" && d <= "F") d = index("ABCDEF", d) + 9
+          else { OK = 0; return i }
+          v = v * 16 + d
+        }
+        out = out (v < 128 ? sprintf("%c", v) : "?")
+        i += 4
+      }
+      else out = out c
+      i++
+    } else { out = out c; i++ }
+  }
+  OK = 0
+  return i
+}
+function parse_array(i, out, depth, c) {
+  i++
+  out = ""
+  depth = 1
+  while (i <= len && depth > 0) {
+    c = substr(s, i, 1)
+    if (c == "\"") {
+      parse_str(i)
+      if (!OK) return i
+      out = out (out == "" ? "" : " ") VAL
+      i = POS
+      continue
+    }
+    if (c == "[") depth++
+    else if (c == "]") {
+      depth--
+      if (depth == 0) { OK = 1; VAL = out; POS = i + 1; return i + 1 }
+    } else if (c !~ /[ \t\r\n,]/) out = out c
+    i++
+  }
+  OK = 0
+  return i
+}
+function parse_value(i, c) {
+  i = ws(i)
+  if (i > len) { OK = 0; return i }
+  c = substr(s, i, 1)
+  if (c == "\"") return parse_str(i)
+  if (c == "[") return parse_array(i)
+  VAL = ""
+  while (i <= len && substr(s, i, 1) !~ /[ \t\r\n,}]/) { VAL = VAL substr(s, i, 1); i++ }
+  OK = 1
+  POS = i
+  return i
+}
+BEGIN { s = ""; OK = 0 }
+{ s = s $0 "\n" }
+END {
+  len = length(s)
+  i = ws(1)
+  if (substr(s, i, 1) != "{") exit 1
+  i++
+  for (;;) {
+    i = ws(i)
+    if (i > len || substr(s, i, 1) == "}") break
+    if (substr(s, i, 1) == ",") { i++; continue }
+    i = parse_str(i)
+    if (!OK) exit 1
+    key = VAL
+    i = ws(i)
+    if (substr(s, i, 1) != ":") exit 1
+    i++
+    i = parse_value(i)
+    if (!OK) exit 1
+    value = VAL
+    i = POS
+    if (key == want) { print value; exit 0 }
+  }
+  exit 1
+}
+  ' "$2"
+}
+
+jget() { # jget <key> <json-file>
+  json_get "$1" "$2" 2>/dev/null
+}
+
 category_for() { # category_for <name> <index-file>
-  sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$2" | head -n1
+  json_get "$1" "$2" 2>/dev/null
 }
 
-# depends_of: strip the depends array to bracket contents, drop quotes, split commas.
 depends_of() { # depends_of <json-file> -> names, space separated
-  sed -n 's/^[[:space:]]*"depends"[[:space:]]*:[[:space:]]*\[\(.*\)\].*/\1/p' "$1" \
-    | head -n1 | tr -d '"' | tr ',' ' '
+  json_get depends "$1" 2>/dev/null || :
 }
 
-fetch_meta() { # fetch_meta <name> -> prints its JSON file path, or nothing
+# Use unpredictable temp names: /tmp/<name> used to be reused across runs and
+# across users, and the fixed .installed.tmp path raced two concurrent installs.
+make_tmp() { # make_tmp <prefix> -> temp file path
+  _mt_prefix=${1:-ingot}
+  mktemp "${TMPDIR:-/tmp}/$_mt_prefix.XXXXXX" 2>/dev/null \
+    || printf '%s/%s.%s.%s' "${TMPDIR:-/tmp}" "$_mt_prefix" "$$" "$(date +%s)"
+}
+
+fetch_meta() { # fetch_meta <name> -> prints a temp JSON file path, or nothing
   fetch_name=$1
-  fetch_tmp="/tmp/$1.index.$$"
-  dl "$fetch_tmp" "$repo_url/iso/copper/pkg/index.json" || return 1
-  fetch_cat=$(category_for "$fetch_name" "$fetch_tmp")
-  rm -f "$fetch_tmp"
-  [ -n "$fetch_cat" ] || { echo "ingot: no package named '$fetch_name' in the index" >&2; return 1; }
-  dl "/tmp/$fetch_name" "$repo_url/iso/copper/pkg/$fetch_cat/$fetch_name" || return 1
-  echo "/tmp/$fetch_name"
+  valid_name "$fetch_name" || return 1
+  fetch_idx=$(make_tmp ingot-index) || return 1
+  if ! dl "$fetch_idx" "$repo_url/iso/copper/pkg/index.json"; then
+    rm -f "$fetch_idx"
+    return 1
+  fi
+  fetch_cat=$(category_for "$fetch_name" "$fetch_idx")
+  rm -f "$fetch_idx"
+  if [ -z "$fetch_cat" ]; then
+    echo "ingot: no package named '$fetch_name' in the index" >&2
+    return 1
+  fi
+  case $fetch_cat in *[!A-Za-z0-9._+-]*) echo "ingot: bad category for $fetch_name" >&2; return 1 ;; esac
+  fetch_page=$(make_tmp ingot-page) || return 1
+  if ! dl "$fetch_page" "$repo_url/iso/copper/pkg/$fetch_cat/$fetch_name"; then
+    rm -f "$fetch_page"
+    return 1
+  fi
+  printf '%s\n' "$fetch_page"
+}
+
+# ---- shared-ownership guards ----------------------------------------------
+
+# A path is still claimed by another installed record (or by the base image).
+# Removing it would break that other package, which is how a normal `ingot
+# remove` could delete core files from Ubuntu .deb payloads that overlap.
+path_is_shared() { # path_is_shared <path> <exclude-record>
+  _ps_path=$1; _ps_skip=${2:-}
+  for _ps_mf in "$MAN"/*.installed; do
+    [ -e "$_ps_mf" ] || continue
+    [ "$_ps_mf" = "$_ps_skip" ] && continue
+    tr -d '\r' < "$_ps_mf" | sed 's|^\./||' | grep -Fqx -e "$_ps_path" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+path_is_base() { # path_is_base <path>
+  [ -f "$BASE" ] || return 1
+  tr -d '\r' < "$BASE" | sed 's|^\./||' | grep -Fqx -e "$1" 2>/dev/null
+}
+
+safe_unlink() { # safe_unlink <path> <exclude-record>
+  _su_path=$1; _su_skip=${2:-}
+  valid_record_path "$_su_path" || return 0
+  path_is_shared "$_su_path" "$_su_skip" && return 0
+  path_is_base "$_su_path" && return 0
+  rm -f "$ROOT/$_su_path"
+}
+
+# A manifest is a header plus validated relative paths. Refuse to act on a
+# truncated, CRLF-mangled or tampered record instead of deleting stray names.
+validate_manifest() { # validate_manifest <record>
+  _vm_mf=$1
+  [ -f "$_vm_mf" ] || return 1
+  _vm_hdr=$(sed -n '1p' "$_vm_mf" | tr -d '\r')
+  case $_vm_hdr in *'|'*'|'*'|'*) ;; *) return 1 ;; esac
+  sed -n '2,$p' "$_vm_mf" | while IFS= read -r _vm_line; do
+    _vm_line=${_vm_line%"$CR"}
+    _vm_line=${_vm_line#./}
+    [ -n "$_vm_line" ] || continue
+    valid_record_path "$_vm_line" || exit 1
+  done
+}
+
+# Commit the manifest under a short-lived lock. One install process must not
+# report success after another one renamed (or failed to rename) its manifest.
+commit_manifest() { # commit_manifest <temp> <name>
+  _cm_tmp=$1; _cm_name=$2; _cm_lock="$MAN/.lock"
+  _cm_tries=0
+  while ! mkdir "$_cm_lock" 2>/dev/null; do
+    _cm_tries=$((_cm_tries + 1))
+    if [ "$_cm_tries" -ge 100 ]; then
+      echo "ingot: another install holds the manifest lock; try again" >&2
+      rm -f "$_cm_tmp"
+      return 1
+    fi
+    sleep 0.1
+  done
+  if ! mv -f "$_cm_tmp" "$MAN/$_cm_name.installed"; then
+    echo "ingot: could not commit the package record for $_cm_name" >&2
+    rm -f "$_cm_tmp"
+    rmdir "$_cm_lock" 2>/dev/null || :
+    return 1
+  fi
+  rmdir "$_cm_lock" 2>/dev/null || :
+  return 0
+}
+
+# Payload paths and modes are untrusted: absolute/'..' entries are rejected
+# before extraction, and setuid/setgid/world-writable modes never reach the tree.
+check_payload() { # check_payload <tarball> <name>
+  _cp_file=$1; _cp_name=$2
+  if ! tar -tzf "$_cp_file" >/dev/null 2>&1; then
+    echo "ingot: $_cp_name payload is not a readable tar.gz" >&2
+    return 1
+  fi
+  if tar -tzf "$_cp_file" 2>/dev/null \
+       | grep -E '(^/|(^|/)\.\.(/|$))' -q; then
+    echo "ingot: $_cp_name payload contains an absolute or '..' path; refusing" >&2
+    return 1
+  fi
+  if tar -tzf "$_cp_file" 2>/dev/null | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "ingot: $_cp_name payload contains a control character in a path; refusing" >&2
+    return 1
+  fi
+  tar -tvzf "$_cp_file" 2>/dev/null | awk '
+    {
+      m = $1
+      if (length(m) != 10) { bad = 1; exit }
+      t = substr(m, 1, 1)
+      if (t != "-" && t != "d" && t != "l" && t != "h") { bad = 1; exit }
+      if (m ~ /[sStT]/) { bad = 1; exit }
+      # Symlinks are always 0777 in tar; their mode is not applied to the target.
+      if (t != "l" && substr(m, 9, 1) == "w") { bad = 1; exit }
+    }
+    END { exit(bad ? 1 : 0) }
+  ' || {
+    echo "ingot: $_cp_name payload has unsafe file modes (setuid/setgid/world-writable); refusing" >&2
+    return 1
+  }
+  return 0
+}
+
+TAR_SAFE_XOPTS=
+if tar --help 2>&1 | grep -q -- '--no-same-permissions'; then
+  TAR_SAFE_XOPTS='--no-same-owner --no-same-permissions'
+fi
+
+# Extract into a staging tree first: a failed unpack must not leave a partly
+# unpacked payload behind while claiming "the install was not changed".
+stage_and_copy() { # stage_and_copy <payload> <manifest-temp> <name>
+  _sc_payload=$1; _sc_mf=$2; _sc_name=$3
+  _sc_stage="$ROOT/.ingot-stage.$$"
+  rm -rf "$_sc_stage" 2>/dev/null || return 1
+  mkdir -p "$_sc_stage" || return 1
+  ( cd "$_sc_stage" && umask 022 && tar -xzf "$_sc_payload" $TAR_SAFE_XOPTS ) || {
+    echo "ingot: unpacking $_sc_name failed; the install was not changed" >&2
+    rm -rf "$_sc_stage"
+    return 1
+  }
+
+  # Normalise modes from the verified payload: dirs 0755, executable files
+  # 0755, everything else 0644. Symlinks keep their target, never their mode.
+  while IFS= read -r _sc_line; do
+    _sc_line=${_sc_line%"$CR"}
+    [ -n "$_sc_line" ] || continue
+    valid_record_path "$_sc_line" || continue
+    case $_sc_line in
+      */) chmod 0755 "$_sc_stage/$_sc_line" 2>/dev/null || : ;;
+      *)  [ -L "$_sc_stage/$_sc_line" ] && continue
+          if [ -x "$_sc_stage/$_sc_line" ]; then
+            chmod 0755 "$_sc_stage/$_sc_line" 2>/dev/null || :
+          else
+            chmod 0644 "$_sc_stage/$_sc_line" 2>/dev/null || :
+          fi
+          ;;
+    esac
+  done < "$_sc_mf"
+
+  # A root install must not leave user-owned executables in /usr.
+  if [ "$(id -u)" -eq 0 ]; then
+    while IFS= read -r _sc_line; do
+      _sc_line=${_sc_line%"$CR"}
+      [ -n "$_sc_line" ] || continue
+      valid_record_path "$_sc_line" || continue
+      if [ -L "$_sc_stage/$_sc_line" ]; then
+        chown -h root:root "$_sc_stage/$_sc_line" 2>/dev/null || :
+      else
+        chown root:root "$_sc_stage/$_sc_line" 2>/dev/null || :
+      fi
+    done < "$_sc_mf"
+  fi
+
+  if ! cp -a "$_sc_stage/." "$ROOT/"; then
+    echo "ingot: could not install $_sc_name into $ROOT" >&2
+    rm -rf "$_sc_stage"
+    return 1
+  fi
+  rm -rf "$_sc_stage"
+  return 0
 }
 
 # ---- commands -------------------------------------------------------------
@@ -227,6 +573,7 @@ fetch_meta() { # fetch_meta <name> -> prints its JSON file path, or nothing
 cmd_install() { # cmd_install <name> [force] — force installs over an existing tree
   name=$1
   force=${2:-}
+  valid_name "$name" || { echo "ingot: invalid package name '$name'" >&2; return 1; }
   require_root install || return 1
   if [ -f "$MAN/$name.installed" ] && [ -z "$force" ]; then
     echo "ingot: $name is already installed"
@@ -235,12 +582,21 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
   mkdir -p "$MAN"
 
   meta=$(fetch_meta "$name") || return 1
-# $meta lives at /tmp/<name>; every exit path below removes it.
+# $meta is a private temp file; every exit path below removes it.
 
   url=$(jget url "$meta")
-  [ -n "$url" ] || { echo "ingot: $name metadata has no 'url'" >&2; rm -f "/tmp/$name"; return 1; }
+  if [ -z "$url" ] || printf '%s' "$url" | grep -q '[[:space:]]'; then
+    echo "ingot: $name metadata has no usable 'url'" >&2; rm -f "$meta"; return 1
+  fi
   want=$(jget sha256 "$meta")
-  [ -n "$want" ] || { echo "ingot: $name metadata has no 'sha256'; refusing to install an unverified payload" >&2; rm -f "/tmp/$name"; return 1; }
+  if ! printf '%s' "$want" | grep -E -q '^[0-9a-fA-F]{64}$'; then
+    echo "ingot: $name metadata has no valid sha256; refusing to install an unverified payload" >&2
+    rm -f "$meta"; return 1
+  fi
+  version=$(jget version "$meta")
+  if [ -z "$version" ] || printf '%s' "$version" | grep -q '[[:space:]|]'; then
+    echo "ingot: $name metadata has an invalid version" >&2; rm -f "$meta"; return 1
+  fi
 
 # Dependencies first, depth-first; the subshell is load-bearing because POSIX sh
 # has no `local` and an inline call would overwrite THIS install's name/url/want.
@@ -249,18 +605,20 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     echo "ingot: resolving dependencies for $name" >&2
     for dep in $deps; do
       [ -n "$dep" ] || continue
+      valid_name "$dep" || { echo "ingot: $name has an invalid dependency '$dep'" >&2; rm -f "$meta"; return 1; }
 # A dependency is never forced; the installed guard must still stop recursion.
-      ( force=; cmd_install "$dep" ) || { rm -f "/tmp/$name"; return 1; }
+      ( force=; cmd_install "$dep" ) || { rm -f "$meta"; return 1; }
     done
   fi
 
 # Fetch from the REAL url in the JSON; size draws a bar, sha256 is checked at
 # each source so a mirror serving an error page falls through to the next one.
-  payload="/tmp/$name.payload.$$"
+  payload=$(make_tmp ingot-payload) || { rm -f "$meta"; return 1; }
   size=$(jget size "$meta")
-  version=$(jget version "$meta")
   echo "ingot: installing $name $version" >&2
-  dl "$payload" "$url" "$size" "$want" || { rm -f "/tmp/$name" "$payload"; return 1; }
+  if ! dl "$payload" "$url" "$size" "$want"; then
+    rm -f "$meta" "$payload"; return 1
+  fi
 
 # Compare the hash before touching the tree: a corrupted download must not install.
   echo "ingot: verifying $name checksum..." >&2
@@ -269,52 +627,60 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     echo "ingot: sha256 mismatch for $name" >&2
     echo "  metadata says $want" >&2
     echo "  download is  $got" >&2
-    rm -f "/tmp/$name" "$payload"
+    rm -f "$meta" "$payload"
     return 1
   fi
   [ -t 2 ] && echo "ingot: checksum ok" >&2
 
-# Payload paths must stay inside $ROOT; refuse absolute or '..' entries.
-  if tar -tzf "$payload" 2>/dev/null | grep -E '(^/|(^|/)\.\.(/|$))' -q; then
-    echo "ingot: $name payload contains an absolute or '..' path; refusing" >&2
-    rm -f "/tmp/$name" "$payload"
-    return 1
-  fi
+  check_payload "$payload" "$name" || { rm -f "$meta" "$payload"; return 1; }
 
-# Manifest first, via .tmp + rename: interrupted installs must not claim success.
+# Manifest first, via mktemp + locked rename: interrupted installs must not
+# claim success, and two concurrent installs cannot clobber one another.
+  mf_tmp=$(make_tmp "ingot-$name-manifest") || { rm -f "$meta" "$payload"; return 1; }
   {
-    echo "$name|$(jget version "$meta")|$url|$want"
-    tar -tzf "$payload" 2>/dev/null
-  } > "$MAN/$name.installed.tmp"
+    printf '%s|%s|%s|%s\n' "$name" "$version" "$url" "$want"
+    tar -tzf "$payload" 2>/dev/null | sed 's|^\./||' | tr -d '\r'
+  } > "$mf_tmp"
 
-# Every fallible step ran before this line, so a failed transfer cannot turn an
-# update into an uninstall. Keep the old list to prune files the new payload omits.
+# Keep the old list to prune files the new payload omits.
   oldmf=
   if [ -n "$force" ] && [ -f "$MAN/$name.installed" ]; then
-    oldmf="/tmp/$name.old.$$"
-    cp "$MAN/$name.installed" "$oldmf" || oldmf=
+    oldmf=$(make_tmp "ingot-$name-old") || oldmf=
+    if [ -n "$oldmf" ]; then
+      cp "$MAN/$name.installed" "$oldmf" || oldmf=
+    fi
   fi
 
-  ( cd "$ROOT" && tar -xzf "$payload" ) || {
-    echo "ingot: unpacking $name failed; the install was not changed" >&2
-    rm -f "/tmp/$name" "$payload" "$MAN/$name.installed.tmp"
+# Every fallible step ran before this line, so a failed transfer cannot turn an
+# update into an uninstall. Files land from a staged tree, not directly in /.
+  if ! stage_and_copy "$payload" "$mf_tmp" "$name"; then
+    rm -f "$meta" "$payload" "$mf_tmp" "$oldmf"
     return 1
-  }
+  fi
 
-  mv "$MAN/$name.installed.tmp" "$MAN/$name.installed"
+  if ! commit_manifest "$mf_tmp" "$name"; then
+# The payload may already be on disk, but the old record is still authoritative.
+    rm -f "$meta" "$payload" "$oldmf"
+    return 1
+  fi
 
-# Prune paths the old version shipped but the new one does not; leave directories
-# (-F/-e keep a leading '-' literal) since another package may still use them.
+# Prune paths the old version shipped but the new one does not; never delete a
+# path another installed record (or the base image) still claims. Directories
+# stay since another package may still use them.
   if [ -n "$oldmf" ]; then
     sed -n '2,$p' "$oldmf" | while IFS= read -r line; do
+      line=${line%"$CR"}
+      line=${line#./}
       [ -n "$line" ] || continue
       case "$line" in */) continue ;; esac
-      grep -Fqx -e "$line" "$MAN/$name.installed" || rm -f "$ROOT/$line"
+      valid_record_path "$line" || continue
+      grep -Fqx -e "$line" "$MAN/$name.installed" 2>/dev/null && continue
+      safe_unlink "$line" "$MAN/$name.installed"
     done
     rm -f "$oldmf"
   fi
 
-  rm -f "/tmp/$name" "$payload"
+  rm -f "$meta" "$payload"
   echo "ingot: installed $name"
 
   fastfetch_branding "$name"
@@ -377,50 +743,65 @@ COPPER_CONFIG
 
 cmd_remove() { # cmd_remove <name>
   name=$1
+  valid_name "$name" || { echo "ingot: invalid package name '$name'" >&2; return 1; }
   require_root remove || return 1
   mf="$MAN/$name.installed"
   [ -f "$mf" ] || { echo "ingot: $name is not installed" >&2; return 1; }
-# Skip the header; reverse order puts files before their dirs. Directories stay:
-# another package may still hold files there.
-  sed -n '2,$p' "$mf" | while IFS= read -r line; do
+  validate_manifest "$mf" || {
+    echo "ingot: $name has a damaged record; refusing to delete files" >&2
+    return 1
+  }
+# Reverse order puts files before their dirs. Directories stay: another
+# package may still hold files there. Shared/base-owned files stay too.
+  _rm_lines=$(make_tmp ingot-remove) || return 1
+  sed -n '2,$p' "$mf" | awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' > "$_rm_lines"
+  while IFS= read -r line; do
+    line=${line%"$CR"}
+    line=${line#./}
     [ -n "$line" ] || continue
     case "$line" in */) continue ;; esac
-    rm -f "$ROOT/$line"
-  done
+    valid_record_path "$line" || continue
+    safe_unlink "$line" "$mf"
+  done < "$_rm_lines"
+  rm -f "$_rm_lines"
   rm -f "$mf"
   echo "ingot: removed $name"
 }
 
-cmd_info() { # cmd_info <name> — show the package's JSON then clean /tmp
+cmd_info() { # cmd_info <name> — show the package's JSON then clean up
   name=$1
+  valid_name "$name" || { echo "ingot: invalid package name '$name'" >&2; return 1; }
   meta=
   meta=$(fetch_meta "$name") || return 1
   cat "$meta"
-  rm -f "/tmp/$name"
+  rm -f "$meta"
 }
 
 cmd_search() { # cmd_search <term> — names+groups matching, straight from index.json
   term=$1
 # Match names literally with -F -e: a '-' or '[' term is not a grep option or
-# regex, and the fixed temp path cannot be steered by a '/'.
-  tmp="/tmp/.ingot-search.$$"
-  dl "$tmp" "$repo_url/iso/copper/pkg/index.json" || return 1
+# regex, and the temp path cannot be steered by a '/'.
+  tmp=$(make_tmp ingot-search) || return 1
+  if ! dl "$tmp" "$repo_url/iso/copper/pkg/index.json"; then
+    rm -f "$tmp"; return 1
+  fi
   grep -iF -e "$term" < "$tmp" | sed 's/[{}",:]//g' || true
   rm -f "$tmp"
 }
 
 # Manifests record name|version|url|sha256 on line 1; one sed per field.
-mf_ver() { sed -n '1s/^[^|]*|\([^|]*\)|.*$/\1/p' "$1" | head -n1; }
-mf_sha() { sed -n '1s/^[^|]*|[^|]*|[^|]*|\(.*\)$/\1/p' "$1" | head -n1; }
+mf_ver() { sed -n '1s/^[^|]*|\([^|]*\)|.*$/\1/p' "$1" | head -n1 | tr -d '\r'; }
+mf_sha() { sed -n '1s/^[^|]*|[^|]*|[^|]*|\(.*\)$/\1/p' "$1" | head -n1 | tr -d '\r'; }
 
 update_one() { # update_one <name> — reinstall if the repo's sha256 changed
   name=$1
+  valid_name "$name" || return 1
   mf="$MAN/$name.installed"
   [ -f "$mf" ] || { echo "ingot: $name is not installed" >&2; return 1; }
   meta=$(fetch_meta "$name") || return 1
   want=$(jget sha256 "$meta")
   have=$(mf_sha "$mf")
-  rm -f "/tmp/$name" "$meta"
+  rm -f "$meta"
   if [ "$have" = "$want" ]; then
     echo "ingot: $name is up to date"
     return 0
@@ -451,6 +832,7 @@ cmd_update() { # cmd_update [name] — update one installed package, or all
 
 cmd_reinstall() { # cmd_reinstall <name> — install again, replacing it in place
   name=$1
+  valid_name "$name" || { echo "ingot: invalid package name '$name'" >&2; return 1; }
   require_root reinstall || return 1
 # Same safety as update: force replaces in place; removing first risks an empty tree.
   cmd_install "$name" force
@@ -458,13 +840,16 @@ cmd_reinstall() { # cmd_reinstall <name> — install again, replacing it in plac
 
 cmd_inspect() { # cmd_inspect <name> — show the installed record, not the repo page
   name=$1
+  valid_name "$name" || { echo "ingot: invalid package name '$name'" >&2; return 1; }
   mf="$MAN/$name.installed"
   [ -f "$mf" ] || { echo "ingot: $name is not installed" >&2; return 1; }
+  validate_manifest "$mf" || { echo "ingot: $name has a damaged record" >&2; return 1; }
   echo "ingot: $name $(mf_ver "$mf")"
   echo "  url:    $(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*$/\1/p' "$mf" | head -n1)"
   echo "  sha256: $(mf_sha "$mf")"
   echo "  files:"
   sed -n '2,$p' "$mf" | while IFS= read -r f; do
+    f=${f%"$CR"}
     [ -n "$f" ] && echo "    $f"
   done
 }

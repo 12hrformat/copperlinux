@@ -36,6 +36,8 @@ has iso/build.sh 'find "$TGT" \( ! -uid 0 -o ! -gid 0 \) -exec chown -h 0:0 {} +
     "the cached tree is chowned before the ISO is stamped"
 has iso/build.sh '-type d -exec chmod go-w {} +' \
     "group/other write is removed from every system directory"
+has iso/build.sh '-type f -exec chmod go-w {} +' \
+    "group/other write is removed from every system file"
 has iso/build.sh '-type d \( ! -uid 0 -o -perm /022 \)' \
     "every system directory is checked for non-root ownership and group/other write"
 has iso/build.sh '$TGT/usr/local/bin' \
@@ -70,6 +72,14 @@ hasnt_any 'SESSIONLOG=${COPPER_SESSIONLOG:-/tmp/' \
     iso/startniri.sh iso/starthyprland.sh iso/startxfce.sh
 hasnt iso/startxfce.sh 'xorgconf2=${COPPER_XORGCONF_FALLBACK:-/tmp/xorg.conf}' \
     "no fixed fallback xorg.conf path"
+has iso/rootfs-overlay/usr/bin/mimetype 'command -v file' \
+    "the MIME helper prefers the file backend"
+has iso/rootfs-overlay/usr/bin/edex-ui-launch 'exec "$image" --no-sandbox' \
+    "the eDEX launcher passes the sandbox workaround"
+has iso/build.sh '$TGT/usr/bin/mimetype' \
+    "the build stages the MIME helper"
+has iso/build.sh '$TGT/usr/bin/edex-ui-launch' \
+    "the build stages the eDEX launcher"
 
 # /tmp stays noexec, but runtimes that mmap what they unpack need somewhere
 # executable. Each login gets a private directory under $HOME instead of
