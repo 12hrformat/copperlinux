@@ -66,17 +66,14 @@ Browse the package repository: [12hrformat/copper-ingot-repo](https://github.com
 <details open>
 <summary><strong>Latest preview: Copper Linux v1.2.0-alpha.1</strong></summary>
 
-The current public build is an **alpha preview**, not a stable release. The ISO is approximately **1.7 GB**.
+The current public build is an **alpha preview** not a complete desktop.
 
-- **ISO:** [Download `copper.iso`](https://github.com/12hrformat/copperlinux/releases/download/v1.2.0-alpha.1/copper.iso)
-- **SHA-256 file:** [Download `copper.iso.sha256`](https://github.com/12hrformat/copperlinux/releases/download/v1.2.0-alpha.1/copper.iso.sha256)
-- **Release notes:** [v1.2.0-alpha.1](https://github.com/12hrformat/copperlinux/releases/tag/v1.2.0-alpha.1)
+To get the latest iso:
 
-After downloading both files, verify the ISO on Linux:
-
-```sh
-sha256sum -c copper.iso.sha256
-```
+- Go to the "actions" tab.
+- Click on the latest workflow.
+- Go to the artifacts tab and grab the SHA256 and the copper-iso.zip
+- Enjoy!
 
 </details>
 
