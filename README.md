@@ -3,7 +3,7 @@
 # Copper Linux
 
 <p align="center">
-  <img src="screenshots/Copper-main.png" alt="Copper Linux logo" width="90%" />
+  <img src="Copper-main.png" alt="Copper Linux logo" width="90%" />
 </p>
 
 ### The next big Linux distro - Copper 
