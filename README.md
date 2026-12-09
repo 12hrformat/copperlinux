@@ -2,14 +2,15 @@
 
 # Copper Linux
 
-### Linux isn't one-size-fits-all. Copper isn't trying to be.
+### The next big Linux distro - Copper 
 
 An independent Linux distribution built from source. Copper comes with systemd as PID 1, Bash and Zsh, and its own package manager, Ingot. Choose a desktop, install what you need, and help shape what comes next.
+
+before you ask; No it's not based on Debian or Arch or any other pre-built Linux distro, this is **copper** it's independent meaning everything is our own (including our pkg manager)
 
 [Website](https://12hrformat.github.io/copperlinux-site/) · [Download Copper](https://github.com/12hrformat/copperlinux/releases/tag/v1.2.0-alpha.1) · [Contribute](https://github.com/12hrformat/copperlinux/issues)
 
 </div>
-
 ---
 
 ## Take a look
