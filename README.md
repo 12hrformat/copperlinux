@@ -2,6 +2,10 @@
 
 # Copper Linux
 
+<p align="center">
+  <img src="screenshots/Copper-main.png" alt="Copper Linux logo" width="90%" />
+</p>
+
 ### The next big Linux distro - Copper 
 
 An independent Linux distribution built from source. Copper comes with systemd as PID 1, Bash and Zsh, and its own package manager, Ingot. Choose a desktop, install what you need, and help shape what comes next.
