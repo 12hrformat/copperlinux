@@ -518,10 +518,16 @@ build_musl() {
       # The tools stage is linked statically via CFLAGS/LDFLAGS below, but a
       # libtool package can still emit a dynamically linked musl executable
       # (xz did). Build the loader too so those binaries are not dead on arrival.
-      CC=gcc ./configure --prefix="$SYS" --enable-shared
+      # syslibdir must land inside $SYS: musl defaults it to /lib, which would
+      # install the dynamic loader outside the cached sysroot and leave the
+      # image without /lib/ld-musl-x86_64.so.1.
+      CC=gcc ./configure --prefix="$SYS" --syslibdir="$SYS/lib" --enable-shared
       make -j"$JOBS"; make install
     popd >/dev/null
     [ -x "$SYS/bin/musl-gcc" ] || { echo "musl build failed"; exit 1; }
+    [ -e "$SYS/lib/ld-musl-x86_64.so.1" ] || {
+      echo "musl: dynamic loader missing from $SYS/lib after install (syslibdir wrong?)" >&2
+      exit 1; }
     printf 'int main(void){return 0;}\n' \
       | "$SYS/bin/musl-gcc" -x c - -o "$WORK/.musl-cc-test" \
       || { echo "musl: freshly built toolchain at $SYS cannot link"; exit 1; }
@@ -532,6 +538,9 @@ build_musl() {
   # with "required file not found" on a machine with no /lib/ld-musl-*.so.1.
   mkdir -p "$TGT/lib"
   cp -a "$SYS"/lib/ld-musl-x86_64.so.1 "$SYS"/lib/libc.musl-x86_64.so.1 "$TGT/lib/" 2>/dev/null || :
+  [ -e "$TGT/lib/ld-musl-x86_64.so.1" ] || {
+    echo "musl: failed to stage ld-musl-x86_64.so.1 into $TGT/lib" >&2
+    exit 1; }
   # everything userland from here on is static musl binaries
   export PATH="$SYS/bin:$PATH"
   export CC=musl-gcc
