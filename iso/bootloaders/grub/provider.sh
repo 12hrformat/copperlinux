@@ -14,6 +14,8 @@ bootloader_configure() { # bootloader_configure <tgt>
       print "# Copper Linux"
       print "set timeout=5"
       print "set default=0"
+      print "set gfxmode=1920x1080,auto"
+      print "set gfxpayload=keep"
       print ""
     }
     /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
@@ -21,9 +23,11 @@ bootloader_configure() { # bootloader_configure <tgt>
     {
       printf "menuentry \"%s\" {\n", $2
       print "    insmod all_video"
+      print "    insmod gfxterm"
       print "    insmod iso9660"
       print "    insmod part_msdos"
       print "    search --set=root --file /boot/grub/grub.cfg"
+      print "    terminal_output gfxterm"
       printf "    linux /boot/vmlinuz %s\n", $3
       print "    initrd /boot/initrd.img"
       print "}"

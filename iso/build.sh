@@ -398,9 +398,15 @@ build_kernel() {
       --enable SND_HWDEP --enable SND_HDA --enable SND_HDA_INTEL \
       --enable SND_HDA_GENERIC --enable SND_HDA_CODEC_SIGMATEL \
       --enable SND_HDA_CODEC_REALTEK --enable SND_HDA_CODEC_ANALOG \
-      --enable SND_HDA_CODEC_HDMI \
+      --enable SND_HDA_CODEC_HDMI --enable SND_HDA_CODEC_CA0110 \
+      --enable SND_HDA_CODEC_CA0132 --enable SND_HDA_CODEC_CIRRUS \
+      --enable SND_HDA_CODEC_CMEDIA --enable SND_HDA_CODEC_CONEXANT \
+      --enable SND_HDA_CODEC_VIA --enable SND_HDA_CODEC_SI3054 \
+      --enable SND_HDA_CODEC_SENARYTECH --enable SND_HDA_CODEC_CS8409 \
+      --enable SND_INTEL_DSP_CONFIG --enable SND_HDA_INTEL_HDMI_SILENT_STREAM \
       --enable SND_ENS1370 --enable SND_ENS1371 --enable SND_AC97_CODEC \
-      --enable SND_USB_AUDIO
+      --enable SND_USB_AUDIO --enable SND_USB_AUDIO_MIDI_V2 \
+      --enable SND_VIRTIO
     # vmxnet3 was renamed at some point around 6.12; asking for both names
     # costs nothing, since kconfig drops whichever one doesn't exist.
     #
