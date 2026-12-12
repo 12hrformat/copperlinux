@@ -528,6 +528,11 @@ XDG_SESSION_DESKTOP=hyprland
 DESKTOP_SESSION=hyprland
 export XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION
 
+# VMware SVGA/vmwgfx: software cursors avoid cursor glitches on virtual GPUs.
+if [ -d /sys/module/vmwgfx ]; then
+    export WLR_NO_HARDWARE_CURSORS=1
+fi
+
 # Give libxkbcommon an explicit installed rules tree and US layout, so an
 # inherited desktop setting cannot leave a keyboard without a usable keymap.
 XKB_CONFIG_ROOT=${XKB_CONFIG_ROOT:-/usr/share/X11/xkb}
