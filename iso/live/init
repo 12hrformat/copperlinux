@@ -65,9 +65,13 @@ rescue() {
 
 MEDIA=""
 find_media() {
-    for dev in /dev/sr[0-9]* /dev/sd[a-z] /dev/sd[a-z][0-9]* \
-               /dev/hd[a-z] /dev/hd[a-z][0-9]* /dev/vd[a-z] /dev/vd[a-z][0-9]* \
-               /dev/nvme0n1p[0-9]*; do
+    for dev in /dev/sr[0-9]* \
+               /dev/sd[a-z] /dev/sd[a-z][0-9]* \
+               /dev/hd[a-z] /dev/hd[a-z][0-9]* \
+               /dev/vd[a-z] /dev/vd[a-z][0-9]* \
+               /dev/xvd[a-z] /dev/xvd[a-z][0-9]* \
+               /dev/nvme[0-9]*n[0-9]*p[0-9]* /dev/nvme[0-9]*n[0-9]* \
+               /dev/mmcblk[0-9]*p[0-9]* /dev/mmcblk[0-9]*; do
         [ -b "$dev" ] || continue
         /bin/busybox mount -t iso9660 -o ro "$dev" /mnt/root 2>/dev/null || continue
 # The marker is written by build_iso for every bootloader; grub.cfg is a
@@ -99,11 +103,12 @@ say "initramfs up, medium is $MEDIA"
 # The device the upper actually landed on. Empty means RAM.
 UPPER_DEV=""
 find_upper() {
-    for dev in /dev/sd[a-z][0-9]* /dev/sd[a-z] \
-               /dev/vd[a-z][0-9]* /dev/vd[a-z] \
+    for dev in /dev/sd[a-z] /dev/sd[a-z][0-9]* \
                /dev/hd[a-z] /dev/hd[a-z][0-9]* \
-               /dev/nvme[0-9]n[0-9]p[0-9]* /dev/nvme[0-9]n[0-9] \
-               /dev/mmcblk[0-9]p[0-9]* /dev/mmcblk[0-9]; do
+               /dev/vd[a-z] /dev/vd[a-z][0-9]* \
+               /dev/xvd[a-z] /dev/xvd[a-z][0-9]* \
+               /dev/nvme[0-9]*n[0-9]* /dev/nvme[0-9]*n[0-9]*p[0-9]* \
+               /dev/mmcblk[0-9]* /dev/mmcblk[0-9]*p[0-9]*; do
         [ -b "$dev" ] || continue
         # Never the disc we booted from, and never a partition of it.
         [ "$dev" = "$MEDIA" ] && continue
