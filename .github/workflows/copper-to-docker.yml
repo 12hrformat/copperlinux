@@ -94,3 +94,199 @@ jobs:
 
       - name: Stage Sudo
         run: sudo env JOBS="$JOBS" bash iso/build.sh sudo
+
+      # This adds the systemd payload while retaining Copper's normal
+      # copper-init boot configuration in the unified rootfs. Docker itself
+      # will start Bash, not either init system.
+      - name: Assemble the unified Copper userspace
+        id: build-userspace
+        run: sudo env JOBS="$JOBS" bash iso/build.sh unified
+
+      - name: Save completed Copper build cache
+        if: steps.build-userspace.outcome == 'success' && steps.copper-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: iso/work
+          key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**', 'src/**', 'tests/**') }}
+
+      - name: Verify the complete staged userspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOTFS="$GITHUB_WORKSPACE/iso/work/rootfs"
+
+          required_executables=(
+            bin/busybox
+            usr/bin/bash
+            usr/bin/zsh
+            usr/bin/ingot
+            usr/bin/copper-init
+            usr/bin/copper-firstboot
+            usr/bin/startxfce
+            usr/bin/startniri
+            usr/bin/Xorg
+            usr/bin/niri
+            usr/bin/waybar
+            usr/bin/plymouth
+            usr/sbin/plymouthd
+            usr/bin/sudo
+            lib/systemd/systemd
+          )
+
+          for path in "${required_executables[@]}"; do
+            if [[ ! -x "$ROOTFS/$path" ]]; then
+              echo "::error::Required Copper component is missing or not executable: /$path"
+              exit 1
+            fi
+          done
+
+          for path in \
+            etc/os-release \
+            etc/sudoers \
+            usr/share/plymouth/themes/copper/copper.plymouth \
+            usr/share/copper/niri-skel/.config/niri/config.kdl; do
+            if [[ ! -s "$ROOTFS/$path" ]]; then
+              echo "::error::Required Copper file is missing or empty: /$path"
+              exit 1
+            fi
+          done
+
+          if ! grep -qx 'ID=copper' "$ROOTFS/etc/os-release"; then
+            echo "::error::The staged rootfs does not identify itself as Copper Linux."
+            exit 1
+          fi
+
+          # Copper's old standalone shell is not part of the current
+          # container interface. Keep the full rootfs but remove any stale
+          # compiled copy restored from an older build cache.
+          sudo rm -f "$ROOTFS/usr/bin/copper-sh"
+          if [[ -e "$ROOTFS/usr/bin/copper-sh" || -L "$ROOTFS/usr/bin/copper-sh" ]]; then
+            echo "::error::The removed copper-sh binary is still present."
+            exit 1
+          fi
+
+          sudo mkdir -p "$ROOTFS/root"
+          sudo chown 0:0 "$ROOTFS/root"
+
+          sudo_mode="$(stat -c '%a' "$ROOTFS/usr/bin/sudo")"
+          if [[ "$sudo_mode" != "4755" ]]; then
+            echo "::error::Sudo lost its setuid permissions (expected 4755, got $sudo_mode)."
+            exit 1
+          fi
+
+          version="$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ROOTFS/etc/os-release" | head -n1)"
+          if [[ -z "$version" ]]; then
+            echo "::error::Could not read Copper VERSION_ID from /etc/os-release."
+            exit 1
+          fi
+          echo "COPPER_VERSION=$version" >> "$GITHUB_ENV"
+          echo "Copper $version full userspace is staged and passed file checks."
+          sudo du -sh "$ROOTFS"
+
+      - name: Prepare complete root filesystem as Docker build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOTFS="$GITHUB_WORKSPACE/iso/work/rootfs"
+          CONTEXT="$RUNNER_TEMP/copper-docker-context"
+          mkdir -p "$CONTEXT"
+
+          # Archive the entire staged filesystem, not a hand-picked list of
+          # binaries. Numeric ownership, setuid bits, symlinks, ACLs, and
+          # extended attributes are retained for the image extraction step.
+          sudo tar --numeric-owner --xattrs --acls \
+            -czf "$CONTEXT/rootfs.tar.gz" -C "$ROOTFS" .
+          sudo chown "$(id -u):$(id -g)" "$CONTEXT/rootfs.tar.gz"
+
+          cat > "$CONTEXT/Dockerfile" <<'DOCKERFILE'
+          FROM scratch
+          ADD rootfs.tar.gz /
+          ARG COPPER_VERSION=unknown
+          ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+              HOME="/root" \
+              SHELL="/usr/bin/bash" \
+              TERM="xterm-256color"
+          WORKDIR /root
+          LABEL org.opencontainers.image.title="Copper Linux" \
+                org.opencontainers.image.description="Full Copper Linux userspace including XFCE, Niri, Plymouth, Sudo, Ingot and the systemd payload. Runs Bash as the container shell and uses the host kernel; not a bootable ISO." \
+                org.opencontainers.image.version="${COPPER_VERSION}" \
+                org.opencontainers.image.source="https://github.com/12hrformat/copperlinux"
+          ENTRYPOINT ["/usr/bin/bash"]
+          CMD ["--login"]
+          DOCKERFILE
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the full Copper container image
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --build-arg "COPPER_VERSION=$COPPER_VERSION" \
+            --load \
+            --tag copperlinux-container:ci \
+            "$RUNNER_TEMP/copper-docker-context"
+
+      - name: Smoke-test full Copper userspace in Docker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker run --rm copperlinux-container:ci -lc '
+            set -e
+            test "$SHELL" = /usr/bin/bash
+            test -x /usr/bin/bash
+            test -x /usr/bin/zsh
+            test -x /bin/busybox
+            test -x /usr/bin/ingot
+            test -x /usr/bin/startxfce
+            test -x /usr/bin/startniri
+            test -x /usr/bin/Xorg
+            test -x /usr/bin/niri
+            test -x /usr/bin/waybar
+            test -x /usr/bin/plymouth
+            test -x /usr/sbin/plymouthd
+            test -x /usr/bin/sudo
+            test -x /lib/systemd/systemd
+            test ! -e /usr/bin/copper-sh
+            grep -qx "ID=copper" /etc/os-release
+            echo "Copper full userspace container test passed"
+          '
+
+          docker run --rm copperlinux-container:ci \
+            -lc 'zsh --version >/dev/null && echo "Zsh runtime test passed"'
+
+          docker run --rm copperlinux-container:ci \
+            -lc '/lib/systemd/systemd --version >/dev/null && echo "Systemd payload test passed"'
+
+      - name: Sign in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: 12hrformat
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Publish Copper to Docker Hub
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="${DOCKERHUB_USERNAME}/copperlinux"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          docker tag copperlinux-container:ci "$IMAGE:$DOCKER_TAG"
+          docker tag copperlinux-container:ci "$IMAGE:sha-$SHORT_SHA"
+
+          docker push "$IMAGE:$DOCKER_TAG"
+          docker push "$IMAGE:sha-$SHORT_SHA"
+
+          {
+            echo "### Published Copper Linux container"
+            echo
+            echo "- Version: \`$COPPER_VERSION\`"
+            echo "- Image: \`$IMAGE:$DOCKER_TAG\`"
+            echo "- Docker Hub: https://hub.docker.com/r/12hrformat/copperlinux"
+            echo "- Commit image: \`$IMAGE:sha-$SHORT_SHA\`"
+            echo "- Run Bash: \`docker run -it --rm $IMAGE:$DOCKER_TAG\`"
+            echo "- Run Zsh: \`docker run -it --rm --entrypoint /usr/bin/zsh $IMAGE:$DOCKER_TAG --login\`"
+            echo
+            echo "This container includes Copper's userspace, not its own kernel or bootloader."
+          } >> "$GITHUB_STEP_SUMMARY"
