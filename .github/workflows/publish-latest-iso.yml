@@ -1,0 +1,120 @@
+name: Publish latest Copper Linux ISO
+
+on:
+  workflow_dispatch:
+
+# Read build artifacts and update GitHub Release assets.
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-copper-linux-iso
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish ISO to the newest release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Find the newest successful main-branch ISO build
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # The build workflow uploads an artifact named "copper-iso".
+          # Search successful main-branch runs newest-first and skip expired artifacts.
+          runs_json="$(gh api "repos/${REPO}/actions/workflows/build-iso.yml/runs?branch=main&status=completed&per_page=100")"
+
+          run_ids="$(jq -r '.workflow_runs[] | select(.conclusion == "success") | .id' <<< "$runs_json")"
+          if [[ -z "$run_ids" ]]; then
+            echo "::error::No successful build-iso runs were found on main."
+            exit 1
+          fi
+
+          selected_run=""
+          while IFS= read -r candidate_run; do
+            [[ -n "$candidate_run" ]] || continue
+
+            artifact_id="$(gh api "repos/${REPO}/actions/runs/${candidate_run}/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.name == "copper-iso" and .expired == false)][0].id // empty')"
+
+            if [[ -n "$artifact_id" ]]; then
+              selected_run="$candidate_run"
+              echo "Found copper-iso artifact ${artifact_id} in run ${selected_run}."
+              break
+            fi
+          done <<< "$run_ids"
+
+          if [[ -z "$selected_run" ]]; then
+            echo "::error::No unexpired copper-iso artifact was found in the latest 100 successful main-branch builds."
+            exit 1
+          fi
+
+          echo "run_id=${selected_run}" >> "$GITHUB_OUTPUT"
+
+      - name: Download copper-iso artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: copper-iso
+          path: ${{ runner.temp }}/copper-iso
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.source.outputs.run_id }}
+
+      - name: Replace the ISO asset on the newest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DOWNLOAD_DIR: ${{ runner.temp }}/copper-iso
+        run: |
+          set -euo pipefail
+
+          iso_file="$(find "$DOWNLOAD_DIR" -type f -iname '*.iso' -print -quit)"
+          if [[ -z "$iso_file" ]]; then
+            echo "::error::The downloaded copper-iso artifact did not contain an .iso file."
+            find "$DOWNLOAD_DIR" -maxdepth 3 -type f -print || true
+            exit 1
+          fi
+
+          # Keep the release asset filename stable across every upload.
+          release_file="$RUNNER_TEMP/copper.iso"
+          cp "$iso_file" "$release_file"
+
+          iso_size="$(stat -c '%s' "$release_file")"
+          if [[ "$iso_size" -le 0 ]]; then
+            echo "::error::The downloaded ISO is empty."
+            exit 1
+          fi
+
+          checksum="$(sha256sum "$release_file" | awk '{print $1}')"
+          echo "ISO size: ${iso_size} bytes"
+          echo "SHA-256: ${checksum}"
+
+          releases_json="$(gh api "repos/${REPO}/releases?per_page=100")"
+          release_tag="$(jq -r '[.[] | select(.draft == false and .published_at != null)][0].tag_name // empty' <<< "$releases_json")"
+
+          if [[ -z "$release_tag" ]]; then
+            echo "::error::No published release exists in ${REPO}; create a release first."
+            exit 1
+          fi
+
+          echo "Updating newest published release: ${release_tag}"
+          gh release upload "$release_tag" "${release_file}#copper.iso" \
+            --clobber \
+            --repo "$REPO"
+
+          {
+            printf '### Copper Linux ISO published\n'
+            printf -- '- **Repository:** https://github.com/%s\n' "$REPO"
+            printf -- '- **Release tag:** `%s`\n' "$release_tag"
+            printf -- '- **Asset:** `copper.iso`\n'
+            printf -- '- **Size:** %s bytes\n' "$iso_size"
+            printf -- '- **SHA-256:** `%s`\n' "$checksum"
+          } >> "$GITHUB_STEP_SUMMARY"
