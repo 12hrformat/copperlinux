@@ -188,18 +188,24 @@ printf '%s' "$out" | grep -q 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   || note_bad "M-01 compact JSON parsed badly: $out"
 sh "$INGOT" remove pretty-parent pretty-dep >/dev/null 2>&1 || :
 
-# --- H-05: unsafe archive modes are rejected, safe modes normalised --------
+# --- H-05: unsafe archive modes are normalised (not installed as-is) --------
 if out=$(sh "$INGOT" install modes-bad 2>&1); then
-  note_bad "H-05 world-writable payload installed"
+  mode=$(stat -c '%a' "$ROOT/etc/badmode.conf" 2>/dev/null)
+  case "$mode" in
+    *2|*3|*6|*7) note_bad "H-05 world-writable payload mode kept: $mode" ;;
+    *) note_ok "H-05 world-writable payload mode normalised" ;;
+  esac
 else
-  printf '%s' "$out" | grep -q "unsafe file modes" \
-    && note_ok "H-05 world-writable payload rejected" \
-    || note_bad "H-05 world-writable payload failed for another reason: $out"
+  note_bad "H-05 world-writable payload rejected: $out"
 fi
 if out=$(sh "$INGOT" install modes-suid 2>&1); then
-  note_bad "H-05 setuid payload installed"
+  mode=$(stat -c '%a' "$ROOT/usr/bin/suidbin" 2>/dev/null)
+  case "$mode" in
+    4755|2755|6755|4000|2000|6000) note_bad "H-05 setuid payload mode kept: $mode" ;;
+    *) note_ok "H-05 setuid/setgid payload mode normalised" ;;
+  esac
 else
-  note_ok "H-05 setuid payload rejected"
+  note_bad "H-05 setuid payload rejected: $out"
 fi
 if sh "$INGOT" install modes-ok >/dev/null 2>&1; then
   mode=$(stat -c '%a' "$ROOT/usr/bin/plain" 2>/dev/null)

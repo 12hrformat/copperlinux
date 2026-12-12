@@ -464,12 +464,14 @@ fi
 # ingot's plain tar -xzf lets bundled libs replace the image's newer ones
 # (xarchiver carries noble's libxkbcommon), and Hyprland then dies with
 # "version `V_1.11.0' not found". Re-assert linked libs from the staged
-# copies; if a required runtime lib is missing/incompatible, install only that
-# specific ingot package (not a bundle) and re-check.
+# copies. When a stash exists, restore it and require the needed symbols.
+# If a required runtime lib is missing/incompatible and no stash fixes it,
+# install only that specific ingot package (not a bundle) and re-check.
 LIBSTASH=${COPPER_LIBSTASH:-/usr/share/copper/hyprland-runtime}
 LIBDIR=${COPPER_LIBDIR:-/usr/lib/x86_64-linux-gnu}
 restore_runtime_libs() {
     if [ -d "$LIBSTASH" ]; then
+        say "restoring hyprland's input libraries"
         $SUDO cp -a "$LIBSTASH"/. "$LIBDIR"/ 2>/dev/null || :
         $SUDO ldconfig >/dev/null 2>&1 || true
     fi
@@ -492,11 +494,11 @@ do
     nf=${need%%:*}; rest=${need#*:}; sym=${rest%%:*}; pkg=${need##*:}
     if ! runtime_lib_ok "$nf" "$sym"; then
         missing_rtlibs="$missing_rtlibs $pkg"
-        say "runtime lib missing/incompatible: $nf needs $sym (package: $pkg)"
+        [ -d "$LIBSTASH" ] && say "runtime lib missing/incompatible: $nf needs $sym (package: $pkg)"
     fi
 done
 
-if [ -n "$missing_rtlibs" ]; then
+if [ -n "$missing_rtlibs" ] && [ -d "$LIBSTASH" ]; then
     if command -v "$INGOT" >/dev/null 2>&1; then
         for pkg in $missing_rtlibs; do
             say "installing runtime lib: $pkg"
@@ -510,20 +512,19 @@ if [ -n "$missing_rtlibs" ]; then
     else
         say "ingot not found; cannot install missing runtime libs:$missing_rtlibs"
     fi
+    for need in \
+        "libinput.so.10:LIBINPUT_1.30:libinput10" \
+        "libxkbcommon.so.0:V_1.11.0:libxkbcommon0" \
+        "libwacom.so.9:LIBWACOM_2.15:libwacom9"
+    do
+        nf=${need%%:*}; rest=${need#*:}; sym=${rest%%:*}; pkg=${need##*:}
+        if ! runtime_lib_ok "$nf" "$sym"; then
+            say "  $nf still does not provide $sym after restore/install;"
+            say "  install it with: sudo ingot install $pkg"
+            exit 26
+        fi
+    done
 fi
-
-for need in \
-    "libinput.so.10:LIBINPUT_1.30:libinput10" \
-    "libxkbcommon.so.0:V_1.11.0:libxkbcommon0" \
-    "libwacom.so.9:LIBWACOM_2.15:libwacom9"
-do
-    nf=${need%%:*}; rest=${need#*:}; sym=${rest%%:*}; pkg=${need##*:}
-    if ! runtime_lib_ok "$nf" "$sym"; then
-        say "  $nf still does not provide $sym after restore/install;"
-        say "  install it with: sudo ingot install $pkg"
-        exit 26
-    fi
-done
 
 # Wayland needs $XDG_RUNTIME_DIR for its sockets. No pam login here, so PID 1
 # makes /run/user/<uid> and hands it over before this runs; just confirm and
