@@ -60,12 +60,19 @@ jobs:
       # and launchers to have already been staged.
 
           # Restore the ISO build cache before running any build stages.
+
+      - name: Calculate Copper build cache key
+        id: copper-cache-key
+        shell: bash
+        run: |
+          echo "key=copper-docker-${{ runner.os }}-${{ hashFiles('iso/**') }}" >> "$GITHUB_OUTPUT"
+
       - name: Restore Copper build cache
         id: copper-cache
         uses: actions/cache/restore@v4
         with:
           path: iso/work
-          key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**') }}
+          key: ${{ steps.copper-cache-key.outputs.key }}
           restore-keys: |
             copper-docker-${{ runner.os }}-
             copper-work-
@@ -106,7 +113,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: iso/work
-          key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**') }}
+          key: ${{ steps.copper-cache-key.outputs.key }}
 
       - name: Verify the complete staged userspace
         shell: bash
