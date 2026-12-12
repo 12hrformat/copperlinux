@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: iso/work
-          key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**', 'src/**', 'tests/**') }}
+          key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**') }}
           restore-keys: |
             copper-docker-${{ runner.os }}-
             copper-work-
@@ -107,7 +107,20 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: iso/work
-          key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**', 'src/**', 'tests/**') }}
+          key: copper-docker-${{ runner.os }}-
+      # Reuse the ISO workflow's staged source tree when available. Its cache
+      # is created before the unified/systemd stage, so this job completes it
+      # and saves a Docker-specific cache for subsequent publications.
+      - name: Restore Copper build cache
+        id: copper-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: iso/work
+          key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**') }}
+          restore-keys: |
+            copper-docker-${{ runner.os }}-
+            copper-work-
+
 
       - name: Verify the complete staged userspace
         shell: bash
