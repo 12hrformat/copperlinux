@@ -484,40 +484,25 @@ runtime_lib_ok() { # file symbol
 
 restore_runtime_libs
 
-# file:symbol:ingot-package (installed individually as needed)
-missing_rtlibs=
-for need in \
-    "libinput.so.10:LIBINPUT_1.30:libinput10" \
-    "libxkbcommon.so.0:V_1.11.0:libxkbcommon0" \
-    "libwacom.so.9:LIBWACOM_2.15:libwacom9"
-do
-    nf=${need%%:*}; rest=${need#*:}; sym=${rest%%:*}; pkg=${need##*:}
-    if ! runtime_lib_ok "$nf" "$sym"; then
-        missing_rtlibs="$missing_rtlibs $pkg"
-        [ -d "$LIBSTASH" ] && say "runtime lib missing/incompatible: $nf needs $sym (package: $pkg)"
-    fi
-done
-
-if [ -n "$missing_rtlibs" ] && [ -d "$LIBSTASH" ]; then
-    if command -v "$INGOT" >/dev/null 2>&1; then
-        for pkg in $missing_rtlibs; do
-            say "installing runtime lib: $pkg"
-            if $SUDO "$INGOT" install "$pkg"; then
-                :
-            else
-                say "  could not install $pkg"
-            fi
-        done
-        restore_runtime_libs
-    else
-        say "ingot not found; cannot install missing runtime libs:$missing_rtlibs"
-    fi
+# When a stash exists, restore known-good libs and ensure required symbols are
+# present. If a symbol is missing, install only that specific ingot package.
+if [ -d "$LIBSTASH" ]; then
     for need in \
         "libinput.so.10:LIBINPUT_1.30:libinput10" \
         "libxkbcommon.so.0:V_1.11.0:libxkbcommon0" \
         "libwacom.so.9:LIBWACOM_2.15:libwacom9"
     do
         nf=${need%%:*}; rest=${need#*:}; sym=${rest%%:*}; pkg=${need##*:}
+        # only manage libs present on this system or provided by stash
+        [ -e "$LIBDIR/$nf" ] || [ -e "$LIBSTASH/$nf" ] || continue
+        if ! runtime_lib_ok "$nf" "$sym"; then
+            if command -v "$INGOT" >/dev/null 2>&1; then
+                say "runtime lib missing/incompatible: $nf needs $sym (package: $pkg)"
+                say "installing runtime lib: $pkg"
+                $SUDO "$INGOT" install "$pkg" >/dev/null 2>&1 || say "  could not install $pkg"
+                restore_runtime_libs
+            fi
+        fi
         if ! runtime_lib_ok "$nf" "$sym"; then
             say "  $nf still does not provide $sym after restore/install;"
             say "  install it with: sudo ingot install $pkg"
