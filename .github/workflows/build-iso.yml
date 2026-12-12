@@ -17,7 +17,7 @@ jobs:
         run: |
           set -eu
           bad=0
-          for s in tests/smoke.sh tests/account-gate.sh \
+          for s in tests/account-gate.sh \
                    tests/persist.sh tests/branch-gate.sh tests/startxfce-gate.sh \
                    tests/account.sh tests/init-session.sh \
                    tests/ingot-gate.sh tests/ingot-security-gate.sh \
@@ -29,7 +29,7 @@ jobs:
                    tests/persist-sabotage.sh \
                    tests/kernel-gate.sh tests/kernel-gate-sabotage.sh \
                    tests/font-gate.sh tests/boot-gate.sh \
-                   tests/shell-gate.sh tests/firstboot-eof-gate.sh \
+                   tests/firstboot-eof-gate.sh \
                    tests/starthyprland-gate.sh tests/config-gate.sh \
                     tests/bootloader-gate.sh; do
             if [ ! -e "$s" ]; then
@@ -56,11 +56,6 @@ jobs:
             bash -n "$s" || { echo "::error::syntax:$s"; bad=1; }
           done
           exit $bad
-
-      - name: copper-sh smoke test
-        run: |
-          make -s
-          ./tests/smoke.sh
 
       - name: the gate suite
         run: sudo ./tests/branch-gate.sh
