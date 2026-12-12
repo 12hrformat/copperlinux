@@ -93,34 +93,79 @@ find_media || rescue "no Copper medium: looked for an iso9660 filesystem with /b
 say "initramfs up, medium is $MEDIA"
 
 # Writable top layer over the read-only ISO: RAM, or a disk the user handed over.
-# A disk qualifies only by the COPPER label the wizard writes; no guess touches a
-# disk, and a broken labeled disk falls back to RAM rather than costing a boot.
+# Default: auto-find a filesystem labeled COPPER on any block disk (SATA/IDE/SCSI,
+# NVMe, USB, MMC, virtio, Xen, mapper, etc.) using label lookup first, then a
+# broad device scan. This is the same basic model as Debian/Arch live persistence:
+# identify the persistence volume by filesystem identity, not by device name.
 #
+# Optional kernel arg: copper.persist=<device|LABEL=...|UUID=...|auto|off>
 # upper/ and work/ are made INSIDE whatever gets mounted: a directory created
 # before a mount is covered by it, so the overlay would fail with ENOENT on
 # upperdir even though the mount below looks healthy (build.sh pre-creates them too).
 
 # The device the upper actually landed on. Empty means RAM.
 UPPER_DEV=""
+_upper_use_candidate() {
+    cand=$1
+    [ -n "$cand" ] || return 1
+    [ -b "$cand" ] || return 1
+    # Never the disc we booted from, and never a partition of it.
+    [ "$cand" = "$MEDIA" ] && return 1
+    case "$cand"  in "$MEDIA"*) return 1 ;; esac
+    case "$MEDIA" in "$cand"*)  return 1 ;; esac
+    # Anything already mounted belongs to somebody else.
+    /bin/busybox grep -q "^$cand " /proc/mounts 2>/dev/null && return 1
+    UPPER_DEV="$cand"
+    return 0
+}
+
 find_upper() {
+    persist_arg=
+    for arg in $cmdline; do
+        case "$arg" in copper.persist=*) persist_arg=${arg#copper.persist=} ;; esac
+    done
+    [ "$persist_arg" = "off" ] && return 1
+
+    cand=
+    case "$persist_arg" in
+        ''|auto)
+            # Label lookup works across all disk/controller types.
+            cand=$(/bin/busybox findfs LABEL=COPPER 2>/dev/null || :)
+            [ -n "$cand" ] || cand=$(/bin/busybox blkid -L COPPER 2>/dev/null || :)
+            [ -n "$cand" ] || cand=/dev/disk/by-label/COPPER
+            ;;
+        LABEL=*|UUID=*|PARTLABEL=*|PARTUUID=*)
+            cand=$(/bin/busybox findfs "$persist_arg" 2>/dev/null || :)
+            [ -n "$cand" ] || cand=$(/bin/busybox blkid -t "$persist_arg" -o device 2>/dev/null | /bin/busybox sed -n '1p')
+            ;;
+        /dev/*)
+            cand=$persist_arg
+            ;;
+        *)
+            cand=$(/bin/busybox findfs "$persist_arg" 2>/dev/null || :)
+            [ -n "$cand" ] || cand=$persist_arg
+            ;;
+    esac
+
+    if _upper_use_candidate "$cand"; then
+        return 0
+    fi
+
+    # Fallback: scan block devices/partitions by COPPER label (any disk type).
     for dev in /dev/sd[a-z] /dev/sd[a-z][0-9]* \
                /dev/hd[a-z] /dev/hd[a-z][0-9]* \
                /dev/vd[a-z] /dev/vd[a-z][0-9]* \
                /dev/xvd[a-z] /dev/xvd[a-z][0-9]* \
                /dev/nvme[0-9]*n[0-9]* /dev/nvme[0-9]*n[0-9]*p[0-9]* \
-               /dev/mmcblk[0-9]* /dev/mmcblk[0-9]*p[0-9]*; do
+               /dev/mmcblk[0-9]* /dev/mmcblk[0-9]*p[0-9]* \
+               /dev/ubd* /dev/pmem* /dev/mapper/* /dev/disk/by-label/*; do
         [ -b "$dev" ] || continue
-        # Never the disc we booted from, and never a partition of it.
-        [ "$dev" = "$MEDIA" ] && continue
-        case "$dev"  in "$MEDIA"*) continue ;; esac
-        case "$MEDIA" in "$dev"*)  continue ;; esac
-        # Anything already mounted belongs to somebody else.
-        /bin/busybox grep -q "^$dev " /proc/mounts 2>/dev/null && continue
-        # One probe per candidate: ask the filesystem for its own label.
-        info=$(/bin/busybox blkid "$dev" 2>/dev/null) || continue
+        _upper_use_candidate "$dev" || continue
+        info=$(/bin/busybox blkid "$dev" 2>/dev/null) || { UPPER_DEV=""; continue; }
         case "$info" in
-            *'LABEL="COPPER"'*) UPPER_DEV="$dev"; return 0 ;;
+            *'LABEL="COPPER"'*) return 0 ;;
         esac
+        UPPER_DEV=""
     done
     return 1
 }
