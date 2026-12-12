@@ -26,13 +26,27 @@
 
 set -u
 
+# Some broken images leave /dev/null unwritable/broken; avoid noisy redirection failures.
+NULLDEV=/dev/null
+if [ ! -c /dev/null ] || [ ! -w /dev/null ]; then
+    if [ "$(id -u 2>/dev/null)" = 0 ]; then
+        rm -f /dev/null 2>/dev/null || :
+        mknod -m 666 /dev/null c 1 3 2>/dev/null || :
+        chmod 666 /dev/null 2>/dev/null || :
+    fi
+fi
+if [ ! -c /dev/null ] || [ ! -w /dev/null ]; then
+    NULLDEV="${TMPDIR:-/tmp}/starthyprland-null"
+    : > "$NULLDEV" 2>/dev/null || NULLDEV=/tmp/starthyprland-null
+fi
+
 # Electron/AppImage runtimes unpack native modules into TMPDIR and mmap them
 # PROT_EXEC. /tmp is mounted noexec, so a desktop launch without a login shell
 # leaves those modules unusable; give the session a private exec-capable dir.
 if [ -z "${TMPDIR:-}" ] && [ -n "${HOME:-}" ]; then
     TMPDIR=$HOME/.copper-tmp
-    mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=$HOME
-    chmod 700 "$TMPDIR" 2>/dev/null || :
+    mkdir -p "$TMPDIR" 2>"$NULLDEV" || TMPDIR=$HOME
+    chmod 700 "$TMPDIR" 2>"$NULLDEV" || :
     export TMPDIR
 fi
 
@@ -105,7 +119,7 @@ EOF
 
 # A user that will not even get a seat is a user with a dead pointer -- say so
 # before Hyprland starts.
-if ! id -nG 2>/dev/null | grep -qw _seatd; then
+if ! id -nG 2>"$NULLDEV" | grep -qw _seatd; then
     say "warning: this account is not in the _seatd group, so input may not work"
     say "  fix: sudo addgroup $(id -un) _seatd   (then log out and back in)"
 fi
@@ -114,7 +128,7 @@ fi
 # uninitialized, and drops ones whose only tag is ID_INPUT, not ID_INPUT_*.
 # No udev daemon here, so PID 1 writes one record per input device at boot
 # (seed_udev_input_db in copper-init.c); say which half is missing.
-if [ -d "$INPUT_SYS" ] && ! ls "$UDEV_DATA"/c* >/dev/null 2>&1; then
+if [ -d "$INPUT_SYS" ] && ! ls "$UDEV_DATA"/c* >"$NULLDEV" 2>&1; then
     say "warning: no libudev records under $UDEV_DATA, so libinput will take no"
     say "  input device and the session will have a dead pointer and no keyboard."
     say "  PID 1 writes one record per input device at boot, so none here means"
@@ -125,12 +139,12 @@ elif [ -d "$INPUT_SYS" ]; then
     dropped=no
     for dev in "$INPUT_SYS"/input*; do
         [ -d "$dev" ] || continue
-        devname=$(cat "$dev/name" 2>/dev/null)
+        devname=$(cat "$dev/name" 2>"$NULLDEV")
         for node in "$dev"/event*; do
             [ -d "$node" ] || continue
-            num=$(cat "$node/dev" 2>/dev/null)
+            num=$(cat "$node/dev" 2>"$NULLDEV")
             rec="$UDEV_DATA/c$num"
-            tags=$(grep 'E:ID_INPUT_' "$rec" 2>/dev/null)
+            tags=$(grep 'E:ID_INPUT_' "$rec" 2>"$NULLDEV")
             what=""
             for t in $tags; do what="$what $t"; done
             if [ -z "$what" ]; then
@@ -194,10 +208,10 @@ report_check() {
     # dies on a missing .so says so here instead of after the user has logged in.
     if [ "$have_hyprland" != 1 ]; then
         say "runtime libraries: cannot check (no compositor)"
-    elif ! command -v ldd >/dev/null 2>&1; then
+    elif ! command -v ldd >"$NULLDEV" 2>&1; then
         say "runtime libraries: cannot check (no ldd on this host)"
     else
-        missing_libs=$(ldd "$HYPRLAND" 2>/dev/null | awk '/not found/{print $1}')
+        missing_libs=$(ldd "$HYPRLAND" 2>"$NULLDEV" | awk '/not found/{print $1}')
         if [ -z "$missing_libs" ]; then
             say "runtime libraries: all resolve"
         else
@@ -228,7 +242,7 @@ report_check() {
 
     # Wayland utilities the session starts or binds keys to.
     for u in waybar fuzzel kitty hyprlock dunst; do
-        p=$(command -v "$u" 2>/dev/null) || p=
+        p=$(command -v "$u" 2>"$NULLDEV") || p=
         if [ -n "$p" ]; then
             say "utility $u: $p"
         else
@@ -237,7 +251,7 @@ report_check() {
     done
 
     # Runtime environment.
-    uid=$(id -u 2>/dev/null) || uid=
+    uid=$(id -u 2>"$NULLDEV") || uid=
     if [ -z "$uid" ]; then
         say "runtime: no uid for this login"
     elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
@@ -279,10 +293,10 @@ fi
 # Quit a live splash before the compositor takes the VT: it would fail the
 # takeover and hide any prompt below. Ping first, so a splashless machine
 # stays silent and does nothing; --check exits above and never gets here.
-if command -v plymouth >/dev/null 2>&1 &&
-   plymouth --ping >/dev/null 2>&1; then
+if command -v plymouth >"$NULLDEV" 2>&1 &&
+   plymouth --ping >"$NULLDEV" 2>&1; then
     say "quitting the boot splash before starting the session"
-    plymouth quit >/dev/null 2>&1 || :
+    plymouth quit >"$NULLDEV" 2>&1 || :
 fi
 
 # Check the compositor outside any session branch: a machine with config but
@@ -290,7 +304,7 @@ fi
 # or on a tty; --no, scripted calls and hosts without ingot skip it.
 if [ "$have_hyprland" != 1 ]; then
     want_install=0
-    if command -v "$INGOT" >/dev/null 2>&1; then
+    if command -v "$INGOT" >"$NULLDEV" 2>&1; then
         if [ "$use_install" = 1 ]; then
             want_install=1
         elif [ "$use_install" = "" ] && [ -t 0 ] && [ -t 1 ]; then
@@ -338,7 +352,7 @@ seed_config() {
         rm -rf "$seed_dir"
         return 1
     fi
-    if ! ( cd "$SKEL" && find . \( -type f -o -type l \) ) > "$seed_list" 2>/dev/null; then
+    if ! ( cd "$SKEL" && find . \( -type f -o -type l \) ) > "$seed_list" 2>"$NULLDEV"; then
         rm -rf "$seed_dir"
         return 1
     fi
@@ -350,9 +364,9 @@ seed_config() {
         fi
         seed_dir=${seed_rel%/*}
         if [ "$seed_dir" != "$seed_rel" ]; then
-            mkdir -p "$HOME/$seed_dir" 2>/dev/null || :
+            mkdir -p "$HOME/$seed_dir" 2>"$NULLDEV" || :
         fi
-        if cp -a "$SKEL/$seed_rel" "$HOME/$seed_rel" 2>/dev/null; then
+        if cp -a "$SKEL/$seed_rel" "$HOME/$seed_rel" 2>"$NULLDEV"; then
             seed_added=$((seed_added + 1))
         else
             say "  could not copy $seed_rel into $HOME"
@@ -447,11 +461,11 @@ if [ -n "$missing" ]; then
         done
         # ingot runs no maintainer scripts, so rebuild desktop and mime databases
         # or new launchers never appear and stay dead.
-        if command -v update-desktop-database >/dev/null 2>&1; then
-            update-desktop-database /usr/share/applications >/dev/null 2>&1 || :
+        if command -v update-desktop-database >"$NULLDEV" 2>&1; then
+            update-desktop-database /usr/share/applications >"$NULLDEV" 2>&1 || :
         fi
-        if command -v update-mime-database >/dev/null 2>&1; then
-            update-mime-database /usr/share/mime >/dev/null 2>&1 || :
+        if command -v update-mime-database >"$NULLDEV" 2>&1; then
+            update-mime-database /usr/share/mime >"$NULLDEV" 2>&1 || :
         fi
         if [ -n "$failed" ]; then
             say "some components could not be installed; starting the session anyway"
@@ -472,14 +486,21 @@ LIBDIR=${COPPER_LIBDIR:-/usr/lib/x86_64-linux-gnu}
 restore_runtime_libs() {
     if [ -d "$LIBSTASH" ]; then
         say "restoring hyprland's input libraries"
-        $SUDO cp -a "$LIBSTASH"/. "$LIBDIR"/ 2>/dev/null || :
-        $SUDO ldconfig >/dev/null 2>&1 || true
+        $SUDO cp -a "$LIBSTASH"/. "$LIBDIR"/ 2>"$NULLDEV" || :
+        if command -v ldconfig >"$NULLDEV" 2>&1; then
+            # Some images ship a broken ldconfig wrapper (missing ldconfig.real).
+            if ldconfig --version >"$NULLDEV" 2>&1 || ldconfig -p >"$NULLDEV" 2>&1; then
+                $SUDO ldconfig >"$NULLDEV" 2>&1 || true
+            else
+                say "ldconfig is broken on this image; skipping cache refresh"
+            fi
+        fi
     fi
 }
 runtime_lib_ok() { # file symbol
     _rlf=$1; _rls=$2
     [ -e "$LIBDIR/$_rlf" ] || return 1
-    grep -qa -e "$_rls" "$LIBDIR/$_rlf" 2>/dev/null
+    grep -qa -e "$_rls" "$LIBDIR/$_rlf" 2>"$NULLDEV"
 }
 
 restore_runtime_libs
@@ -496,10 +517,10 @@ if [ -d "$LIBSTASH" ]; then
         # only manage libs present on this system or provided by stash
         [ -e "$LIBDIR/$nf" ] || [ -e "$LIBSTASH/$nf" ] || continue
         if ! runtime_lib_ok "$nf" "$sym"; then
-            if command -v "$INGOT" >/dev/null 2>&1; then
+            if command -v "$INGOT" >"$NULLDEV" 2>&1; then
                 say "runtime lib missing/incompatible: $nf needs $sym (package: $pkg)"
                 say "installing runtime lib: $pkg"
-                $SUDO "$INGOT" install "$pkg" >/dev/null 2>&1 || say "  could not install $pkg"
+                $SUDO "$INGOT" install "$pkg" >"$NULLDEV" 2>&1 || say "  could not install $pkg"
                 restore_runtime_libs
             fi
         fi
@@ -514,7 +535,7 @@ fi
 # Wayland needs $XDG_RUNTIME_DIR for its sockets. No pam login here, so PID 1
 # makes /run/user/<uid> and hands it over before this runs; just confirm and
 # export it, falling back to /tmp/copper-runtime-<uid> if PID 1 did not.
-uid=$(id -u 2>/dev/null) || uid=
+uid=$(id -u 2>"$NULLDEV") || uid=
 if [ -z "$uid" ]; then
     say "cannot determine this login's uid"
     exit 22
@@ -534,7 +555,7 @@ if [ -n "${COPPER_RUNTIME_DIR:-}" ] && [ ! -d "$COPPER_RUNTIME_DIR" ]; then
 fi
 if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
     for cand in "/run/user/$uid" "/tmp/copper-runtime-$uid"; do
-        if mkdir -p "$cand" 2>/dev/null && chmod 700 "$cand" 2>/dev/null; then
+        if mkdir -p "$cand" 2>"$NULLDEV" && chmod 700 "$cand" 2>"$NULLDEV"; then
             XDG_RUNTIME_DIR=$cand
             break
         fi
@@ -547,7 +568,7 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
 fi
 export XDG_RUNTIME_DIR
 say "runtime directory: $XDG_RUNTIME_DIR"
-mkdir -p /dev/shm 2>/dev/null || :
+mkdir -p /dev/shm 2>"$NULLDEV" || :
 
 # No display manager stamps a bare tty session. Export the desktop identity
 # so portals pick the Hyprland backend instead of GTK and toolkits choose
@@ -572,14 +593,14 @@ export XKB_CONFIG_ROOT XKB_DEFAULT_LAYOUT
 # No maintainer scripts run here, so build missing font/pixbuf caches once:
 # otherwise glyph lookups rescan directories and GTK shows holes for images.
 # Keep it quiet -- this is a session starting, not a build log.
-if command -v gdk-pixbuf-query-loaders >/dev/null 2>&1; then
-    if [ -z "$(find /usr/lib -name loaders.cache -print -quit 2>/dev/null)" ]; then
-        gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || :
+if command -v gdk-pixbuf-query-loaders >"$NULLDEV" 2>&1; then
+    if [ -z "$(find /usr/lib -name loaders.cache -print -quit 2>"$NULLDEV")" ]; then
+        gdk-pixbuf-query-loaders --update-cache >"$NULLDEV" 2>&1 || :
     fi
 fi
-if command -v fc-cache >/dev/null 2>&1; then
-    if [ -z "$(find /var/cache/fontconfig -name '*.cache' -print -quit 2>/dev/null)" ]; then
-        fc-cache -f >/dev/null 2>&1 || :
+if command -v fc-cache >"$NULLDEV" 2>&1; then
+    if [ -z "$(find /var/cache/fontconfig -name '*.cache' -print -quit 2>"$NULLDEV")" ]; then
+        fc-cache -f >"$NULLDEV" 2>&1 || :
     fi
 fi
 
@@ -588,16 +609,16 @@ fi
 # start anyway and let the consumers complain. --print-address yields a value
 # we can export; --sh-syntax would need eval, which executes command output.
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-    if command -v dbus-launch >/dev/null 2>&1; then
-        addr=$(dbus-launch --print-address=1 2>/dev/null) || addr=
+    if command -v dbus-launch >"$NULLDEV" 2>&1; then
+        addr=$(dbus-launch --print-address=1 2>"$NULLDEV") || addr=
         if [ -n "$addr" ]; then
             DBUS_SESSION_BUS_ADDRESS=$addr
             export DBUS_SESSION_BUS_ADDRESS
         fi
     fi
     if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] &&
-       command -v dbus-daemon >/dev/null 2>&1; then
-        addr=$(dbus-daemon --session --fork --print-address=1 2>/dev/null) || addr=
+       command -v dbus-daemon >"$NULLDEV" 2>&1; then
+        addr=$(dbus-daemon --session --fork --print-address=1 2>"$NULLDEV") || addr=
         if [ -n "$addr" ]; then
             DBUS_SESSION_BUS_ADDRESS=$addr
             export DBUS_SESSION_BUS_ADDRESS
@@ -613,9 +634,14 @@ fi
 # A bus started above inherits this process's session identity; an inherited
 # bus may not, and D-Bus-activated services read the daemon's environment.
 # Push the identity in with dbus-update-activation-environment, no --systemd.
-if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+if command -v dbus-update-activation-environment >"$NULLDEV" 2>&1; then
     dbus-update-activation-environment XDG_SESSION_TYPE XDG_CURRENT_DESKTOP \
-        XDG_SESSION_DESKTOP DESKTOP_SESSION >/dev/null 2>&1 || :
+        XDG_SESSION_DESKTOP DESKTOP_SESSION >"$NULLDEV" 2>&1 || :
+fi
+
+# Quick sanity for broken device nodes seen on some images (e.g. /dev/null not a char dev).
+if [ ! -c /dev/null ] || [ ! -w /dev/null ]; then
+    say "warning: /dev/null is broken; shell commands may behave oddly"
 fi
 
 # Without logind, libseat reads seatd's socket path; keep the variable at
@@ -635,7 +661,7 @@ fi
 soft=0
 if [ "${COPPER_HYPRLAND_SOFTWARE:-0}" = 1 ]; then
     soft=1
-elif [ -e "$DRM_DIR" ] && ! ls "$DRM_DIR"/renderD* >/dev/null 2>&1; then
+elif [ -e "$DRM_DIR" ] && ! ls "$DRM_DIR"/renderD* >"$NULLDEV" 2>&1; then
     soft=1
 fi
 if [ "$soft" = 1 ]; then
@@ -661,8 +687,8 @@ if [ -e "$DRM_DIR/card0" ]; then
         fi
     done
     if [ "$_drm_ok" -ne 1 ]; then
-        _cr=$(stat -c '%U %G %a' "$_bad_drm" 2>/dev/null)
-        _cg=$(id -nG 2>/dev/null)
+        _cr=$(stat -c '%U %G %a' "$_bad_drm" 2>"$NULLDEV")
+        _cg=$(id -nG 2>"$NULLDEV")
         say "note: $_bad_drm is not read/write for this account ($_cr; groups:$_cg)."
         say "  the session may fail to open the rendering device. Re-login as the console user,"
         say "  or ensure the active session owns the DRM/input nodes (udev/logind) or has video/render access."
@@ -684,7 +710,11 @@ say "starting hyprland, log in $SESSIONLOG"
 XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 export XDG_CONFIG_HOME
 
-"$HYPRLAND" > "$SESSIONLOG" 2>&1 &
+if [ "$(id -u 2>"$NULLDEV")" = 0 ]; then
+    "$HYPRLAND" --i-am-really-stupid > "$SESSIONLOG" 2>&1 &
+else
+    "$HYPRLAND" > "$SESSIONLOG" 2>&1 &
+fi
 hyprlandpid=$!
 
 # The instance dir under $XDG_RUNTIME_DIR/hypr is named by
@@ -697,24 +727,24 @@ ipc_dir=
 ipc_sig=
 while [ "$i" -lt "$WAIT_TRIES" ]; do
     ipc_dir=$(find "$XDG_RUNTIME_DIR/hypr" -mindepth 1 -maxdepth 1 -type d \
-                  -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
+                  -printf '%T@ %p\n' 2>"$NULLDEV" | sort -rn | head -1 | cut -d' ' -f2-)
     if [ -n "$ipc_dir" ]; then
         ipc_sig=${ipc_dir##*/}
-        if command -v hyprctl >/dev/null 2>&1 &&
+        if command -v hyprctl >"$NULLDEV" 2>&1 &&
            HYPRLAND_INSTANCE_SIGNATURE=$ipc_sig XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-               hyprctl -j version >/dev/null 2>&1; then
+               hyprctl -j version >"$NULLDEV" 2>&1; then
             up=1
             break
         fi
     fi
-    if ! kill -0 "$hyprlandpid" 2>/dev/null; then
-        wait "$hyprlandpid" 2>/dev/null || :
+    if ! kill -0 "$hyprlandpid" 2>"$NULLDEV"; then
+        wait "$hyprlandpid" 2>"$NULLDEV" || :
         say "hyprland exited while starting up. Its log says:"
-        sed 's/^/  /' "$SESSIONLOG" 2>/dev/null
+        sed 's/^/  /' "$SESSIONLOG" 2>"$NULLDEV"
         exit 23
     fi
     i=$((i + 1))
-    sleep 0.1 2>/dev/null || sleep 1
+    sleep 0.1 2>"$NULLDEV" || sleep 1
 done
 
 if [ "$up" = 1 ]; then
