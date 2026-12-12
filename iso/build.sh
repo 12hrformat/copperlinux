@@ -2290,26 +2290,30 @@ CONF
 # sudo is a glibc binary and the base is musl, so build it on the host and stage it whole; wheel/ingot
 # install depends on it. The URL and flags are the ones proven in sudo-dev.sh.
 build_sudo() {
+  local SD SDD
+
   if [ -e "$TGT/usr/bin/sudo" ] \
      && stamped_skip "$WORK/sudo.stamp" "$SELF" "$ROOT/sudo/sudoers"; then
-    echo "sudo: already staged, skipping"; return
+    echo "sudo: cached binary found; restoring root ownership and setuid"
+  else
+    echo "==> sudo"
+    SD=$(fetch "https://www.sudo.ws/dist/sudo-1.9.15p5.tar.gz")
+    SDD=$(unpack "$SD")
+
+    if [ ! -x "$TGT/usr/bin/sudo" ]; then
+      pushd "$SDD" >/dev/null
+        ./configure --prefix=/usr --sysconfdir=/etc \
+          --libexecdir=/usr/lib/sudo --docdir=/usr/share/doc/sudo \
+          --without-pam --with-secure-path \
+          CFLAGS="-O2 -Wno-error=incompatible-pointer-types"
+        make -j"$JOBS"
+        make DESTDIR="$TGT" install
+      popd >/dev/null
+    fi
   fi
-  echo "==> sudo"
-  local SD SDD
-  SD=$(fetch "https://www.sudo.ws/dist/sudo-1.9.15p5.tar.gz")
-  SDD=$(unpack "$SD")
-  if [ ! -x "$TGT/usr/bin/sudo" ]; then
-    pushd "$SDD" >/dev/null
-      # Dynamic against the host glibc (the gui closure ships the matching
-      # runtime), no PAM (the image has no pam stack), plugins under
-      # /usr/lib/sudo where RUNPATH points, and a secure default PATH.
-      ./configure --prefix=/usr --sysconfdir=/etc \
-        --libexecdir=/usr/lib/sudo --docdir=/usr/share/doc/sudo \
-        --without-pam --with-secure-path \
-        CFLAGS="-O2 -Wno-error=incompatible-pointer-types"
-      make -j"$JOBS"; make DESTDIR="$TGT" install
-    popd >/dev/null
-  fi
+
+# Always restore privileged metadata, including after cache restoration.
+
 # Install our sudoers last so the byte-for-byte gate sees ours, and pin root:root: a cache restore can
 # bring the tree back as uid 1000, making setuid elevate to that user instead of root.
   chown 0:0 "$TGT/usr/bin/sudo"
