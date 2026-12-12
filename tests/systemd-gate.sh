@@ -91,7 +91,7 @@ mkdir -p "$TGT/bin" "$TGT/sbin" "$TGT/usr/bin" "$TGT/usr/sbin" "$TGT/lib" \
 mkdir -p "$WORK" "$DL"
 mknod -m 666 "$TGT/dev/null" c 1 3 2>/dev/null \
     || cp -a /dev/null "$TGT/dev/null" 2>/dev/null || true
-for b in usr/bin/copper-init usr/bin/copper-firstboot usr/bin/copper-sh \
+for b in usr/bin/copper-init usr/bin/copper-firstboot \
          usr/bin/seatd sbin/udhcpc bin/sh; do
     printf '#!/bin/sh\nexit 0\n' > "$TGT/$b"; chmod 0755 "$TGT/$b"
 done

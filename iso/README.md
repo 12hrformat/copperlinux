@@ -86,7 +86,6 @@ wget https://example.com  # DNS and TLS together
 | tar                | 1.35     | ftp.gnu.org                                   |
 | gzip               | 1.13     | ftp.gnu.org                                   |
 | xz                 | 5.4.6    | tukaani-project/xz (GitHub releases)          |
-| copper-sh          | —        | `src/` (our shell)                             |
 | copper-init        | —        | `iso/src-init/` (our PID 1)                   |
 | copper-firstboot   | —        | `iso/firstboot/` (OOBE wizard)                |
 

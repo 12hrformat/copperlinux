@@ -119,12 +119,32 @@ _upper_use_candidate() {
     return 0
 }
 
-find_upper() {
-    persist_arg=
-    for arg in $cmdline; do
-        case "$arg" in copper.persist=*) persist_arg=${arg#copper.persist=} ;; esac
-    done
-    [ "$persist_arg" = "off" ] && return 1
+_upper_probe() {
+    dev=$1
+    [ -b "$dev" ] || return 1
+    _upper_use_candidate "$dev" || return 1
+    info=$(/bin/busybox blkid "$dev" 2>/dev/null) || { UPPER_DEV=""; return 1; }
+    case "$info" in
+        *'LABEL="COPPER"'*) return 0 ;;
+    esac
+    UPPER_DEV=""
+    return 1
+}
+
+_upper_mount() {
+    dev=$1
+    fstype=$(/bin/busybox blkid "$dev" 2>/dev/null | /bin/busybox sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')
+    if [ -n "$fstype" ]; then
+        /bin/busybox mount -t "$fstype" -o rw "$dev" /mnt/upper 2>/dev/null && return 0
+    fi
+    # auto-detect / common fs fallback (busybox mount may not auto-detect)
+    /bin/busybox mount -o rw "$dev" /mnt/upper 2>/dev/null && return 0
+    /bin/busybox mount -t ext4 -o rw "$dev" /mnt/upper 2>/dev/null && return 0
+    /bin/busybox mount -t vfat -o rw "$dev" /mnt/upper 2>/dev/null
+}
+
+find_upper_once() {
+    persist_arg=$1
 
     cand=
     case "$persist_arg" in
@@ -151,7 +171,16 @@ find_upper() {
         return 0
     fi
 
-    # Fallback: scan block devices/partitions by COPPER label (any disk type).
+    # Scan every block device/partition the kernel knows about (SATA/IDE/SCSI,
+    # USB, NVMe, MMC, virtio, Xen, loop/mapper/pmem, etc.) instead of guessing names.
+    for b in /sys/class/block/*; do
+        [ -e "$b" ] || continue
+        name=${b##*/}
+        case "$name" in loop*|ram*|fd*) continue ;; esac
+        _upper_probe "/dev/$name" && return 0
+    done
+
+    # Fallback name globs for systems without /sys/class/block populated as expected.
     for dev in /dev/sd[a-z] /dev/sd[a-z][0-9]* \
                /dev/hd[a-z] /dev/hd[a-z][0-9]* \
                /dev/vd[a-z] /dev/vd[a-z][0-9]* \
@@ -159,20 +188,33 @@ find_upper() {
                /dev/nvme[0-9]*n[0-9]* /dev/nvme[0-9]*n[0-9]*p[0-9]* \
                /dev/mmcblk[0-9]* /dev/mmcblk[0-9]*p[0-9]* \
                /dev/ubd* /dev/pmem* /dev/mapper/* /dev/disk/by-label/*; do
-        [ -b "$dev" ] || continue
-        _upper_use_candidate "$dev" || continue
-        info=$(/bin/busybox blkid "$dev" 2>/dev/null) || { UPPER_DEV=""; continue; }
-        case "$info" in
-            *'LABEL="COPPER"'*) return 0 ;;
-        esac
-        UPPER_DEV=""
+        _upper_probe "$dev" && return 0
+    done
+    return 1
+}
+
+find_upper() {
+    persist_arg=
+    for arg in $cmdline; do
+        case "$arg" in copper.persist=*) persist_arg=${arg#copper.persist=} ;; esac
+    done
+    [ "$persist_arg" = "off" ] && return 1
+
+    # Some disks (USB/SATA) appear after devtmpfs mount; retry briefly.
+    tries=8
+    while :; do
+        /bin/busybox mdev -s >/dev/null 2>&1 || :
+        find_upper_once "$persist_arg" && return 0
+        tries=$((tries - 1))
+        [ "$tries" -le 0 ] && break
+        /bin/busybox sleep 1
     done
     return 1
 }
 
 if find_upper; then
     say "persistent upper: $UPPER_DEV carries the COPPER label"
-    if ! /bin/busybox mount -t ext4 -o rw "$UPPER_DEV" /mnt/upper; then
+    if ! _upper_mount "$UPPER_DEV"; then
         notice "$UPPER_DEV would not mount -- running this session in RAM"
         UPPER_DEV=""
     fi

@@ -1,9 +1,9 @@
-#!/usr/bin/env bash
+﻿#!/usr/bin/env bash
 # Copper Linux
-# build.sh — assemble Copper Linux, a from-source Linux distro, into a
+# build.sh â€” assemble Copper Linux, a from-source Linux distro, into a
 # bootable live ISO. The base system is built from upstream source in this
 # script (kernel, musl, busybox, coreutils and friends) plus Copper's own
-# pieces (copper-sh, copper-init, first-boot wizard). The display stack is
+# pieces (copper-init, first-boot wizard). The display stack is
 # the one exception: Xorg and XFCE are real distributions' packages,
 # downloaded and unpacked into the rootfs by the gui stage, because
 # building a desktop and the glibc toolchain behind it here would be a
@@ -28,8 +28,8 @@ set -euo pipefail
 
 # Every stage below stamps itself with a hash of this script, because that is
 # where the kernel version and the config flags live. $0 is whatever was
-# typed on the command line — CI runs `sudo bash iso/build.sh kernel`, so it
-# is the relative "iso/build.sh" — and the cd on the next line stops it
+# typed on the command line â€” CI runs `sudo bash iso/build.sh kernel`, so it
+# is the relative "iso/build.sh" â€” and the cd on the next line stops it
 # resolving. Pin it down first.
 SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 cd "$(dirname "$0")"
@@ -46,7 +46,7 @@ export MAKEFLAGS="-j$JOBS"
 # pass its documented bypass (cross checks have no runtime step anyway).
 export FORCE_UNSAFE_CONFIGURE=1
 
-# Kernel version to build. Pinned LTS on purpose — distro builds should be
+# Kernel version to build. Pinned LTS on purpose â€” distro builds should be
 # reproducible, not "latest at build time". Bump this when we want a newer
 # LTS; override with KREL=6.6.x if you need a different series.
 KREL=${KREL:-6.12.10}
@@ -595,7 +595,7 @@ require_bb_config() {
 }
 
 # ---------------------------------------------------------------
-# 3. busybox — base utilities, ash, adduser, chpasswd, mount, ...
+# 3. busybox â€” base utilities, ash, adduser, chpasswd, mount, ...
 # ---------------------------------------------------------------
 build_busybox() {
   if [ -x "$TGT/bin/busybox" ] && stamped_skip "$WORK/busybox.stamp" "$SELF"; then
@@ -817,16 +817,15 @@ require_toolchain() {
 }
 
 build_copper() {
-local SRC="$ROOT/../src"
   require_toolchain
   # This input list and the one stamp_set hashes at the end of the function
   # must name the same files in the same order: the stamp is a hash of their
   # concatenation, so one file out of place makes it never match and the
-  # stage rebuild on every run. startniri.sh was missing here.
-  if [ -x "$TGT/usr/bin/copper-sh" ] && [ -x "$TGT/usr/bin/copper-init" ] \
+  # stage rebuild on every run.
+  if [ -x "$TGT/usr/bin/copper-init" ] \
      && [ -x "$TGT/usr/bin/copper-firstboot" ] \
      && [ -x "$TGT/usr/bin/xprobe" ] && [ -x "$TGT/sbin/shutdown" ] \
-     && stamped_skip "$WORK/copper.stamp" "$SELF" "$SRC"/*.c "$SRC"/*.h \
+     && stamped_skip "$WORK/copper.stamp" "$SELF" \
         "$ROOT/src-init/copper-init.c" "$ROOT/firstboot/copper-firstboot.c" \
         "$ROOT/startxfce.sh" "$ROOT/startniri.sh" \
         "$ROOT/x11/probe/xprobe.c" "$ROOT/shutdown.sh" \
@@ -835,8 +834,6 @@ local SRC="$ROOT/../src"
     echo "copper: already built, skipping"; return
   fi
   echo "==> copper built-ins"
-  $CC $CFLAGS -std=c11 -o "$TGT/usr/bin/copper-sh" \
-     "$SRC/main.c" "$SRC/builtins.c" -I "$SRC"
   $CC $CFLAGS -std=c11 -o "$TGT/usr/bin/copper-init" \
      "$ROOT/src-init/copper-init.c"
   $CC $CFLAGS -std=c11 -o "$TGT/usr/bin/copper-firstboot" \
@@ -851,8 +848,7 @@ local SRC="$ROOT/../src"
 
   # The XFCE launcher. It ships now, before XFCE does, because what it is for
   # today is failing informatively: it names the missing piece and returns a
-  # distinct code, which is a more useful thing to have in the image than a
-  # command-not-found from copper-sh.
+  # distinct code.
   install -m 0755 "$ROOT/startxfce.sh" "$TGT/usr/bin/startxfce"
 
   # The niri launcher: the same contract style, same seeding/exit-code
@@ -879,9 +875,9 @@ local SRC="$ROOT/../src"
   # switch_root is going to need all of these, and a staged tree missing one
   # of them is a black screen on a machine with no shell to debug it from.
   # Say it here, where it costs a second. (The udhcpc lease script is checked
-  # in build_rootfs instead — this stage runs before the overlay is copied.)
+  # in build_rootfs instead â€” this stage runs before the overlay is copied.)
   local f
-  for f in usr/bin/copper-init usr/bin/copper-sh usr/bin/copper-firstboot \
+  for f in usr/bin/copper-init usr/bin/copper-firstboot \
            usr/bin/startxfce usr/bin/startniri \
            usr/bin/xprobe sbin/shutdown \
            usr/bin/copper; do
@@ -897,7 +893,7 @@ local SRC="$ROOT/../src"
     exit 1
   fi
 
-  stamp_set "$WORK/copper.stamp" "$SELF" "$SRC"/*.c "$SRC"/*.h \
+  stamp_set "$WORK/copper.stamp" "$SELF" \
     "$ROOT/src-init/copper-init.c" "$ROOT/firstboot/copper-firstboot.c" \
     "$ROOT/startxfce.sh" "$ROOT/startniri.sh" "$ROOT/x11/probe/xprobe.c" "$ROOT/shutdown.sh" \
     "$ROOT/copper.sh"
@@ -913,7 +909,7 @@ build_rootfs() {
            "$TGT/usr/local/bin" "$TGT/usr/local/sbin"
   chmod 0755 "$TGT/usr/local" "$TGT/usr/local/bin" "$TGT/usr/local/sbin"
   cp -a /usr/share/zoneinfo/. "$TGT/usr/share/zoneinfo/" 2>/dev/null \
-    || echo "  (no host zoneinfo to copy — timezone data will be missing)"
+    || echo "  (no host zoneinfo to copy â€” timezone data will be missing)"
   # udhcpc execs this the moment a lease lands, and git does not reliably
   # carry the exec bit across platforms, so set it here.
   chmod 0755 "$TGT/usr/share/udhcpc/default.script"
@@ -991,7 +987,6 @@ build_rootfs() {
 # to write a disc that still carries them.
   local stale
   for stale in \
-      usr/bin/copper-wifi \
       usr/sbin/wpa_supplicant usr/sbin/wpa_cli usr/sbin/wpa_passphrase \
       sbin/wpa_supplicant sbin/wpa_cli sbin/wpa_passphrase \
       etc/wpa_supplicant \
@@ -1017,7 +1012,7 @@ build_rootfs() {
   # The man pages and the old front end's completion if a package brought one.
   rm -rf "$TGT/usr/share/man/man8/wpa_supplicant.8.gz" \
          "$TGT/usr/share/man/man5/wpa_supplicant.conf.5.gz" \
-         "$TGT/usr/share/bash-completion/completions/copper-wifi" 2>/dev/null || true
+
 
 # Prune the zero-byte legacy mime icons map a cache could hold from before gui/niri pruned it, so the
 # empty-file gate sees the tree the stages are trying to produce.
@@ -3255,14 +3250,13 @@ build_iso() {
   fi
   echo "  iso: the image identifies itself as $(sed -n 's/^PRETTY_NAME=//p' "$TGT/etc/os-release" | head -n1)"
 
-  # This image has no wireless stack: no copper-wifi, no wpa_supplicant, no
-  # radio firmware. build_rootfs deletes what a pre-revert cache restored; this
-  # is the last chance to notice the deletion missed something, before a disc
-  # that says "no wifi" ships with it anyway. Checked by path and by name
-  # because the package layout differs between /lib and usr/lib.
+  # This image has no wireless stack: no wpa_supplicant, no radio firmware.
+  # build_rootfs deletes what a pre-revert cache restored; this is the last
+  # chance to notice the deletion missed something before a disc that says
+  # "no wifi" ships with it anyway.
   local wrelic
   wrelic=$( cd "$TGT" && find . \
-      \( -name 'copper-wifi' -o -name 'wpa_supplicant*' -o -name 'wpa_cli' \
+      \( -name 'wpa_supplicant*' -o -name 'wpa_cli' \
          -o -name 'wpa_passphrase' -o -name 'iwlwifi-*' \
          -o -name 'regulatory.db*' -o -name 'rt2561*' -o -name 'rt2561s*' \
          -o -name 'rt2661*' -o -name 'rt2860*' -o -name 'rt2870*' \

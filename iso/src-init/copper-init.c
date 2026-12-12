@@ -954,7 +954,6 @@ static pid_t spawn_tty(int tty) {
     const char *sh = getenv("SHELL");
     if (sh && *sh) execl(sh, sh, (char *)NULL);
     execl("/usr/bin/bash", "-bash", (char *)NULL);
-    execl("/usr/bin/copper-sh", "copper-sh", (char *)NULL);
     execl("/bin/sh", "sh", (char *)NULL);
     _exit(1);
 }

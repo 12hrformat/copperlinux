@@ -35,15 +35,6 @@ record() {
 echo "=== branch: $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
 echo "=== uid $(id -u)"
 
-# ---------------------------------------------------------------------------
-echo
-echo "--- tests/smoke.sh: a real gate, must pass outright ---"
-if out=$(bash tests/smoke.sh 2>&1); then
-    record smoke.sh ok "$(printf '%s' "$out" | grep -c '^ok' | tr -d ' ') assertions"
-else
-    record smoke.sh bad "exit $?"
-    printf '%s\n' "$out" | tail -15 | sed 's/^/    /'
-fi
 
 # ---------------------------------------------------------------------------
 echo
@@ -306,24 +297,6 @@ elif out=$(bash tests/font-gate.sh 2>&1); then
 else
     record font-gate.sh bad "a console-font check failed"
     printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
-fi
-
-# ---------------------------------------------------------------------------
-echo
-echo "--- tests/shell-gate.sh: copper-sh against the defects the audit found ---"
-# Compiles the real shell and drives the audit's crashers; needs a C
-# compiler, plus a static check that the refresh_line clamp survives.
-if out=$(sh tests/shell-gate.sh 2>&1); then
-    case "$out" in
-        *SKIPPED*)
-            record shell-gate.sh skipped "no C compiler on this host" ;;
-        *)
-            n=$(printf '%s' "$out" | grep -c '^  ok' || true)
-            record shell-gate.sh ok "$n checks" ;;
-    esac
-else
-    record shell-gate.sh bad "a copper-sh check failed"
-    printf '%s\n' "$out" | grep -E '^  FAIL|^       ' | sed 's/^/    /'
 fi
 
 # ---------------------------------------------------------------------------
