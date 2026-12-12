@@ -55,9 +55,11 @@ jobs:
             xz-utils texinfo help2man autoconf automake libtool pkg-config \
             libelf-dev python3 perl gawk file xorriso mtools libglib2.0-dev-bin
 
-      # Reuse the ISO workflow's staged source tree when available. Its cache
-      # is created before the unified/systemd stage, so this job completes it
-      # and saves a Docker-specific cache for subsequent publications.
+      # Keep the same stage ordering as Copper's ISO workflow. In particular,
+      # copper runs before rootfs because rootfs validation expects its tools
+      # and launchers to have already been staged.
+
+          # Restore the ISO build cache before running any build stages.
       - name: Restore Copper build cache
         id: copper-cache
         uses: actions/cache/restore@v4
@@ -67,10 +69,7 @@ jobs:
           restore-keys: |
             copper-docker-${{ runner.os }}-
             copper-work-
-
-      # Keep the same stage ordering as Copper's ISO workflow. In particular,
-      # copper runs before rootfs because rootfs validation expects its tools
-      # and launchers to have already been staged.
+      
       - name: Build Copper base (musl and BusyBox)
         run: sudo env JOBS="$JOBS" bash iso/build.sh base
 
@@ -107,20 +106,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: iso/work
-          key: copper-docker-${{ runner.os }}-
-      # Reuse the ISO workflow's staged source tree when available. Its cache
-      # is created before the unified/systemd stage, so this job completes it
-      # and saves a Docker-specific cache for subsequent publications.
-      - name: Restore Copper build cache
-        id: copper-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: iso/work
           key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**') }}
-          restore-keys: |
-            copper-docker-${{ runner.os }}-
-            copper-work-
-
 
       - name: Verify the complete staged userspace
         shell: bash
