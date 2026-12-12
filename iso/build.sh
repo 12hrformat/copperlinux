@@ -2040,7 +2040,7 @@ build_niri() {
     echo "  (no copper-tweaks.kdl found; shipping the pinned config unchanged)"
   fi
 
-  # ---- the seat group ---------------------------------------------------
+  # ---- the seat / device-access groups ----------------------------------
   # seatd's package postinst would create _seatd, and no postinst runs here.
   # copper-init starts seatd -g _seatd and the first-boot wizard puts the user
   # in it; without the group, seatd cannot start and there is no seat, which is
@@ -2051,6 +2051,17 @@ build_niri() {
     printf '_seatd:x:%s:\n' "$gid" >> "$TGT/etc/group"
     echo "  created the _seatd group (gid $gid) for seatd"
   fi
+  # render/video/input are conventional DRM/input access groups. logind/udev ACLs
+  # normally handle active-session access, but Copper may run without them;
+  # having the groups present lets firstboot assign a safe fallback.
+  for _g in render video input; do
+    if ! grep -q "^$_g:" "$TGT/etc/group"; then
+      local gid=999
+      while grep -q ":$gid:" "$TGT/etc/group"; do gid=$((gid - 1)); done
+      printf '%s:x:%s:\n' "$_g" "$gid" >> "$TGT/etc/group"
+      echo "  created the $_g group (gid $gid) for device access"
+    fi
+  done
 
   # ---- gates ------------------------------------------------------------
   # Every one of these missing means the session cannot start -- or starts and
@@ -2557,6 +2568,23 @@ build_systemd() {
   done
   ln -sf /etc/systemd/system/systemd-udevd.service \
          "$TGT/etc/systemd/system/sysinit.target.wants/systemd-udevd.service"
+  # Bring coldplug devices up and settle the basic device graph when the packaged
+  # units exist. seatd/network wait on udev settle; trigger makes settle meaningful.
+  for u in systemd-udev-trigger.service systemd-udevd-kernel.socket systemd-udev-trigger-kernel.service systemd-udev-trigger.service systemd-udev-settle.service; do
+    if [ -e "$TGT/lib/systemd/system/$u" ] || [ -e "$TGT/usr/lib/systemd/system/$u" ]; then
+      ln -sf "/lib/systemd/system/$u" "$TGT/etc/systemd/system/sysinit.target.wants/$u"
+    fi
+  done
+  # D-Bus socket activation is the normal entry point; enable it when present.
+  for u in dbus.socket dbus.service; do
+    if [ -e "$TGT/lib/systemd/system/$u" ] || [ -e "$TGT/usr/lib/systemd/system/$u" ]; then
+      mkdir -p "$TGT/etc/systemd/system/sockets.target.wants" "$TGT/etc/systemd/system/multi-user.target.wants"
+      case "$u" in
+        *.socket) ln -sf "/lib/systemd/system/$u" "$TGT/etc/systemd/system/sockets.target.wants/$u" ;;
+        *.service) ln -sf "/lib/systemd/system/$u" "$TGT/etc/systemd/system/multi-user.target.wants/$u" ;;
+      esac
+    fi
+  done
   # Compressed swap has to be up before the desktop allocates, so it is pulled
   # into sysinit rather than copper.target. The unit itself carries
   # DefaultDependencies=no and Before=sysinit.target (see its header).

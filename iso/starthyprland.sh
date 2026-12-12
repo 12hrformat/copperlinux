@@ -610,19 +610,28 @@ if [ "$soft" = 1 ]; then
 fi
 
 # Hyprland's DRM backend opens /dev/dri/card0. With no udev, kernel-created
-# nodes carry only their own group bits; root:render 0600 is the standard,
-# and this script does not rewrite permissions (that is udev/polkit's job).
-# Check and report rather than guess.
+# nodes can come up with restrictive ownership/modes; logind/udev would normally
+# grant the active session access. Don't guess from group names alone: some images
+# have no 'render' group and some nodes are intentionally owned by the session user.
+# Warn only when the current user cannot actually open the DRM device nodes.
 if [ -e "$DRM_DIR/card0" ]; then
-    _cr=$(stat -c '%U %G %a' "$DRM_DIR/card0" 2>/dev/null)
-    _cg=$(id -nG 2>/dev/null)
-    case " $_cg " in
-        *" render "*) : ;;
-        *) say "note: /dev/dri/card0 is not world-readable and this account is not in the render group;"
-           say "  the session may fail to open the rendering device. Re-run with a render-capable user,"
-           say "  or ensure the node carries group 'render' permissions (e.g. 0660 root:render)."
-           ;;
-    esac
+    _drm_ok=1
+    _bad_drm=
+    for _dn in "$DRM_DIR"/card* "$DRM_DIR"/renderD*; do
+        [ -e "$_dn" ] || continue
+        if [ ! -r "$_dn" ] || [ ! -w "$_dn" ]; then
+            _drm_ok=0
+            _bad_drm=$_dn
+            break
+        fi
+    done
+    if [ "$_drm_ok" -ne 1 ]; then
+        _cr=$(stat -c '%U %G %a' "$_bad_drm" 2>/dev/null)
+        _cg=$(id -nG 2>/dev/null)
+        say "note: $_bad_drm is not read/write for this account ($_cr; groups:$_cg)."
+        say "  the session may fail to open the rendering device. Re-login as the console user,"
+        say "  or ensure the active session owns the DRM/input nodes (udev/logind) or has video/render access."
+    fi
 fi
 
 # Launch in the background so a compositor that dies in the first second

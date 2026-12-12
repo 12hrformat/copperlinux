@@ -42,7 +42,7 @@ static int stdin_eof;
 
 static int read_line(char *buf, size_t cap) {
     if (!fgets(buf, cap, stdin)) { stdin_eof = 1; return 0; }
-    buf[strcspn(buf, "\r\n")] = '\0';
+    buf[strcspn(buf, "\n")] = '\0';
     return 1;
 }
 
@@ -714,7 +714,7 @@ static void read_boot_marker(void) {
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof line, f)) {
-        char *nl = strpbrk(line, "\r\n");
+        char *nl = strpbrk(line, "\n");
         if (nl) *nl = '\0';
         const char *v = NULL;
         char *dst = NULL;
@@ -1112,9 +1112,11 @@ int main(void) {
    documented mode and matches the direct-account fallback above. */
     run_quiet("/bin/busybox chmod 0755 /home/%s", user);
 
-/* _seatd lets the session user reach root-run seatd; an absent group is a no-op. */
-    const char *supp[] = {"wheel", "users", "audio", "video", "dialout", "cdrom",
-                          "_seatd", NULL};
+/* _seatd lets the session user reach root-run seatd; render/video/input are
+   conventional DRM/input fallback groups when no logind/udev ACL grants access.
+   Missing supplementary groups are harmless. */
+    const char *supp[] = {"wheel", "users", "audio", "video", "render", "input",
+                          "dialout", "cdrom", "_seatd", NULL};
     for (const char **g = supp; *g; g++) {
 /* Missing supplementary groups are harmless; quiet output avoids "bad record" noise. */
         run_quiet("/bin/busybox addgroup %s %s", user, *g);
