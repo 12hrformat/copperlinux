@@ -221,15 +221,17 @@ dl_attempt() {
 dl() { # dl <file> <url> [size] [sha256]
   dl_file=$1; dl_url=$2; dl_total=${3:-}; dl_want=${4:-}
   if [ -n "$dl_total" ]; then
-    echo "ingot: downloading $(basename "$dl_url") ($(human_size "$dl_total"))" >&2
+    _dl_label=${dl_name:-$(basename "$dl_url")}
+    echo "ingot: downloading $_dl_label ($(human_size "$dl_total"))" >&2
   else
-    echo "ingot: fetching $dl_url" >&2
+    _dl_label=${dl_name:-$(basename "$dl_url")}
+    echo "ingot: fetching $_dl_label" >&2
   fi
   for _dl_src in $(dl_sources "$dl_url"); do
     [ "$_dl_src" = "$dl_url" ] || echo "ingot: source $_dl_src" >&2
     dl_attempt "$dl_file" "$_dl_src" "$dl_total" "$dl_want" && return 0
   done
-  echo "ingot: download failed ($dl_url)" >&2
+  echo "ingot: download failed (${dl_name:-$dl_url})" >&2
   return 1
 }
 
@@ -388,7 +390,11 @@ fetch_meta() { # fetch_meta <name> -> prints a temp JSON file path, or nothing
   fetch_name=$1
   valid_name "$fetch_name" || return 1
   fetch_idx=$(make_tmp ingot-index) || return 1
+  dl_name=index
+  dl_name=index
   if ! dl "$fetch_idx" "$repo_url/iso/copper/pkg/index.json"; then
+    dl_name=
+    dl_name=
     rm -f "$fetch_idx"
     return 1
   fi
