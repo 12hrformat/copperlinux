@@ -1,5 +1,5 @@
-# Build a runnable Copper Linux userspace container and publish it to Docker Hub.
-# This is a container image, not a bootable VM/ISO: it uses the host kernel.
+# Build Copper's complete staged userspace and publish it as a runnable
+# container image. This is not a bootable VM: Docker supplies the host kernel.
 name: Publish Copper Linux to Docker Hub
 
 on:
@@ -20,12 +20,12 @@ concurrency:
 
 jobs:
   publish:
-    name: Build, test, and publish Copper userspace
+    name: Build, test, and publish full Copper userspace
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 300
     env:
       JOBS: "2"
-      DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+      DOCKERHUB_USERNAME: 12hrformat
       DOCKER_TAG: ${{ inputs.docker_tag }}
 
     steps:
@@ -38,16 +38,8 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ -z "$DOCKERHUB_USERNAME" ]]; then
-            echo "::error::Add the DOCKERHUB_USERNAME Actions variable."
-            exit 1
-          fi
           if [[ -z "$DOCKERHUB_TOKEN" ]]; then
             echo "::error::Add the DOCKERHUB_TOKEN Actions secret."
-            exit 1
-          fi
-          if [[ ! "$DOCKERHUB_USERNAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
-            echo "::error::DOCKERHUB_USERNAME must be a lowercase Docker Hub username."
             exit 1
           fi
           if [[ ! "$DOCKER_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
@@ -63,8 +55,23 @@ jobs:
             xz-utils texinfo help2man autoconf automake libtool pkg-config \
             libelf-dev python3 perl gawk file xorriso mtools libglib2.0-dev-bin
 
-      # Build Copper's own base and programs from the repository sources.
-      - name: Build musl and BusyBox base
+      # Reuse the ISO workflow's staged source tree when available. Its cache
+      # is created before the unified/systemd stage, so this job completes it
+      # and saves a Docker-specific cache for subsequent publications.
+      - name: Restore Copper build cache
+        id: copper-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: iso/work
+          key: copper-docker-${{ runner.os }}-${{ hashFiles('iso/**', 'src/**', 'tests/**') }}
+          restore-keys: |
+            copper-docker-${{ runner.os }}-
+            copper-work-
+
+      # Keep the same stage ordering as Copper's ISO workflow. In particular,
+      # copper runs before rootfs because rootfs validation expects its tools
+      # and launchers to have already been staged.
+      - name: Build Copper base (musl and BusyBox)
         run: sudo env JOBS="$JOBS" bash iso/build.sh base
 
       - name: Build Copper command-line utilities
@@ -73,24 +80,17 @@ jobs:
       - name: Build Copper system programs
         run: sudo env JOBS="$JOBS" bash iso/build.sh copper
 
-      # Copper currently stages its supported Bash and Zsh shells in the GUI
-      # package stage. This stages the real shells and their runtime libraries.
-      # It also stages desktop packages; the container does not start a GUI.
-      - name: Assemble Copper root filesystem and stage Bash/Zsh
+      - name: Stage Copper root filesystem
+        run: sudo env JOBS="$JOBS" bash iso/build.sh rootfs
+
+      - name: Stage XFCE and Xorg
         run: sudo env JOBS="$JOBS" bash iso/build.sh gui
 
-      - name: Prepare Docker build context
-        shell: bash
-        run: |
-          set -euo pipefail
-          ROOTFS="$GITHUB_WORKSPACE/iso/work/rootfs"
-          CONTEXT="$RUNNER_TEMP/copper-docker-context"
+      - name: Stage Niri and Waybar
+        run: sudo env JOBS="$JOBS" bash iso/build.sh niri
 
-          # These are the actual shells selected by Copper's current session
-          # configuration. Do not depend on the removed copper-sh shell.
-          for path in \
-            bin/busybox \
-            bin/sh \
-            usr/bin/bash \
-            usr/bin/zsh \
-            usr/bin/ingot \
+      - name: Stage Plymouth
+        run: sudo env JOBS="$JOBS" bash iso/build.sh plymouth
+
+      - name: Stage Sudo
+        run: sudo env JOBS="$JOBS" bash iso/build.sh sudo
