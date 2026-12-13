@@ -323,6 +323,10 @@ has iso/build.sh "apt-cache \"\$@\" policy \"\$pkg\"" \
     "the helper checks for a real candidate, not just apt's exit status"
 has iso/build.sh 'policy=$(apt-cache "$@" policy "$pkg" 2>/dev/null) || policy=' \
     "the candidate probe captures first, avoiding the SIGPIPE trap"
+has iso/build.sh 'policy=$(apt-cache policy "$1" 2>/dev/null)' \
+    "the GUI package probe captures apt output before grep"
+has iso/build.sh 'CC=gcc CFLAGS="-O2 -Wno-error=incompatible-pointer-types" LDFLAGS=' \
+    "sudo builds with the host glibc toolchain, not the exported musl toolchain"
 has iso/build.sh 'Acquire::Retries=5' \
     "each index fetch gets its own retries too"
 has iso/build.sh 'download attempt $dltry failed' \

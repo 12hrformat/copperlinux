@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 # Copper Linux
 # build.sh â€” assemble Copper Linux, a from-source Linux distro, into a
 # bootable live ISO. The base system is built from upstream source in this
@@ -1365,7 +1365,9 @@ build_gui() {
 # Probe for an installable Candidate, not a name apt merely recognizes: firefox-esr on ubuntu is
 # Replaces-only and firefox on Kali is a dropped transitional.
   gui_carries() {
-    apt-cache policy "$1" 2>/dev/null | grep -q '^ *Candidate: [^ (]'
+    local policy
+    policy=$(apt-cache policy "$1" 2>/dev/null) || return 1
+    grep -q '^ *Candidate: [^ (]' <<<"$policy"
   }
 
   # The pixbuf cache generator ships in a separate package from the library,
@@ -2356,10 +2358,12 @@ build_sudo() {
 
     if [ ! -x "$TGT/usr/bin/sudo" ]; then
       pushd "$SDD" >/dev/null
-        ./configure --prefix=/usr --sysconfdir=/etc \
+        # build_musl exports a musl toolchain for the static userland. sudo is
+        # intentionally a host glibc binary, so override that environment here.
+        CC=gcc CFLAGS="-O2 -Wno-error=incompatible-pointer-types" LDFLAGS= \
+          ./configure --prefix=/usr --sysconfdir=/etc \
           --libexecdir=/usr/lib/sudo --docdir=/usr/share/doc/sudo \
-          --without-pam --with-secure-path \
-          CFLAGS="-O2 -Wno-error=incompatible-pointer-types"
+          --without-pam --with-secure-path
         make -j"$JOBS"
         make DESTDIR="$TGT" install
       popd >/dev/null
