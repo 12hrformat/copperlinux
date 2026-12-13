@@ -1287,6 +1287,14 @@ int main(void) {
         }
     }
 
+/* Let the new user join Wi-Fi or create a shared hotspot before relying on
+   online access. systemd orders this wizard after iwd and NetworkManager. */
+    if (access("/usr/bin/copper-wifi", X_OK) == 0) {
+        printf("\nWi-Fi setup\n");
+        printf("Scan and connect to a network, create a hotspot, or skip.\n");
+        (void)run("/usr/bin/copper-wifi");
+    }
+
 /* Offer persistence only after the done-marker, so an interrupt still leaves
    a finished account. Hold the screen only when a page was actually shown. */
     if (offer_persistence(user) && ui_fancy) {

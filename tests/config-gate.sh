@@ -53,6 +53,18 @@ has iso/rootfs-overlay/etc/copper.conf 'shell=bash|zsh' \
     "/etc/copper.conf names the shell choices where a user reads them"
 has iso/rootfs-overlay/etc/copper.conf 'audio=pulseaudio|pipewire' \
     "/etc/copper.conf names the audio choices where a user reads them"
+has iso/build.sh 'network-manager wpasupplicant iwd iw linux-firmware wireless-regdb' \
+    "the image stages Wi-Fi management tools, regulatory data, and firmware"
+has iso/network/copper-wifi 'device wifi list ifname' \
+    "the first-boot Wi-Fi menu can scan for networks"
+has iso/network/copper-wifi 'device wifi connect' \
+    "the first-boot Wi-Fi menu can connect to a network"
+has iso/network/copper-wifi 'nmcli device wifi hotspot' \
+    "the first-boot Wi-Fi menu can create a hotspot"
+has iso/network/copper-wifi 'iwctl' \
+    "the first-boot Wi-Fi menu also offers iwctl"
+has iso/systemd/copper-firstboot.service 'After=copper-seatd.service copper-network.service iwd.service NetworkManager.service' \
+    "the systemd first-boot wizard waits for iwd and NetworkManager"
 if [ "$(cat "$REPO/iso/rootfs-overlay/etc/copper-init" 2>/dev/null)" = busybox ]; then
     ok "/etc/copper-init defaults to busybox"
 else

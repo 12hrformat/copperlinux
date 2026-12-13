@@ -1,0 +1,74 @@
+#!/bin/sh
+# Interactive first-boot and maintenance Wi-Fi configuration for Copper.
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run this tool as root: sudo copper-wifi" >&2
+    exit 1
+fi
+if ! command -v nmcli >/dev/null 2>&1; then
+    echo "NetworkManager is not installed in this image." >&2
+    exit 1
+fi
+
+wifi_device() {
+    nmcli -t -f DEVICE,TYPE device status | awk -F: '$2 == "wifi" { print $1; exit }'
+}
+
+dev=
+i=0
+while [ "$i" -lt 30 ] && [ -z "$dev" ]; do
+    nmcli radio wifi on >/dev/null 2>&1 || true
+    dev=$(wifi_device 2>/dev/null || true)
+    [ -n "$dev" ] || sleep 1
+    i=$((i + 1))
+done
+if [ -z "$dev" ]; then
+    echo "No Wi-Fi adapter is available. Check that its driver and firmware are supported."
+    exit 1
+fi
+
+while :; do
+    printf '\nCopper Wi-Fi on %s\n' "$dev"
+    printf '1) Scan and connect\n2) Create a hotspot\n3) Stop Copper hotspot\n4) Open iwctl\n5) Exit\nChoice: '
+    IFS= read -r choice || exit 0
+    case "$choice" in
+        1)
+            nmcli device wifi rescan ifname "$dev" 2>/dev/null || true
+            printf '\n  #  IN-USE  SSID                                      SECURITY       SIGNAL\n'
+            nmcli --colors no --fields IN-USE,SSID,SECURITY,SIGNAL \
+                device wifi list ifname "$dev" || true
+            printf '\nNetwork name (SSID): '
+            IFS= read -r ssid || exit 0
+            [ -n "$ssid" ] || continue
+            echo "NetworkManager will ask for a password if needed."
+            nmcli --ask device wifi connect "$ssid" ifname "$dev"
+            ;;
+        2)
+            printf 'Hotspot name (SSID): '
+            IFS= read -r ssid || exit 0
+            [ -n "$ssid" ] || continue
+            printf 'Hotspot password (at least 8 characters): '
+            stty -echo
+            IFS= read -r password || { stty echo; exit 0; }
+            stty echo
+            printf '\n'
+            if [ "${#password}" -lt 8 ]; then
+                echo "Password must contain at least 8 characters."
+                continue
+            fi
+            nmcli device wifi hotspot ifname "$dev" con-name Copper-Hotspot \
+                ssid "$ssid" password "$password"
+            unset password
+            ;;
+        3)
+            nmcli connection down id Copper-Hotspot || echo "No active Copper hotspot."
+            ;;
+        4)
+            echo "iwctl commands: device list; station $dev scan; station $dev get-networks; station $dev connect SSID"
+            iwctl || true
+            ;;
+        5) exit 0 ;;
+        *) echo "Choose 1, 2, 3, 4, or 5." ;;
+    esac
+done

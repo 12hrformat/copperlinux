@@ -285,6 +285,32 @@ require_kernel_config() {
     exit 1
   fi
 
+  # This image has no modules: mainstream laptop and USB Wi-Fi drivers must
+  # survive olddefconfig as built-ins, along with cfg80211/mac80211 and RFKILL.
+  for sym in WLAN CFG80211 MAC80211 RFKILL RTW88 RTW89 MMC \
+      IWLWIFI IWLMVM IWLDVM \
+      ATH5K ATH9K ATH9K_HTC ATH10K ATH10K_PCI ATH10K_USB \
+      ATH11K ATH11K_PCI ATH12K \
+      BRCMFMAC BRCMSMAC B43 B43LEGACY \
+      RTL8XXXU RTLWIFI RTLWIFI_PCI RTLWIFI_USB RTL8180 RTL8187 RTL8188EE \
+      RTL8192CE RTL8192CU RTL8192DE RTL8192DU RTL8192EE RTL8192SE \
+      RTL8723AE RTL8723BE RTL8821AE \
+      RTW88_8822BE RTW88_8822BU RTW88_8822CE RTW88_8821CE \
+      RTW88_8821CU RTW88_8723DE RTW88_8723DU \
+      RTW89_8851BE RTW89_8852AE RTW89_8852BE RTW89_8852CE RTW89_8922AE \
+      MT76_CORE MT76_USB MT7601U \
+      MT7615E MT7915E MT7921E MT7921U MT7925E MT7925U MT7996E \
+      MWIFIEX MWIFIEX_PCIE MWIFIEX_USB \
+      ZD1211RW AR5523 CARL9170 RSI_91X RSI_USB ; do
+    grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
+  done
+  if [ -n "$missing" ]; then
+    echo "kernel: wireless support did not survive olddefconfig:$missing" >&2
+    echo "        Wireless needs built-in cfg80211/mac80211 and device drivers;" >&2
+    echo "        this image has no modules to load later." >&2
+    exit 1
+  fi
+
   # The disk controllers, asserted for the same reason the display drivers are:
   # a symbol whose dependencies are unmet is dropped by olddefconfig without a
   # word, and a kernel with no driver for the machine's disk boots to a shell
@@ -413,6 +439,32 @@ build_kernel() {
       --enable SND_ENS1370 --enable SND_ENS1371 --enable SND_AC97_CODEC \
       --enable SND_USB_AUDIO --enable SND_USB_AUDIO_MIDI_V2 \
       --enable SND_VIRTIO
+    local wireless_sym
+    for wireless_sym in \
+        WLAN RFKILL CFG80211 CFG80211_WEXT MAC80211 MMC \
+        WLAN_VENDOR_ATH WLAN_VENDOR_BROADCOM WLAN_VENDOR_INTEL \
+        WLAN_VENDOR_MARVELL WLAN_VENDOR_MEDIATEK WLAN_VENDOR_RALINK \
+        WLAN_VENDOR_REALTEK WLAN_VENDOR_RSI WLAN_VENDOR_ZYDAS \
+        IWLWIFI IWLMVM IWLDVM \
+        ATH5K ATH9K ATH9K_HTC ATH10K ATH10K_PCI ATH10K_USB ATH10K_SDIO \
+        ATH11K ATH11K_PCI ATH12K \
+        BRCMFMAC BRCMSMAC B43 B43LEGACY \
+        RTL8XXXU RTLWIFI RTLWIFI_PCI RTLWIFI_USB RTL8180 RTL8187 RTL8188EE \
+        RTL8192CE RTL8192CU RTL8192DE RTL8192DU RTL8192EE RTL8192SE \
+        RTL8723AE RTL8723BE RTL8821AE \
+        RTW88 RTW89 RTW88_CORE RTW88_PCI RTW88_USB RTW88_8822BE RTW88_8822BU \
+        RTW88_8822CE RTW88_8821CE RTW88_8821CU RTW88_8723DE RTW88_8723DU \
+        RTW89_CORE RTW89_PCI RTW89_8851BE RTW89_8852AE RTW89_8852BE \
+        RTW89_8852CE RTW89_8922AE \
+        MT76_CORE MT76_USB MT7601U MT76x0E MT76x0U MT76x2E MT76x2U \
+        MT7615E MT7915E MT7921E MT7921U MT7925E MT7925U MT7996E \
+        RT2X00_LIB RT2X00_LIB_PCI RT2X00_LIB_USB RT2400PCI RT2500PCI \
+        RT2500USB RT2800PCI RT2800USB RT61PCI RT73USB \
+        MWIFIEX MWIFIEX_PCIE MWIFIEX_SDIO MWIFIEX_USB \
+        ZD1211RW AR5523 CARL9170 P54_USB RSI_91X RSI_USB RSI_SDIO \
+        FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ FW_LOADER_COMPRESS_ZSTD; do
+      scripts/config --enable "$wireless_sym"
+    done
     # vmxnet3 was renamed at some point around 6.12; asking for both names
     # costs nothing, since kconfig drops whichever one doesn't exist.
     #
@@ -1344,9 +1396,14 @@ build_gui() {
      && [ -x "$TGT/usr/bin/zsh" ] \
      && [ -x "$TGT/usr/bin/pipewire" ] \
      && [ -x "$TGT/usr/bin/wireplumber" ] \
+     && [ -x "$TGT/usr/bin/nmcli" ] \
+     && [ -x "$TGT/usr/sbin/NetworkManager" ] \
+     && [ -x "$TGT/usr/bin/iwctl" ] \
+     && [ -x "$TGT/usr/sbin/iw" ] \
+     && [ -n "$(find "$TGT/lib/firmware" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null)" ] \
      && [ -x "$TGT/usr/bin/amixer" ] \
      && grep -q '^_seatd:' "$TGT/etc/group" \
-     && stamped_skip "$WORK/gui.stamp" "$SELF"; then
+     && stamped_skip "$WORK/gui.stamp" "$SELF" "$ROOT/network/copper-wifi"; then
     echo "gui: already staged, skipping"
     # Skipping the packages must not skip their repair: a cached tree written
     # before this existed still calls itself something else. Cheap and idempotent.
@@ -1492,6 +1549,7 @@ build_gui() {
 # fc-cache, and libc-bin carries C.utf8 plus ldd/ldconfig.
   set -- xserver-xorg-core xserver-xorg-input-evdev xkb-data x11-xkb-utils \
          dbus dbus-x11 xfce4 xfce4-terminal hicolor-icon-theme \
+         network-manager wpasupplicant iwd iw linux-firmware wireless-regdb \
          adwaita-icon-theme dmz-cursor-theme librsvg2-common openssl ca-certificates e2fsprogs \
          libc-bin make nano bash ncurses-base \
          fonts-dejavu-core fonts-noto-core fonts-noto-mono \
@@ -1532,6 +1590,18 @@ build_gui() {
   echo "  $n packages unpacked ($(du -sh "$STAGE" | cut -f1))"
 
   copy_stage_in "$STAGE" "$TGT"
+
+  # NetworkManager owns Wi-Fi. Copper's existing udhcpc path continues to own
+  # wired interfaces, avoiding two DHCP clients racing on Ethernet.
+  install -D -m 0755 "$ROOT/network/copper-wifi" "$TGT/usr/bin/copper-wifi"
+  mkdir -p "$TGT/etc/NetworkManager/conf.d"
+  cat > "$TGT/etc/NetworkManager/conf.d/10-copper.conf" <<'EOF'
+[keyfile]
+unmanaged-devices=type:ethernet
+
+[device]
+wifi.backend=iwd
+EOF
 
 # zsh's postinst makes /usr/bin/zsh -> /bin/zsh; no maintainer script runs here and Copper is not
 # merged-usr, so make the link ourselves. Use the relative ../../bin/zsh target: an absolute one resolves
@@ -1797,7 +1867,7 @@ build_gui() {
   copper_identity
 
   echo "  display stack staged ($(du -sh "$TGT" | cut -f1)) rootfs total"
-  stamp_set "$WORK/gui.stamp" "$SELF"
+  stamp_set "$WORK/gui.stamp" "$SELF" "$ROOT/network/copper-wifi"
 }
 
 # ---------------------------------------------------------------
@@ -2623,6 +2693,22 @@ build_systemd() {
     ln -sf "/etc/systemd/system/$u" \
            "$TGT/etc/systemd/system/copper.target.wants/$u"
   done
+  if [ -e "$TGT/lib/systemd/system/NetworkManager.service" ] ||
+     [ -e "$TGT/usr/lib/systemd/system/NetworkManager.service" ]; then
+    ln -sf /lib/systemd/system/NetworkManager.service \
+           "$TGT/etc/systemd/system/copper.target.wants/NetworkManager.service"
+    mkdir -p "$TGT/etc/systemd/system/NetworkManager.service.d"
+    cat > "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" <<'EOF'
+[Unit]
+Requires=iwd.service
+After=iwd.service
+EOF
+  fi
+  if [ -e "$TGT/lib/systemd/system/iwd.service" ] ||
+     [ -e "$TGT/usr/lib/systemd/system/iwd.service" ]; then
+    ln -sf /lib/systemd/system/iwd.service \
+           "$TGT/etc/systemd/system/copper.target.wants/iwd.service"
+  fi
   ln -sf /etc/systemd/system/systemd-udevd.service \
          "$TGT/etc/systemd/system/sysinit.target.wants/systemd-udevd.service"
   # Bring coldplug devices up and settle the basic device graph when the packaged
@@ -2753,6 +2839,13 @@ build_systemd() {
       exit 1
     fi
   done
+  if [ -x "$TGT/usr/sbin/NetworkManager" ]; then
+    if [ ! -L "$TGT/etc/systemd/system/copper.target.wants/NetworkManager.service" ] ||
+       [ ! -L "$TGT/etc/systemd/system/copper.target.wants/iwd.service" ]; then
+      echo "systemd: NetworkManager/iwd are not enabled; Wi-Fi setup would not work" >&2
+      exit 1
+    fi
+  fi
   # The clear helper is exec'd by the unit above. A unit with an ExecStart that
   # does not exist is the seatd failure all over again, one unit over -- so it is
   # asserted executable at the exact path the unit names. The two splash
@@ -3312,39 +3405,22 @@ build_iso() {
   fi
   echo "  iso: the image identifies itself as $(sed -n 's/^PRETTY_NAME=//p' "$TGT/etc/os-release" | head -n1)"
 
-  # This image has no wireless stack: no wpa_supplicant, no radio firmware.
-  # build_rootfs deletes what a pre-revert cache restored; this is the last
-  # chance to notice the deletion missed something before a disc that says
-  # "no wifi" ships with it anyway.
-  local wrelic
-  wrelic=$( cd "$TGT" && find . \
-      \( -name 'wpa_supplicant*' -o -name 'wpa_cli' \
-         -o -name 'wpa_passphrase' -o -name 'iwlwifi-*' \
-         -o -name 'regulatory.db*' -o -name 'rt2561*' -o -name 'rt2561s*' \
-         -o -name 'rt2661*' -o -name 'rt2860*' -o -name 'rt2870*' \
-         -o -name 'rt3070*' -o -name 'rt3071*' -o -name 'rt3090*' \
-         -o -name 'rt3290*' -o -name 'rt73.bin*' -o -name 'mt7601u*' \
-         -o -name 'ar5523*' -o -name 'carl9170-1.fw*' \
-         -o -name 'atmel_at76c50*' \) -print 2>/dev/null | head -n 20 )
-  if [ -n "$wrelic" ]; then
-    echo "iso: this image is not supposed to carry a wireless stack, but the" >&2
-    echo "iso: staged tree still has:" >&2
-    printf '%s\n' "$wrelic" | sed 's/^/iso:   /' >&2
-    echo "iso: build_rootfs should have deleted these; a cache restore or a" >&2
-    echo "iso: package that brought them back is the likely cause" >&2
-    exit 1
-  fi
-  for wrelic in etc/wpa_supplicant lib/firmware/ath9k_htc lib/firmware/ath10k \
-                lib/firmware/ath11k lib/firmware/ath12k lib/firmware/rtlwifi \
-                lib/firmware/rtw88 lib/firmware/rtw89 lib/firmware/brcm \
-                lib/firmware/mediatek lib/firmware/mrvl lib/firmware/zd1211 \
-                lib/firmware/intel/iwlwifi \
-                usr/share/doc/linux-firmware usr/share/doc/wireless-regdb ; do
-    if [ -e "$TGT/$wrelic" ]; then
-      echo "iso: the image still carries $wrelic; it must not" >&2
+  # Fail at image build time if a cache or packaging change drops any part of
+  # the Wi-Fi userland, regulatory database, or firmware payload.
+  for wrelic in usr/bin/nmcli usr/sbin/NetworkManager usr/bin/iwctl usr/sbin/iw \
+                usr/bin/copper-wifi usr/sbin/wpa_supplicant \
+                etc/NetworkManager/conf.d/10-copper.conf \
+                lib/firmware usr/share/doc/linux-firmware \
+                usr/share/doc/wireless-regdb ; do
+    if [ ! -e "$TGT/$wrelic" ]; then
+      echo "iso: Wi-Fi support is incomplete; missing $wrelic" >&2
       exit 1
     fi
   done
+  if ! find "$TGT/lib/firmware" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null | grep -q .; then
+    echo "iso: no Intel Wi-Fi firmware landed in /lib/firmware" >&2
+    exit 1
+  fi
 
   # Fold this script, the shared entry list and the selected provider into the
   # stamp as well as the tree. Without them a change to any of the three
