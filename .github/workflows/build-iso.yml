@@ -132,6 +132,13 @@ jobs:
       - name: Make the ISO
         run: sudo bash iso/build.sh iso
 
+      - name: Upload copper.iso
+        uses: actions/upload-artifact@v4
+        with:
+          name: copper-iso
+          path: iso/out/copper.iso
+          retention-days: 14
+
       - name: Install QEMU
         run: sudo apt-get install -y --no-install-recommends qemu-system-x86
 
@@ -149,10 +156,3 @@ jobs:
 
       - name: Boot the systemd init on the same ISO
         run: ./tests/boot-gate.sh --systemd iso/out/copper.iso
-
-      - name: Upload copper.iso
-        uses: actions/upload-artifact@v4
-        with:
-          name: copper-iso
-          path: iso/out/copper.iso
-          retention-days: 14

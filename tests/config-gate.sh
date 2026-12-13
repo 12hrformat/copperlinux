@@ -364,6 +364,15 @@ has .github/workflows/build-iso.yml './tests/boot-gate.sh --systemd' \
     "the workflow boots the systemd half of the image"
 has .github/workflows/build-iso.yml 'name: copper-iso' \
     "the workflow uploads the image as copper-iso"
+upload_line=$(grep -nF -- '- name: Upload copper.iso' \
+    "$REPO/.github/workflows/build-iso.yml" | cut -d: -f1)
+scsi_line=$(grep -nF -- '- name: Find SCSI persistence' \
+    "$REPO/.github/workflows/build-iso.yml" | cut -d: -f1)
+if [ -n "$upload_line" ] && [ -n "$scsi_line" ] && [ "$upload_line" -lt "$scsi_line" ]; then
+    ok "the ISO uploads before the SCSI gate can fail"
+else
+    bad "the ISO upload does not precede the SCSI gate"
+fi
 if grep -qF 'name: copper-iso-systemd' "$REPO/.github/workflows/build-iso.yml"; then
     bad "the workflow still uploads a second, separately-swapped ISO"
 else
