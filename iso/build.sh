@@ -316,18 +316,11 @@ require_kernel_config() {
   # word, and a kernel with no driver for the machine's disk boots to a shell
   # that cannot find its own root.
   #
-  # This block exists because of a real gap. The first-boot wizard offers the
-  # user every spare disk it can see, and on a VMware Quick Setup VM it saw
-  # NONE -- the wizard had nothing to offer, so a fresh machine could not be set
-  # up at all. The cause was not the wizard: ATA_PIIX, BLK_DEV_SD and BLK_DEV_NVME
-  # were all built in, but a SCSI disk needs a SCSI HOST ADAPTER, and none was.
-  # VMware's LSI Logic SAS adapter emulates an older SAS1068 Fusion-MPT device.
-  # Linux 6.12 no longer ships the legacy mptsas driver, and SCSI_MPT3SAS does
-  # not bind to that PCI ID; it covers newer SAS-2/SAS-3 adapters. VMWARE_PVSCSI
-  # separately covers VMware's paravirtual adapter. We assert both available
-  # paths, but do not claim the legacy SAS1068 path is supported. An NVMe disk
-  # was detected only because BLK_DEV_NVME *is* in the list -- exactly the
-  # accidental coverage that hid the original missing-driver problem.
+  # A SCSI disk needs a SCSI host adapter driver as well as BLK_DEV_SD. In
+  # particular, VMware's LSI Logic SAS adapter and QEMU's mptsas1068 use the
+  # legacy Fusion-MPT SAS controller. Linux 6.12 still ships that driver as
+  # FUSION_SAS (mptsas); SCSI_MPT3SAS is for newer SAS-2/SAS-3 adapters and
+  # does not cover SAS1068. Keep both paths, plus VMware PVSCSI, built in.
   #
   # BLK_DEV_SD depends on SCSI, so asking for the SCSI disk without SCSI itself
   # would drop both: that is why SCSI and SCSI_LOWLEVEL are asserted here and not
@@ -341,7 +334,8 @@ require_kernel_config() {
   #
   #   SCSI            the base any SCSI disk needs (BLK_DEV_SD depends on it)
   #   SCSI_LOWLEVEL   the menu the host-adapter drivers live under
-  #   SCSI_MPT3SAS    newer LSI SAS-2/SAS-3 Fusion-MPT host adapters (not SAS1068)
+  #   FUSION_SAS      legacy LSI Fusion-MPT SAS1064/1068/1078 (mptsas)
+  #   SCSI_MPT3SAS    newer LSI SAS-2/SAS-3 Fusion-MPT host adapters
   #   VMWARE_PVSCSI   VMware Paravirtual SCSI (not VMWARE_VMXNET3: that is the
   #                   network adapter, a different symbol entirely)
   #   SCSI_VIRTIO     virtio-scsi, the common QEMU/KVM alternative to virtio-blk
@@ -353,11 +347,8 @@ require_kernel_config() {
   #                   real SAS RAID cards; selects IRQ_POLL, so enabling it
   #                   pulls that in too
   #
-  # The same limit applies as to the display list: asserted =y means it compiles,
-  # not that it has initialised on that hardware. The QEMU persistence gate uses
-  # megasas (covered by MEGARAID_SAS); legacy SAS1068 remains unsupported by the
-  # pinned kernel unless its removed driver is backported.
-  for sym in SCSI SCSI_LOWLEVEL SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
+  # Asserted =y means the driver is built in; the QEMU gate exercises SAS1068.
+  for sym in SCSI SCSI_LOWLEVEL FUSION FUSION_SAS SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
              SCSI_SYM53C8XX_2 MEGARAID_SAS ; do
     grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
   done
@@ -415,6 +406,7 @@ build_kernel() {
       --enable ATA --enable ATA_PIIX --enable SATA_AHCI \
       --enable BLK_DEV_SD --enable BLK_DEV_NVME \
       --enable SCSI --enable SCSI_LOWLEVEL \
+      --enable FUSION --enable FUSION_SAS \
       --enable SCSI_MPT3SAS --enable VMWARE_PVSCSI --enable SCSI_VIRTIO \
       --enable SCSI_SYM53C8XX_2 --enable MEGARAID_SAS \
       --enable EXT4_FS --enable PACKET --enable UNIX --enable VT \

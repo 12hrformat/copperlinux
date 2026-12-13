@@ -299,7 +299,7 @@ scsi)
     wait_for 'persistent upper: /dev/sd[a-z] carries the COPPER label' \
         "the SCSI COPPER persistence disk" 'Welcome to Copper Linux|Copper Linux  -  first boot setup'; rc=$?
     [ "$rc" -eq 4 ] && DUMP_BEFORE_WIZARD=1
-    report "$rc" "the mpt3sas SCSI controller exposed the persistence disk"
+    report "$rc" "the mptsas SAS1068 controller exposed the persistence disk"
     [ "$rc" -eq 0 ] || failed=1
     wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
     report "$rc" "SCSI persistence, the initramfs and overlay reached PID 1"

@@ -30,11 +30,20 @@ open(path, 'w', encoding='utf-8').write(s.replace(old, new, 1))
 PY
 }
 
+# The sabotage copy only needs these two files. Copying the full workspace also
+# copies ignored kernel/rootfs build trees and makes this small gate needlessly slow.
+copy_gate_tree() {
+    local dest=$1
+    mkdir -p "$dest/iso" "$dest/tests"
+    cp "$REPO/iso/build.sh" "$dest/iso/build.sh"
+    cp "$REPO/tests/kernel-gate.sh" "$dest/tests/kernel-gate.sh"
+}
+
 # run_case <label> <old> <new> <expected-text-regex>
 run_case() {
     label=$1; old=$2; new=$3; expect=$4
     T=$(mktemp -d /tmp/kernel-sabotage.XXXXXX) || exit 1
-    cp -a "$REPO" "$T/repo"
+    copy_gate_tree "$T/repo"
     if ! msg=$(edit "$T/repo/iso/build.sh" "$old" "$new" 2>&1); then
         echo "BROKEN sabotage (did not apply): $label -- $msg"
         fails=$((fails + 1)); rm -rf "$T"; return
@@ -54,18 +63,18 @@ echo "sabotaging the kernel config gate, one defect at a time:"
 
 # 1. a storage symbol drops out of the assert loop by refactor: the flag list
 # is right but the assert list forgot a controller, so that machine has no disk.
-run_case "SCSI_MPT3SAS dropped from the assert loop" \
-    '  for sym in SCSI SCSI_LOWLEVEL SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
+run_case "FUSION_SAS dropped from the assert loop" \
+    '  for sym in SCSI SCSI_LOWLEVEL FUSION FUSION_SAS SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
              SCSI_SYM53C8XX_2 MEGARAID_SAS ; do' \
-    '  for sym in SCSI SCSI_LOWLEVEL VMWARE_PVSCSI SCSI_VIRTIO \
+    '  for sym in SCSI SCSI_LOWLEVEL FUSION SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
              SCSI_SYM53C8XX_2 MEGARAID_SAS ; do' \
-    "SCSI_MPT3SAS|not in the asserted symbol list"
+    "FUSION_SAS|not in the asserted symbol list"
 
 # 2. a misspelling that scripts/config accepts and olddefconfig silently drops
 # (the DRM_VMWARE mistake). Both the flag and the assert loop are misspelled;
 # a flags-only change is the negative control below.
 T=$(mktemp -d /tmp/kernel-sabotage.XXXXXX) || exit 1
-cp -a "$REPO" "$T/repo"
+copy_gate_tree "$T/repo"
 python3 - "$T/repo/iso/build.sh" <<'PY'
 import sys
 p = sys.argv[1]
@@ -74,9 +83,9 @@ before = s
 # the enable flag
 s = s.replace('--enable VMWARE_PVSCSI', '--enable VMW_PVSCSI', 1)
 # the asserted loop
-s = s.replace('for sym in SCSI SCSI_LOWLEVEL SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \\\n'
+s = s.replace('for sym in SCSI SCSI_LOWLEVEL FUSION FUSION_SAS SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \\\n'
               '             SCSI_SYM53C8XX_2 MEGARAID_SAS ; do',
-              'for sym in SCSI SCSI_LOWLEVEL SCSI_MPT3SAS VMW_PVSCSI SCSI_VIRTIO \\\n'
+              'for sym in SCSI SCSI_LOWLEVEL FUSION FUSION_SAS SCSI_MPT3SAS VMW_PVSCSI SCSI_VIRTIO \\\n'
               '             SCSI_SYM53C8XX_2 MEGARAID_SAS ; do', 1)
 # both halves have to land: a flags-only misspelling is the negative
 # control's territory, not this case, so a half-applied planting is
@@ -102,7 +111,7 @@ rm -rf "$T"
 
 # 3. the whole storage block is removed: nothing asserts SCSI any more.
 run_case "the whole storage assert block is removed" \
-    '  for sym in SCSI SCSI_LOWLEVEL SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
+    '  for sym in SCSI SCSI_LOWLEVEL FUSION FUSION_SAS SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
              SCSI_SYM53C8XX_2 MEGARAID_SAS ; do
     grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
   done' \
@@ -111,7 +120,7 @@ run_case "the whole storage assert block is removed" \
 
 # 4. the loop is emptied but still present: a text grep would pass this.
 run_case "the storage assert loop is emptied (looks present, checks nothing)" \
-    '  for sym in SCSI SCSI_LOWLEVEL SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
+    '  for sym in SCSI SCSI_LOWLEVEL FUSION FUSION_SAS SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
              SCSI_SYM53C8XX_2 MEGARAID_SAS ; do' \
     '  for sym in ; do' \
     "SCSI|asserted symbol list|empty"
@@ -119,9 +128,10 @@ run_case "the storage assert loop is emptied (looks present, checks nothing)" \
 # 5. negative control: enable flags removed, asserts kept. The gate still
 # passes because flags are build_kernel's business, not this contract.
 T=$(mktemp -d /tmp/kernel-sabotage.XXXXXX) || exit 1
-cp -a "$REPO" "$T/repo"
+copy_gate_tree "$T/repo"
 if edit "$T/repo/iso/build.sh" \
     '      --enable SCSI --enable SCSI_LOWLEVEL \
+      --enable FUSION --enable FUSION_SAS \
       --enable SCSI_MPT3SAS --enable VMWARE_PVSCSI --enable SCSI_VIRTIO \' \
     '' >/dev/null 2>&1; then
     out=$(bash "$T/repo/tests/kernel-gate.sh" 2>&1); rc=$?
