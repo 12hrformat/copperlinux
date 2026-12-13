@@ -187,7 +187,7 @@ find_upper_once() {
                /dev/xvd[a-z] /dev/xvd[a-z][0-9]* \
                /dev/nvme[0-9]*n[0-9]* /dev/nvme[0-9]*n[0-9]*p[0-9]* \
                /dev/mmcblk[0-9]* /dev/mmcblk[0-9]*p[0-9]* \
-               /dev/ubd* /dev/pmem* /dev/mapper/* /dev/disk/by-label/*; do
+               /dev/ubd* /dev/pmem* /dev/dasd* /dev/mapper/* /dev/disk/by-label/*; do
         _upper_probe "$dev" && return 0
     done
     return 1

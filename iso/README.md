@@ -31,8 +31,11 @@ A Copper ISO is a `grub-mkrescue` image. It boots like this:
    alive on tty1.
 
 The overlay is why the session is writable even though the ISO is
-read-only. Right now the upper layer is tmpfs (session-only); making it a
-real disk partition is the persistence phase.
+read-only. With no `COPPER` disk attached the upper layer is tmpfs
+(session-only); the first-boot wizard can format a spare whole disk
+(SATA/IDE/SCSI/USB, virtio, Xen, NVMe, SD/eMMC, NVDIMM, DASD) with the
+`COPPER` label, and `/init` claims it as the writable layer on every
+later boot.
 
 ## Getting online
 

@@ -746,12 +746,30 @@ static int is_upper_disk(const char *disk) {
     return boot_upper_disk[0] && dev_is_part_of(boot_upper_disk, disk);
 }
 
-/* Only attachable whole disks: sd, vd, nvme, mmcblk and hd for old IDE guests.
-   /sys/block has no partitions and excludes loop, ram, dm, md and cdrom. */
+/* Whole-disk names /sys/block can hold that a person might attach and hand
+   over as Copper's writable layer, one entry per kernel naming class:
+     sd      SATA/SAS/SCSI and USB mass storage (libata presents IDE as sd too)
+     hd      the pre-libata ATA/IDE class (old guests, very old hardware)
+     vd      virtio-blk
+     xvd     Xen paravirtual disks
+     nvme    NVMe namespaces
+     mmcblk  SD cards and eMMC
+     pmem    NVDIMM persistent memory
+     ubd     User-Mode Linux block devices
+     dasd    s390 DASD
+
+   sr* is the optical disc, and loop, ram, zram, dm-, md, nbd and rbd are not
+   storage anyone hands to this wizard. /sys/block lists whole disks only --
+   partitions live below them -- so nothing here can be a partition. */
 static int is_disk_name(const char *n) {
-    return strncmp(n, "sd", 2) == 0 || strncmp(n, "vd", 2) == 0 ||
-           strncmp(n, "nvme", 4) == 0 || strncmp(n, "mmcblk", 6) == 0 ||
-           strncmp(n, "hd", 2) == 0;
+    static const char *const classes[] = {
+        "sd", "hd", "vd", "xvd", "nvme", "mmcblk", "pmem", "ubd", "dasd"
+    };
+    for (size_t i = 0; i < sizeof classes / sizeof classes[0]; i++) {
+        if (strncmp(n, classes[i], strlen(classes[i])) == 0)
+            return 1;
+    }
+    return 0;
 }
 
 /* Any mount of the disk or a partition refuses the format. */
@@ -773,6 +791,27 @@ static int disk_in_use(const char *disk) {
     }
     fclose(f);
     return used;
+}
+
+/* A partition table means the disk is not blank, even when no filesystem sits
+   on any partition: taking it from the silent one-empty-disk path would throw
+   someone's layout away. /sys/block/<disk>/<part>/partition exists for every
+   partition, which also covers the tables busybox blkid does not name. */
+static int disk_has_partitions(const char *disk) {
+    char dir[160];
+    snprintf(dir, sizeof dir, "/sys/block/%s", disk);
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char marker[512];
+        snprintf(marker, sizeof marker, "%s/%s/partition", dir, de->d_name);
+        if (access(marker, F_OK) == 0) { found = 1; break; }
+    }
+    closedir(d);
+    return found;
 }
 
 /* blkid's exit status is a lie: decide from output, and search the same way
@@ -948,10 +987,12 @@ static int offer_persistence(void) {
         return 1;
     }
 
-/* One empty or already-COPPER disk is safe to take without a question; reusing
+/* One blank or already-COPPER disk is safe to take without a question; reusing
    it was the missing case that forced a needless ERASE on repeat VM boots.
-   Two candidates or a disk with files still go to the explicit prompt. */
-    if (n == 1 && (disk_is_copper(disks[0]) || !disk_has_fs(disks[0]))) {
+   Two candidates, a disk with files, or a disk with a partition table still go
+   to the explicit prompt. */
+    if (n == 1 && (disk_is_copper(disks[0]) ||
+                   (!disk_has_fs(disks[0]) && !disk_has_partitions(disks[0])))) {
         int already = disk_is_copper(disks[0]);
         char sz[32];
         disk_size_str(disks[0], sz, sizeof sz);

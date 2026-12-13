@@ -192,6 +192,26 @@ else
 fi
 rm -f "$ROOT/has-fs"
 
+# 3b. a partition table is not a blank disk: even with no filesystem on the
+# whole disk, the partition layout is data and must go through ERASE. The
+# wizard decides this from sysfs, not blkid, whose table support differs.
+mkdir -p "$ROOT/sys/block/sdy/sdy1"
+: > "$ROOT/sys/block/sdy/sdy1/partition"
+run_wizard "Disk to keep files on|" \
+           "Press Enter to continue|"
+if printf '%s' "$out" | grep -q 'Disk to keep files on'; then
+    ok "a partitioned disk was listed instead of taken"
+else
+    bad "a partitioned disk was taken silently"
+    show
+fi
+if [ -s "$ROOT/calls/mkfs" ]; then
+    bad "a partitioned disk was formatted without ERASE: $(cat "$ROOT/calls/mkfs")"
+else
+    ok "nothing was formatted when the disk had a partition table"
+fi
+rm -rf "$ROOT/sys/block/sdy/sdy1"
+
 # --------------------------------------- 4. two disks: the choice is a choice
 mkdir -p "$ROOT/sys/block/sdw"
 echo 20971520 > "$ROOT/sys/block/sdw/size"   # 10 GiB
@@ -370,6 +390,71 @@ else
     printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
 fi
 rm -rf "$ROOT/sys/block/hda"
+
+# 12. the other whole-disk classes a VM or host can present are candidates
+# too: Xen (xvd), NVDIMM (pmem) and s390 DASD (dasd). zram is compressed RAM,
+# not storage, and must never appear in the list.
+mkdir -p "$ROOT/sys/block/xvda" "$ROOT/sys/block/pmem0" \
+         "$ROOT/sys/block/dasda" "$ROOT/sys/block/zram0"
+echo 20971520 > "$ROOT/sys/block/xvda/size"    # 10 GiB, Xen spare
+echo 10485760 > "$ROOT/sys/block/pmem0/size"   #  5 GiB, NVDIMM
+echo 10485760 > "$ROOT/sys/block/dasda/size"   #  5 GiB, DASD
+echo  1048576 > "$ROOT/sys/block/zram0/size"   # compressed RAM, never a disk
+
+run_wizard "Disk to keep files on|xvda" \
+           "Type ERASE (capital letters) to go ahead|ERASE" \
+           "Press Enter to continue|"
+if printf '%s' "$out" | grep -q 'xvda'; then
+    ok "a Xen disk was offered as the persistence disk"
+else
+    bad "a Xen disk was not offered"
+    show
+fi
+if grep -q -- '-q -F -L COPPER /dev/xvda' "$ROOT/calls/mkfs"; then
+    ok "the Xen disk was the one formatted: $(cat "$ROOT/calls/mkfs")"
+else
+    bad "the Xen disk was not the one formatted"
+    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
+fi
+if printf '%s' "$out" | grep -q 'zram0'; then
+    bad "zram0 was offered -- that is compressed RAM, not a disk"
+else
+    ok "zram0 was never offered"
+fi
+
+run_wizard "Disk to keep files on|pmem0" \
+           "Type ERASE (capital letters) to go ahead|ERASE" \
+           "Press Enter to continue|"
+if printf '%s' "$out" | grep -q 'pmem0'; then
+    ok "an NVDIMM disk was offered as the persistence disk"
+else
+    bad "an NVDIMM disk was not offered"
+    show
+fi
+if grep -q -- '-q -F -L COPPER /dev/pmem0' "$ROOT/calls/mkfs"; then
+    ok "the NVDIMM disk was the one formatted"
+else
+    bad "the NVDIMM disk was not the one formatted"
+    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
+fi
+
+run_wizard "Disk to keep files on|dasda" \
+           "Type ERASE (capital letters) to go ahead|ERASE" \
+           "Press Enter to continue|"
+if printf '%s' "$out" | grep -q 'dasda'; then
+    ok "a s390 DASD was offered as the persistence disk"
+else
+    bad "a s390 DASD was not offered"
+    show
+fi
+if grep -q -- '-q -F -L COPPER /dev/dasda' "$ROOT/calls/mkfs"; then
+    ok "the s390 DASD was the one formatted"
+else
+    bad "the s390 DASD was not the one formatted"
+    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
+fi
+rm -rf "$ROOT/sys/block/xvda" "$ROOT/sys/block/pmem0" \
+       "$ROOT/sys/block/dasda" "$ROOT/sys/block/zram0"
 
 echo
 if [ $fail -gt 0 ]; then
