@@ -71,32 +71,37 @@ fi
 rescue() {
     notice ""
     notice "$1"
-    notice "dropping to a shell on /dev/console so you can look around"
+    /bin/busybox --install -s /bin 2>/dev/null || :
+    notice "BusyBox tools: ls cat dmesg blkid mount df free ip ps find"
+    notice "run 'busybox --list' to list all installed commands"
+    notice "dropping to a shell on /dev/console; inspect /proc, /sys and /dev"
     exec /bin/busybox sh < /dev/console > /dev/console 2>&1
 }
 
 MEDIA=""
 find_media() {
-    for dev in /dev/sr[0-9]* \
-               /dev/sd[a-z] /dev/sd[a-z][0-9]* \
-               /dev/hd[a-z] /dev/hd[a-z][0-9]* \
-               /dev/vd[a-z] /dev/vd[a-z][0-9]* \
-               /dev/xvd[a-z] /dev/xvd[a-z][0-9]* \
-               /dev/nvme[0-9]*n[0-9]*p[0-9]* /dev/nvme[0-9]*n[0-9]* \
-               /dev/mmcblk[0-9]*p[0-9]* /dev/mmcblk[0-9]*; do
-        [ -b "$dev" ] || continue
-        /bin/busybox mount -t iso9660 -o ro "$dev" /mnt/root 2>/dev/null || continue
+    attempt=1
+    while [ "$attempt" -le 30 ]; do
+        /bin/busybox mdev -s
+        for dev in /dev/sr[0-9]* \
+                   /dev/sd[a-z] /dev/sd[a-z][0-9]* \
+                   /dev/hd[a-z] /dev/hd[a-z][0-9]* \
+                   /dev/vd[a-z] /dev/vd[a-z][0-9]* \
+                   /dev/xvd[a-z] /dev/xvd[a-z][0-9]* \
+                   /dev/nvme[0-9]*n[0-9]*p[0-9]* /dev/nvme[0-9]*n[0-9]* \
+                   /dev/mmcblk[0-9]*p[0-9]* /dev/mmcblk[0-9]*; do
+            [ -b "$dev" ] || continue
+            /bin/busybox mount -t iso9660 -o ro "$dev" /mnt/root 2>/dev/null || continue
 # The marker is written by build_iso for every bootloader; grub.cfg is a
 # fallback for older media, since a systemd-boot provider need not ship GRUB.
-        if [ -f /mnt/root/boot/copper-media ]; then
-            MEDIA="$dev"
-            return 0
-        fi
-        if [ -f /mnt/root/boot/grub/grub.cfg ]; then
-            MEDIA="$dev"
-            return 0
-        fi
-        /bin/busybox umount /mnt/root 2>/dev/null
+            if [ -f /mnt/root/boot/copper-media ] || [ -f /mnt/root/boot/grub/grub.cfg ]; then
+                MEDIA="$dev"
+                return 0
+            fi
+            /bin/busybox umount /mnt/root 2>/dev/null
+        done
+        [ "$attempt" -eq 30 ] || /bin/busybox sleep 1
+        attempt=$((attempt + 1))
     done
     return 1
 }

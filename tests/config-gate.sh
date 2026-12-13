@@ -362,6 +362,18 @@ has tests/account.sh 'records audio=pulseaudio' "the account test checks the def
 has tests/account.sh 'records xfce (the default)' "the account test checks the default desktop"
 has tests/shutdown-gate.sh 'COPPER_INIT' "the shutdown gate forces the running init"
 has tests/boot-gate.sh 'copper.init=systemd' "the boot gate boots the systemd branch"
+has tests/boot-gate.sh '--usb' "the boot gate covers USB mass-storage boot"
+has tests/boot-gate.sh 'qemu-xhci' "the USB boot gate supplies an xHCI controller"
+has tests/boot-gate.sh 'copper: handing over to copper-init' \
+    "the USB boot gate requires the normal Copper init handover"
+has iso/live/init '/bin/busybox mdev -s' \
+    "live-media discovery populates device nodes before scanning"
+has iso/live/init 'while [ "$attempt" -le 30 ]' \
+    "live-media discovery retries for a bounded 30 attempts"
+has iso/live/init '/bin/busybox --install -s /bin' \
+    "the rescue shell has commands linked for direct use"
+has iso/build.sh 'CAT LS CP MV RM MKDIR FIND STAT DF DU FREE PS TOP KILL' \
+    "BusyBox builds diagnostic and recovery commands for the rescue shell"
 # noble prints "Starting <unit> - <Description>..." with colour escapes, not
 # "Starting Copper ..."; wait for the shipped unit names/descriptions.
 has tests/boot-gate.sh 'copper-(firstboot|console)\.service' \

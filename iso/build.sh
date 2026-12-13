@@ -223,8 +223,12 @@ apt_update_for() {
 # covers PIIX), and asking for a symbol that was never enabled could not have worked either way.
 require_kernel_config() {
   local cfg="$1" sym missing=""
+  # USB live media requires the host core, PCI binding, xHCI controller,
+  # mass-storage transport, and SCSI disk layer built into this module-free
+  # kernel; assert each after olddefconfig just like the existing CD drivers.
   for sym in \
       DEVTMPFS DEVTMPFS_MOUNT TMPFS OVERLAY_FS ISO9660_FS BLK_DEV_SR \
+      USB USB_PCI USB_XHCI_HCD USB_XHCI_PCI USB_STORAGE USB_UAS \
       FUSE_FS \
       VT VGA_CONSOLE UNIX98_PTYS \
       EXT4_FS BLK_DEV_SD ATA ATA_PIIX SATA_AHCI BLK_DEV_NVME \
@@ -373,6 +377,8 @@ build_kernel() {
     make "${kcc[@]}" defconfig
     scripts/config --disable MODULES \
       --enable ISO9660_FS --enable OVERLAY_FS --enable TMPFS \
+      --enable USB --enable USB_PCI --enable USB_XHCI_HCD --enable USB_XHCI_PCI \
+      --enable USB_STORAGE --enable USB_UAS \
       --enable FUSE_FS \
       --enable DEVTMPFS --enable DEVTMPFS_MOUNT \
       --enable UNIX98_PTYS --enable LEGACY_PTYS \
@@ -571,14 +577,16 @@ set_bb_config_off() {
   fi
 }
 
-# Copper runs its init, its shell and its network setup out of this busybox,
+# Copper runs its init, rescue shell and network setup out of this busybox,
 # so make sure the applets we lean on really are in there. `make defconfig`
 # on busybox means "whatever the Kconfig defaults say", which is easy to
 # break by bumping the version.
 require_bb_config() {
   local cfg="$1" sym missing=""
   for sym in \
-      STATIC ASH ID \
+      STATIC ASH ID FEATURE_INSTALLER \
+      CAT LS CP MV RM MKDIR FIND STAT DF DU FREE PS TOP KILL UNAME DMESG \
+      HEXDUMP MORE TAIL WC \
       UDHCPC FEATURE_UDHCPC_ARPING IP IFCONFIG ROUTE PING \
       WGET FEATURE_WGET_HTTPS FEATURE_WGET_OPENSSL NSLOOKUP \
       MOUNT UMOUNT SWITCH_ROOT HOSTNAME \
@@ -610,6 +618,13 @@ build_busybox() {
     # static, plus the applets the first-boot wizard and init rely on.
     # Applet links stay at the defconfig default (soft links).
     set_bb_config STATIC
+    # A rescue shell is the only local recovery path when the live ISO cannot
+    # be found or the overlay cannot be mounted. Keep common inspection and
+    # recovery applets available there, and assert them after oldconfig.
+    for applet in CAT LS CP MV RM MKDIR FIND STAT DF DU FREE PS TOP KILL \
+                  UNAME DMESG HEXDUMP MORE TAIL WC; do
+      set_bb_config "$applet"
+    done
     set_bb_config ADDUSER
     set_bb_config CHPASSWD
     set_bb_config PASSWD

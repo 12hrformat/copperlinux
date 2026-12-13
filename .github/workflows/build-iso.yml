@@ -138,6 +138,9 @@ jobs:
       - name: Boot the default ISO
         run: ./tests/boot-gate.sh iso/out/copper.iso
 
+      - name: Boot the ISO from USB mass storage
+        run: ./tests/boot-gate.sh --usb iso/out/copper.iso
+
       - name: Boot the default ISO to the wizard
         run: ./tests/boot-gate.sh --serial iso/out/copper.iso
 

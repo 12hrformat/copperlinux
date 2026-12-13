@@ -27,9 +27,10 @@ usage() {
     cat <<'EOF'
 boot-gate.sh -- boot a Copper ISO in QEMU and check it comes up
 
-  tests/boot-gate.sh [--grub|--serial|--systemd] [--timeout=N] [iso]
+  tests/boot-gate.sh [--grub|--usb|--serial|--systemd] [--timeout=N] [iso]
 
   --grub        boot through the disc's own GRUB (default)
+  --usb         boot the ISO from an emulated xHCI USB mass-storage device
   --serial      boot kernel+initrd directly with ttyS0 as the console
   --systemd     boot kernel+initrd directly, asking for the systemd init
                 (copper.init=systemd), and watch it reach the Copper units
@@ -48,6 +49,7 @@ EOF
 while [ $# -gt 0 ]; do
     case "$1" in
     --grub)     MODE=grub ;;
+    --usb)      MODE=usb ;;
     --serial)   MODE=serial ;;
     --systemd)  MODE=systemd ;;
     --timeout=*) TIMEOUT=${1#*=} ;;
@@ -197,6 +199,35 @@ grub)
             failed=1
         fi
     fi
+    ;;
+
+# The kernel/initramfs are loaded directly so this gate isolates live-media
+# discovery from firmware support for booting an ISO formatted USB device.
+usb)
+    command -v xorriso >/dev/null 2>&1 || {
+        echo "boot-gate: --usb needs xorriso to extract the kernel" >&2
+        exit 2
+    }
+    xorriso -osirrox on -indev "$ISO" \
+        -extract /boot/vmlinuz "$WORK/vmlinuz" \
+        -extract /boot/initrd.img "$WORK/initrd.img" \
+        >/dev/null 2>"$WORK/xorriso.err" || {
+        say "could not extract the kernel and initrd from the ISO"
+        sed 's/^/  | /' "$WORK/xorriso.err" >&2
+        exit 1
+    }
+
+    start_qemu -kernel "$WORK/vmlinuz" -initrd "$WORK/initrd.img" \
+        -append 'console=ttyS0,115200 rdinit=/init nosplash' \
+        -device qemu-xhci,id=xhci \
+        -drive if=none,format=raw,readonly=on,file="$ISO",id=usbmedia \
+        -device usb-storage,bus=xhci.0,drive=usbmedia \
+        -nic user,model=e1000
+
+# The handover is stricter than any prompt: /init must find the medium.
+    wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
+    report "$rc" "xHCI USB storage, the initramfs and overlay reached PID 1"
+    [ "$rc" -eq 0 ] || failed=1
     ;;
 serial)
     command -v xorriso >/dev/null 2>&1 || {
