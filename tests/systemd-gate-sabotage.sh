@@ -252,8 +252,8 @@ run_case "niri skip guard blind to seatd" "$B" \
 # A guard that stops asking skips the stage that would put it back.
 run_case "gui skip guard blind to the _seatd group" "$B" \
     '     && grep -q '"'"'^_seatd:'"'"' "$TGT/etc/group" \
-     && stamped_skip "$WORK/gui.stamp" "$SELF"; then' \
-    '     && stamped_skip "$WORK/gui.stamp" "$SELF"; then' \
+     && stamped_skip "$WORK/gui.stamp" "$SELF" "$ROOT/network/copper-wifi"; then' \
+    '     && stamped_skip "$WORK/gui.stamp" "$SELF" "$ROOT/network/copper-wifi"; then' \
     "build_gui's skip guard still checks for the _seatd group"
 
 # The shipped cycle: clear After=sysinit.target and Before=udevd, while udevd is Before=sysinit.target -- no boot.
