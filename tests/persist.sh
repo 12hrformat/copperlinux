@@ -513,6 +513,53 @@ else
     show
 fi
 
+# 14. The boot device itself is never a writable upper, but a deliberately
+# pre-labelled COPPER partition beside the ISO on the same USB stick is safe.
+# Exercise /init's real candidate predicate against a fake sysfs device tree.
+INIT_TREE="$ROOT/init-tree"
+BLOCK_TREE="$INIT_TREE/sys/class/block"
+SCSI_SYS="$INIT_TREE/sys/devices/pci/usb/block/sda"
+mkdir -p "$BLOCK_TREE" "$SCSI_SYS/sda1" "$SCSI_SYS/sda2" \
+         "$INIT_TREE/sys/devices/pci/usb/block/sdb"
+echo 1 > "$SCSI_SYS/sda1/partition"
+echo 2 > "$SCSI_SYS/sda2/partition"
+ln -s "$SCSI_SYS" "$BLOCK_TREE/sda"
+ln -s "$SCSI_SYS/sda1" "$BLOCK_TREE/sda1"
+ln -s "$SCSI_SYS/sda2" "$BLOCK_TREE/sda2"
+ln -s "$INIT_TREE/sys/devices/pci/usb/block/sdb" "$BLOCK_TREE/sdb"
+mkdir -p "$INIT_TREE/dev"
+mknod "$INIT_TREE/dev/sda" b 8 0
+mknod "$INIT_TREE/dev/sda1" b 8 1
+mknod "$INIT_TREE/dev/sda2" b 8 2
+mknod "$INIT_TREE/dev/sdb" b 8 16
+sed -n '/^_upper_use_candidate() {/,/^}/p' "$REPO/iso/live/init" \
+    | sed "s#/sys/class/block#$BLOCK_TREE#g" > "$INIT_TREE/candidate.sh"
+if [ ! -s "$INIT_TREE/candidate.sh" ]; then
+    bad "could not load /init's live-media protection predicate"
+else
+    . "$INIT_TREE/candidate.sh"
+    MEDIA="$INIT_TREE/dev/sda"
+    UPPER_DEV=
+    if _upper_use_candidate "$INIT_TREE/dev/sda"; then
+        bad "the whole USB boot device was accepted as its own persistence upper"
+    else
+        ok "the whole USB boot device remains excluded from persistence"
+    fi
+    UPPER_DEV=
+    if _upper_use_candidate "$INIT_TREE/dev/sda2"; then
+        ok "a sibling partition on the USB boot stick can be a persistence upper"
+    else
+        bad "a COPPER partition beside the USB live image was rejected"
+    fi
+    MEDIA="$INIT_TREE/dev/sda1"
+    UPPER_DEV=
+    if _upper_use_candidate "$INIT_TREE/dev/sda1"; then
+        bad "the exact USB boot partition was accepted as persistence"
+    else
+        ok "the exact USB boot partition remains excluded"
+    fi
+fi
+
 echo
 if [ $fail -gt 0 ]; then
     echo "$fail check(s) failed"

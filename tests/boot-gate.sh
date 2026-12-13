@@ -27,10 +27,11 @@ usage() {
     cat <<'EOF'
 boot-gate.sh -- boot a Copper ISO in QEMU and check it comes up
 
-  tests/boot-gate.sh [--grub|--usb|--serial|--systemd] [--timeout=N] [iso]
+  tests/boot-gate.sh [--grub|--usb|--scsi|--serial|--systemd] [--timeout=N] [iso]
 
   --grub        boot through the disc's own GRUB (default)
   --usb         boot the ISO from an emulated xHCI USB mass-storage device
+  --scsi        boot with persistence on an emulated LSI SAS SCSI disk
   --serial      boot kernel+initrd directly with ttyS0 as the console
   --systemd     boot kernel+initrd directly, asking for the systemd init
                 (copper.init=systemd), and watch it reach the Copper units
@@ -50,6 +51,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --grub)     MODE=grub ;;
     --usb)      MODE=usb ;;
+    --scsi)     MODE=scsi ;;
     --serial)   MODE=serial ;;
     --systemd)  MODE=systemd ;;
     --timeout=*) TIMEOUT=${1#*=} ;;
@@ -208,6 +210,15 @@ usb)
         echo "boot-gate: --usb needs xorriso to extract the kernel" >&2
         exit 2
     }
+    command -v mkfs.ext4 >/dev/null 2>&1 || {
+        echo "boot-gate: --usb needs mkfs.ext4 for the persistence disk" >&2
+        exit 2
+    }
+    truncate -s 128M "$WORK/usb-persist.img"
+    mkfs.ext4 -F -q -L COPPER "$WORK/usb-persist.img" || {
+        echo "boot-gate: could not prepare the COPPER persistence disk" >&2
+        exit 1
+    }
     xorriso -osirrox on -indev "$ISO" \
         -extract /boot/vmlinuz "$WORK/vmlinuz" \
         -extract /boot/initrd.img "$WORK/initrd.img" \
@@ -222,11 +233,59 @@ usb)
         -device qemu-xhci,id=xhci \
         -drive if=none,format=raw,readonly=on,file="$ISO",id=usbmedia \
         -device usb-storage,bus=xhci.0,drive=usbmedia \
+        -drive if=none,format=raw,file="$WORK/usb-persist.img",id=usbpersist \
+        -device usb-storage,bus=xhci.0,drive=usbpersist \
         -nic user,model=e1000
+
+# Persistence must be found on the second USB mass-storage device, while /init
+# still excludes the USB device carrying the live ISO.
+    wait_for 'persistent upper: /dev/sd[a-z] carries the COPPER label' \
+        "the USB COPPER persistence disk"; rc=$?
+    report "$rc" "the initramfs found and mounted the secondary USB persistence disk"
+    [ "$rc" -eq 0 ] || failed=1
 
 # The handover is stricter than any prompt: /init must find the medium.
     wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
     report "$rc" "xHCI USB storage, the initramfs and overlay reached PID 1"
+    [ "$rc" -eq 0 ] || failed=1
+    ;;
+scsi)
+    command -v xorriso >/dev/null 2>&1 || {
+        echo "boot-gate: --scsi needs xorriso to extract the kernel" >&2
+        exit 2
+    }
+    command -v mkfs.ext4 >/dev/null 2>&1 || {
+        echo "boot-gate: --scsi needs mkfs.ext4 for the persistence disk" >&2
+        exit 2
+    }
+    truncate -s 128M "$WORK/scsi-persist.img"
+    mkfs.ext4 -F -q -L COPPER "$WORK/scsi-persist.img" || {
+        echo "boot-gate: could not prepare the COPPER persistence disk" >&2
+        exit 1
+    }
+    xorriso -osirrox on -indev "$ISO" \
+        -extract /boot/vmlinuz "$WORK/vmlinuz" \
+        -extract /boot/initrd.img "$WORK/initrd.img" \
+        >/dev/null 2>"$WORK/xorriso.err" || {
+        say "could not extract the kernel and initrd from the ISO"
+        sed 's/^/  | /' "$WORK/xorriso.err" >&2
+        exit 1
+    }
+
+    start_qemu -kernel "$WORK/vmlinuz" -initrd "$WORK/initrd.img" \
+        -append 'console=ttyS0,115200 rdinit=/init nosplash' \
+        -cdrom "$ISO" \
+        -device mptsas1068,id=scsi \
+        -drive if=none,format=raw,file="$WORK/scsi-persist.img",id=scsipersist \
+        -device scsi-hd,bus=scsi.0,drive=scsipersist \
+        -nic user,model=e1000
+
+    wait_for 'persistent upper: /dev/sd[a-z] carries the COPPER label' \
+        "the SCSI COPPER persistence disk"; rc=$?
+    report "$rc" "the mpt3sas SCSI controller exposed the persistence disk"
+    [ "$rc" -eq 0 ] || failed=1
+    wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
+    report "$rc" "SCSI persistence, the initramfs and overlay reached PID 1"
     [ "$rc" -eq 0 ] || failed=1
     ;;
 serial)

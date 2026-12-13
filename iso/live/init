@@ -126,10 +126,28 @@ _upper_use_candidate() {
     cand=$1
     [ -n "$cand" ] || return 1
     [ -b "$cand" ] || return 1
-    # Never the disc we booted from, and never a partition of it.
+    resolved=$(/bin/busybox readlink -f "$cand" 2>/dev/null || :)
+    [ -n "$resolved" ] && cand=$resolved
+    # Never use the live medium itself. A separate, pre-labelled COPPER
+    # partition on that same physical drive is safe: boot only accepts it
+    # after its filesystem label is verified, and this path never formats it.
     [ "$cand" = "$MEDIA" ] && return 1
-    case "$cand"  in "$MEDIA"*) return 1 ;; esac
-    case "$MEDIA" in "$cand"*)  return 1 ;; esac
+    media_name=${MEDIA##*/}
+    cand_name=${cand##*/}
+    media_sys=/sys/class/block/$media_name
+    cand_sys=/sys/class/block/$cand_name
+    if [ -e "$media_sys" ] && [ -e "$cand_sys" ]; then
+        media_real=$(/bin/busybox readlink -f "$media_sys" 2>/dev/null || :)
+        cand_real=$(/bin/busybox readlink -f "$cand_sys" 2>/dev/null || :)
+        [ -n "$media_real" ] && [ -n "$cand_real" ] || return 1
+        [ -e "$media_sys/partition" ] && media_real=${media_real%/*}
+        [ -e "$cand_sys/partition" ] && cand_real=${cand_real%/*}
+        if [ "$media_real" = "$cand_real" ]; then
+            # Only a child partition may be persistence. Never mount the
+            # whole live USB as its own writable upper.
+            [ -e "$cand_sys/partition" ] || return 1
+        fi
+    fi
     # Anything already mounted belongs to somebody else.
     /bin/busybox grep -q "^$cand " /proc/mounts 2>/dev/null && return 1
     UPPER_DEV="$cand"

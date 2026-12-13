@@ -1049,6 +1049,8 @@ static int offer_persistence(const char *user) {
         printf("  Copper is running live, so nothing is saved when you reboot, and\n");
         printf("  no spare disk is attached that could change that. Add one (on\n");
         printf("  VMware: the VM's settings) and the next fresh boot will offer it.\n");
+        printf("  On the boot USB, use a separate ext4 partition labeled COPPER;\n");
+        printf("  Copper will keep the live boot partition untouched.\n");
         return 1;
     }
 

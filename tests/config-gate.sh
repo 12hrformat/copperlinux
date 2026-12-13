@@ -311,6 +311,14 @@ echo "config: the wizard and /init agree where the writable layer lives"
 # mounts, the overlay is empty, and the wizard asks everything again.
 has iso/live/init 'upperdir=/mnt/upper/upper' \
     "live init points the overlay upper at the disk's upper/ directory"
+has iso/live/init 'Only a child partition may be persistence.' \
+    "live init may use a labeled persistence partition beside the boot medium"
+has iso/live/init '/bin/busybox readlink -f "$cand"' \
+    "live init resolves a COPPER by-label link before protecting the boot disk"
+has tests/persist.sh 'a sibling partition on the USB boot stick can be a persistence upper' \
+    "persistence tests cover a same-stick COPPER data partition"
+has iso/firstboot/copper-firstboot.c 'use a separate ext4 partition labeled COPPER' \
+    "the first-boot message explains same-stick persistence setup"
 has iso/firstboot/copper-firstboot.c '#define PERSIST_UPPER_SUBDIR "upper"' \
     "the wizard carries the answers into that same upper/ directory"
 
@@ -367,7 +375,14 @@ has tests/account.sh 'records xfce (the default)' "the account test checks the d
 has tests/shutdown-gate.sh 'COPPER_INIT' "the shutdown gate forces the running init"
 has tests/boot-gate.sh 'copper.init=systemd' "the boot gate boots the systemd branch"
 has tests/boot-gate.sh '--usb' "the boot gate covers USB mass-storage boot"
+has tests/boot-gate.sh '--scsi' "the boot gate covers SCSI persistence discovery"
+has tests/boot-gate.sh 'mptsas1068,id=scsi' \
+    "the SCSI boot gate uses an mpt3sas controller"
 has tests/boot-gate.sh 'qemu-xhci' "the USB boot gate supplies an xHCI controller"
+has tests/boot-gate.sh 'mkfs.ext4 -F -q -L COPPER' \
+    "the USB boot gate prepares a labeled persistence disk"
+has tests/boot-gate.sh 'the initramfs found and mounted the secondary USB persistence disk' \
+    "the USB boot gate requires persistence discovery before handover"
 has tests/boot-gate.sh 'copper: handing over to copper-init' \
     "the USB boot gate requires the normal Copper init handover"
 has iso/live/init '/bin/busybox mdev -s' \
