@@ -855,10 +855,9 @@ build_copper() {
   # discipline as startxfce.
   install -m 0755 "$ROOT/startniri.sh" "$TGT/usr/bin/startniri"
 
-  # Hyprland is no longer baked into the image. Its launcher, compositor,
-  # config tree and runtime libraries all arrive with `ingot install hyprland`;
-  # keeping the source here is what builds that payload. A fresh ISO therefore
-  # has no starthyprland until the payload is installed.
+  # Hyprland is not baked into the image: the launcher is installed by
+  # build_rootfs, and the compositor, config tree and runtime libraries all
+  # arrive with `ingot install hyprland`.
 
   # shutdown: busybox has no such applet, so `sudo shutdown now` had nothing
   # to run. The wrapper maps its flags onto the busybox halt/poweroff/reboot
@@ -907,6 +906,36 @@ build_rootfs() {
   cp -a "$ROOT/rootfs-overlay/." "$TGT/"
   mkdir -p "$TGT/usr/share/zoneinfo" "$TGT/etc/skel" \
            "$TGT/usr/local/bin" "$TGT/usr/local/sbin"
+
+  # A warm iso/work tree can still hold the Hyprland compositor and config that
+  # older builds baked in. The image no longer ships either, and the overlay
+  # cleanup deliberately skips usr/bin, so drop them here or a cached rootfs
+  # keeps shipping a stale session that shadows the ingot packages.
+  rm -f "$TGT/usr/bin/Hyprland" "$TGT/usr/bin/hyprctl" \
+        "$TGT/usr/bin/hyprlock" "$TGT/usr/bin/hyprpaper" \
+        "$TGT/usr/bin/hypridle" "$TGT/usr/bin/hyprpicker" \
+        "$TGT/usr/bin/hyprpolkitagent"
+  rm -rf "$TGT/usr/share/copper/hyprland-skel" \
+         "$TGT/usr/share/copper/hyprland-runtime"
+  rm -f "$TGT/etc/copper/hyprland-apps" "$TGT/usr/share/copper/hyprland-apps"
+
+  # A cached tree can carry /dev/null as a regular file (tar and some copy
+  # paths do not preserve device nodes). devtmpfs repairs it at boot, but the
+  # staged tree is also used by chroot gates and by the ISO read-back checks;
+  # make the node right before anything runs in it.
+  mkdir -p "$TGT/dev"
+  rm -f "$TGT/dev/null"
+  mknod -m 666 "$TGT/dev/null" c 1 3 2>/dev/null || :
+  # mknod's mode is subject to the building user's umask on some hosts, and a
+  # 0644/0600 node still lets root write while every other user gets EACCES.
+  chmod 666 "$TGT/dev/null" 2>/dev/null || :
+
+  # The launcher is image policy, not a Hyprland component: it is the thing
+  # that offers to install the rest, so it must exist before any ingot install.
+  # Install it here, not in build_copper, so every rootfs build -- including one
+  # restoring a warm cache -- ships the current script instead of whatever
+  # starthyprland.sh a previous tree baked in.
+  install -m 0755 "$ROOT/starthyprland.sh" "$TGT/usr/bin/starthyprland"
   chmod 0755 "$TGT/usr/local" "$TGT/usr/local/bin" "$TGT/usr/local/sbin"
   cp -a /usr/share/zoneinfo/. "$TGT/usr/share/zoneinfo/" 2>/dev/null \
     || echo "  (no host zoneinfo to copy â€” timezone data will be missing)"
@@ -939,6 +968,15 @@ build_rootfs() {
   chmod 0755 "$TGT/usr/bin/edex-ui-launch"
   [ -x "$TGT/usr/bin/edex-ui-launch" ] || {
     echo "rootfs: edex-ui-launch is not executable"; exit 1; }
+
+  # The launcher is a POSIX sh script read by busybox ash, and the image has no
+  # editor to repair a CRLF or a lost exec bit. Prove both here.
+  [ -x "$TGT/usr/bin/starthyprland" ] || {
+    echo "rootfs: starthyprland is not executable"; exit 1; }
+  if LC_ALL=C grep -q $'\r' "$TGT/usr/bin/starthyprland"; then
+    echo "rootfs: starthyprland has CRLF line endings" >&2
+    exit 1
+  fi
 
   for f in etc/profile etc/bash.bashrc etc/skel/.bashrc; do
     if [ ! -f "$TGT/$f" ]; then
@@ -1091,7 +1129,7 @@ assert_commands_reachable() {
       adduser addgroup chpasswd \
       ip ifconfig route ping wget nslookup \
       mount umount switch_root \
-      copper startxfce startniri \
+      copper startxfce startniri starthyprland \
       vi ; do
 
     found=""
@@ -1754,7 +1792,8 @@ build_gui() {
 build_niri() {
 # A cached tree can lose zero-byte skel files or the _seatd group while niri's stamp still matches;
 # include them in "already staged" so the stage re-runs and the compositor can take the DRM master.
-  if [ -e "$TGT/usr/bin/niri" ] \
+  if [ -x "$TGT/usr/bin/foot" ] \
+     && [ -e "$TGT/usr/bin/niri" ] \
      && [ -e "$TGT/usr/share/copper/niri-skel/.config/niri/config.kdl" ] \
      && [ -e "$TGT/usr/share/copper/niri-skel/.config/waybar/config.jsonc" ] \
      && [ -e "$TGT/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh" ] \
@@ -1851,7 +1890,7 @@ build_niri() {
 # Stage only what the session needs with no network: pinned niri and noble-pinned waybar (the PPA waybar
 # needs a newer Layer Shell than noble's library), bar, launcher, terminal, seat, polkit, portals, keyring
 # and GL stack. Everything heavier is an Ingot package named in the manifest.
-  set -- niri=25.11ppa4 waybar=0.9.24-1build3 swaybg sway-notification-center fuzzel kitty \
+  set -- niri=25.11ppa4 waybar=0.9.24-1build3 swaybg sway-notification-center fuzzel kitty foot \
          seatd brightnessctl playerctl wl-clipboard cliphist jq \
          policykit-1-gnome polkitd pkexec \
          xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-gnome \

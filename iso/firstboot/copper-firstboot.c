@@ -841,7 +841,8 @@ static int disk_is_copper(const char *disk) {
                 "elif [ -x /usr/sbin/blkid ]; then /usr/sbin/blkid %s; "
                 "elif [ -x /bin/busybox ]; then /bin/busybox blkid %s; "
                 "fi", dev, dev, dev, dev);
-    return strstr(out, "LABEL=\"COPPER\"") != NULL;
+    return strstr(out, "LABEL=\"COPPER\"") != NULL ||
+           strstr(out, "LABEL=COPPER") != NULL;
 }
 
 static int list_spare_disks(char disks[][PERSIST_NAME]) {

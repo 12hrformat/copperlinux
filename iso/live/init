@@ -39,6 +39,18 @@ case " $cmdline " in
 esac
 /bin/busybox mount -t sysfs sysfs /sys 2>/dev/null
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+# devtmpfs normally provides /dev/null, but a stale lower layer or a failed
+# mount can leave a regular file in its place, and then every redirection in
+# this script and in the session fails. Recreate the node when needed, and
+# then force 0666 for everyone: mknod passes through the init's umask, so a
+# hand-made node comes out 0644 (or 0600) and root can still write it -- a
+# `-w` test here would pass while every logged-in user gets
+# "can't open /dev/null: Permission denied".
+if [ ! -c /dev/null ]; then
+    /bin/busybox rm -f /dev/null 2>/dev/null || :
+    /bin/busybox mknod /dev/null c 1 3 2>/dev/null || :
+fi
+/bin/busybox chmod 666 /dev/null 2>/dev/null || :
 # Loopback is not raised by the kernel: local-only services bind 127.0.0.1 and
 # fail with EADDRNOTAVAIL until something says `ip link set lo up`. There is no
 # network manager in the initramfs, so do it here for both init choices.
@@ -126,6 +138,7 @@ _upper_probe() {
     info=$(/bin/busybox blkid "$dev" 2>/dev/null) || { UPPER_DEV=""; return 1; }
     case "$info" in
         *'LABEL="COPPER"'*) return 0 ;;
+        *'LABEL=COPPER'*)   return 0 ;;
     esac
     UPPER_DEV=""
     return 1
@@ -200,8 +213,10 @@ find_upper() {
     done
     [ "$persist_arg" = "off" ] && return 1
 
-    # Some disks (USB/SATA) appear after devtmpfs mount; retry briefly.
-    tries=8
+    # Some disks (USB/SATA) appear after devtmpfs mount; retry briefly. A
+    # spinning SATA disk can take longer than an NVMe namespace, which is why
+    # "only NVMe persists" was the report. 30 tries is a 30-second budget.
+    tries=30
     while :; do
         /bin/busybox mdev -s >/dev/null 2>&1 || :
         find_upper_once "$persist_arg" && return 0
@@ -250,6 +265,14 @@ fi
 /bin/busybox mount -t proc proc /mnt/merged/proc 2>/dev/null
 /bin/busybox mount -t sysfs sysfs /mnt/merged/sys 2>/dev/null
 /bin/busybox mount -t devtmpfs devtmpfs /mnt/merged/dev 2>/dev/null
+# A fresh devtmpfs here hides the initramfs nodes; make sure /dev/null survived
+# the overlay, then force 0666 for every session user (a 0600/0644 node is
+# writable by root, so a `-w` test would not catch it).
+if [ ! -c /mnt/merged/dev/null ]; then
+    /bin/busybox rm -f /mnt/merged/dev/null 2>/dev/null || :
+    /bin/busybox mknod /mnt/merged/dev/null c 1 3 2>/dev/null || :
+fi
+/bin/busybox chmod 666 /mnt/merged/dev/null 2>/dev/null || :
 # Some kernels mount a fresh devtmpfs here rather than reusing the initramfs
 # one; repeat the FUSE mode so AppImages work after switch_root either way.
 [ ! -c /mnt/merged/dev/fuse ] || /bin/busybox chmod 666 /mnt/merged/dev/fuse 2>/dev/null || :

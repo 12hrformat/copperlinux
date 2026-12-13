@@ -25,6 +25,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,6 +51,22 @@ static void mount_if_needed(const char *what, const char *where,
         mkdir(where, 0755);
     if (mount(what, where, type, 0, NULL) != 0 && errno != EBUSY)
         perror(where);
+}
+
+/* devtmpfs normally publishes /dev/null, but a stale lower layer, a failed
+   mount or an image packed with a regular file in its place leaves every
+   redirection broken. Recreate the node whenever it is not a character device
+   with the documented 0666 mode. Best effort: a read-only /dev cannot be
+   repaired here, and the launcher has its own fallback. */
+static void repair_dev_null(void) {
+    struct stat st;
+    if (stat("/dev/null", &st) == 0 && S_ISCHR(st.st_mode) &&
+        (st.st_mode & 0777) == 0666)
+        return;
+    unlink("/dev/null");
+    if (mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3)) != 0)
+        return;
+    chmod("/dev/null", 0666);
 }
 
 static void apply_hostname(void) {
@@ -1559,6 +1576,7 @@ int main(int argc, char **argv) {
     mount_if_needed("proc", "/proc", "proc");
     mount_if_needed("sysfs", "/sys", "sysfs");
     mount_if_needed("devtmpfs", "/dev", "devtmpfs");
+    repair_dev_null();
     mount_if_needed("tmpfs", "/run", "tmpfs");
 
     splash_start();
