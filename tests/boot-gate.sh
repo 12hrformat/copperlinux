@@ -132,15 +132,24 @@ start_qemu() {
     QEMU_PID=$!
 }
 
-# wait_for <extended-regex> <what>
-#   0 seen, 1 deadline, 2 the kernel panicked, 3 qemu exited
+# wait_for <extended-regex> <what> [unexpected extended-regex]
+#   0 seen, 1 deadline, 2 the kernel panicked, 3 qemu exited, 4 unexpected wizard
 wait_for() {
-    local rx=$1 what=$2
+    local rx=$1 what=$2 unexpected=${3:-}
     local deadline=$((SECONDS + TIMEOUT))
 
     while [ "$SECONDS" -lt "$deadline" ]; do
         if grep -qE "$rx" "$LOG" 2>/dev/null; then
             return 0
+        fi
+        # A persistence gate must not sit for the full boot timeout after the
+        # initramfs has already handed off to the interactive first-boot
+        # wizard. QEMU's stdin is intentionally closed in CI, so there is no
+        # human to answer that screen; its appearance means the expected
+        # pre-handover persistence marker was missed.
+        if [ -n "$unexpected" ] && grep -qE "$unexpected" "$LOG" 2>/dev/null; then
+            say "$what was not found before the interactive first-boot wizard; ending this check"
+            return 4
         fi
         if grep -qE 'Kernel panic|Attempted to kill init|not syncing:' \
                 "$LOG" 2>/dev/null; then
@@ -167,6 +176,13 @@ report() { # report <wait_for status> <description>
 # The last console screenful says whether it stopped in GRUB, kernel or PID 1.
 dump_log() {
     [ -s "$LOG" ] || { say "the serial console is empty"; return; }
+    if [ "${DUMP_BEFORE_WIZARD:-0}" = 1 ]; then
+        say "last 40 serial lines before the unanswered first-boot wizard:"
+        sed -E '/Welcome to Copper Linux|Copper Linux  -  first boot setup/,$d' "$LOG" |
+            tail -n 40 | sed 's/^/  | /'
+        say "interactive wizard output omitted; CI has no input attached"
+        return
+    fi
     say "last 40 serial lines:"
     tail -n 40 "$LOG" | sed 's/^/  | /'
 }
@@ -281,7 +297,8 @@ scsi)
         -nic user,model=e1000
 
     wait_for 'persistent upper: /dev/sd[a-z] carries the COPPER label' \
-        "the SCSI COPPER persistence disk"; rc=$?
+        "the SCSI COPPER persistence disk" 'Welcome to Copper Linux|Copper Linux  -  first boot setup'; rc=$?
+    [ "$rc" -eq 4 ] && DUMP_BEFORE_WIZARD=1
     report "$rc" "the mpt3sas SCSI controller exposed the persistence disk"
     [ "$rc" -eq 0 ] || failed=1
     wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?

@@ -390,6 +390,8 @@ has tests/boot-gate.sh '--usb' "the boot gate covers USB mass-storage boot"
 has tests/boot-gate.sh '--scsi' "the boot gate covers SCSI persistence discovery"
 has tests/boot-gate.sh 'mptsas1068,id=scsi' \
     "the SCSI boot gate uses an mpt3sas controller"
+has tests/boot-gate.sh 'the interactive first-boot wizard; ending this check' \
+    "the SCSI gate stops waiting when an unanswered first-boot screen appears"
 has tests/boot-gate.sh 'qemu-xhci' "the USB boot gate supplies an xHCI controller"
 has tests/boot-gate.sh 'mkfs.ext4 -F -q -L COPPER' \
     "the USB boot gate prepares a labeled persistence disk"
