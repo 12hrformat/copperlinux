@@ -42,7 +42,11 @@ while :; do
             IFS= read -r ssid || exit 0
             [ -n "$ssid" ] || continue
             echo "NetworkManager will ask for a password if needed."
-            nmcli --ask device wifi connect "$ssid" ifname "$dev"
+            if nmcli --ask device wifi connect "$ssid" ifname "$dev"; then
+                echo "Connected to $ssid."
+            else
+                echo "Could not connect to $ssid. You can retry or choose another option."
+            fi
             ;;
         2)
             printf 'Hotspot name (SSID): '
@@ -57,8 +61,12 @@ while :; do
                 echo "Password must contain at least 8 characters."
                 continue
             fi
-            nmcli device wifi hotspot ifname "$dev" con-name Copper-Hotspot \
-                ssid "$ssid" password "$password"
+            if nmcli device wifi hotspot ifname "$dev" con-name Copper-Hotspot \
+                    ssid "$ssid" password "$password"; then
+                echo "Hotspot '$ssid' is running."
+            else
+                echo "Could not start the hotspot. Check that this adapter supports AP mode."
+            fi
             unset password
             ;;
         3)

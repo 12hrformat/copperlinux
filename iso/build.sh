@@ -321,11 +321,13 @@ require_kernel_config() {
   # NONE -- the wizard had nothing to offer, so a fresh machine could not be set
   # up at all. The cause was not the wizard: ATA_PIIX, BLK_DEV_SD and BLK_DEV_NVME
   # were all built in, but a SCSI disk needs a SCSI HOST ADAPTER, and none was.
-  # VMware's default controller for a Linux guest is LSI Logic SAS, which is
-  # SCSI_MPT3SAS (in 6.12 the old parallel mptspi driver is gone; MPT3SAS covers
-  # SAS, SPI and FC). An NVMe disk was detected only because BLK_DEV_NVME *is* in
-  # the list -- which is exactly the workaround the report described, and exactly
-  # the kind of accidental coverage that hides a missing driver.
+  # VMware's LSI Logic SAS adapter emulates an older SAS1068 Fusion-MPT device.
+  # Linux 6.12 no longer ships the legacy mptsas driver, and SCSI_MPT3SAS does
+  # not bind to that PCI ID; it covers newer SAS-2/SAS-3 adapters. VMWARE_PVSCSI
+  # separately covers VMware's paravirtual adapter. We assert both available
+  # paths, but do not claim the legacy SAS1068 path is supported. An NVMe disk
+  # was detected only because BLK_DEV_NVME *is* in the list -- exactly the
+  # accidental coverage that hid the original missing-driver problem.
   #
   # BLK_DEV_SD depends on SCSI, so asking for the SCSI disk without SCSI itself
   # would drop both: that is why SCSI and SCSI_LOWLEVEL are asserted here and not
@@ -339,7 +341,7 @@ require_kernel_config() {
   #
   #   SCSI            the base any SCSI disk needs (BLK_DEV_SD depends on it)
   #   SCSI_LOWLEVEL   the menu the host-adapter drivers live under
-  #   SCSI_MPT3SAS    LSI Logic SAS/SPI/FC -- VMware's default guest controller
+  #   SCSI_MPT3SAS    newer LSI SAS-2/SAS-3 Fusion-MPT host adapters (not SAS1068)
   #   VMWARE_PVSCSI   VMware Paravirtual SCSI (not VMWARE_VMXNET3: that is the
   #                   network adapter, a different symbol entirely)
   #   SCSI_VIRTIO     virtio-scsi, the common QEMU/KVM alternative to virtio-blk
@@ -352,10 +354,9 @@ require_kernel_config() {
   #                   pulls that in too
   #
   # The same limit applies as to the display list: asserted =y means it compiles,
-  # not that it has initialised on that hardware. SCSI_VIRTIO and VMWARE_PVSCSI
-  # are untested until somebody boots a machine that uses them; SCSI_MPT3SAS is
-  # the one the VMware report is about, and SYM53C8XX/MEGARAID_SAS are covered
-  # by booting QEMU's lsi53c895a and megasas with a disk behind each.
+  # not that it has initialised on that hardware. The QEMU persistence gate uses
+  # megasas (covered by MEGARAID_SAS); legacy SAS1068 remains unsupported by the
+  # pinned kernel unless its removed driver is backported.
   for sym in SCSI SCSI_LOWLEVEL SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
              SCSI_SYM53C8XX_2 MEGARAID_SAS ; do
     grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
@@ -1400,6 +1401,8 @@ build_gui() {
      && [ -x "$TGT/usr/sbin/NetworkManager" ] \
      && [ -x "$TGT/usr/bin/iwctl" ] \
      && [ -x "$TGT/usr/sbin/iw" ] \
+     && [ -x "$TGT/usr/sbin/dnsmasq" ] \
+     && [ -x "$TGT/usr/sbin/nft" ] \
      && [ -n "$(find "$TGT/lib/firmware" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null)" ] \
      && [ -x "$TGT/usr/bin/amixer" ] \
      && grep -q '^_seatd:' "$TGT/etc/group" \
@@ -1549,7 +1552,8 @@ build_gui() {
 # fc-cache, and libc-bin carries C.utf8 plus ldd/ldconfig.
   set -- xserver-xorg-core xserver-xorg-input-evdev xkb-data x11-xkb-utils \
          dbus dbus-x11 xfce4 xfce4-terminal hicolor-icon-theme \
-         network-manager wpasupplicant iwd iw linux-firmware wireless-regdb \
+         network-manager wpasupplicant iwd iw dnsmasq-base nftables \
+         linux-firmware wireless-regdb \
          adwaita-icon-theme dmz-cursor-theme librsvg2-common openssl ca-certificates e2fsprogs \
          libc-bin make nano bash ncurses-base \
          fonts-dejavu-core fonts-noto-core fonts-noto-mono \
@@ -3408,6 +3412,7 @@ build_iso() {
   # Fail at image build time if a cache or packaging change drops any part of
   # the Wi-Fi userland, regulatory database, or firmware payload.
   for wrelic in usr/bin/nmcli usr/sbin/NetworkManager usr/bin/iwctl usr/sbin/iw \
+                usr/sbin/dnsmasq usr/sbin/nft \
                 usr/bin/copper-wifi usr/sbin/wpa_supplicant \
                 etc/NetworkManager/conf.d/10-copper.conf \
                 lib/firmware usr/share/doc/linux-firmware \

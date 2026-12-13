@@ -53,8 +53,8 @@ has iso/rootfs-overlay/etc/copper.conf 'shell=bash|zsh' \
     "/etc/copper.conf names the shell choices where a user reads them"
 has iso/rootfs-overlay/etc/copper.conf 'audio=pulseaudio|pipewire' \
     "/etc/copper.conf names the audio choices where a user reads them"
-has iso/build.sh 'network-manager wpasupplicant iwd iw linux-firmware wireless-regdb' \
-    "the image stages Wi-Fi management tools, regulatory data, and firmware"
+has iso/build.sh 'network-manager wpasupplicant iwd iw dnsmasq-base nftables' \
+    "the image stages Wi-Fi managers and hotspot DHCP/firewall support"
 has iso/network/copper-wifi 'device wifi list ifname' \
     "the first-boot Wi-Fi menu can scan for networks"
 has iso/network/copper-wifi 'device wifi connect' \
