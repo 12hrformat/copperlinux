@@ -723,7 +723,10 @@ static void read_boot_marker(void) {
         if (!v) continue;
         if (strncmp(v, "/dev/", 5) == 0) v += 5;
         if (strcmp(v, "ram") == 0) dst[0] = '\0';
-        else snprintf(dst, PERSIST_NAME, "%s", v);
+/* Clamp explicitly: the buffer is PERSIST_NAME and a marker line is 256, so
+   plain %s makes -O2 warn about truncation even though the cut is harmless.
+   %.*s performs the same truncation with the intent written down. */
+        else snprintf(dst, PERSIST_NAME, "%.*s", PERSIST_NAME - 1, v);
     }
     fclose(f);
 }
