@@ -924,27 +924,88 @@ static int format_persistence_disk(const char *dev) {
     return 0;
 }
 
-/* Copy the wizard's answers to the new disk now: next boot mounts it as the
-   writable layer and would otherwise ask everything again. Best effort only. */
-static void carry_firstboot_answers(const char *dev) {
-    const char *mnt = "/mnt/copper-persist";
-    run_quiet("/bin/busybox mkdir -p %s", mnt);
-    if (run_quiet("/bin/busybox mount -t ext4 /dev/%s %s", dev, mnt) != 0) {
-        printf("(could not reopen /dev/%s to carry your answers across)\n", dev);
-        return;
+/* The writable layer is the disk's upper/ directory, not the disk root: /init
+   mounts the disk on /mnt/upper and hands overlayfs upperdir=/mnt/upper/upper.
+   Answers copied to the disk root would sit where no boot ever looks, so the
+   wizard writes them into that same subdirectory. PERSIST_UPPER_SUBDIR is the
+   one name both sides must agree on; tests/config-gate.sh compares it with the
+   upperdir= line in iso/live/init. */
+#define PERSIST_UPPER_SUBDIR "upper"
+#define PERSIST_CARRY_MNT "/mnt/copper-persist"
+/* Test bench: a plain directory stands in for the mounted disk, so the copy
+   layout is exercised without a loop device or a real format. */
+#define PERSIST_CARRY_ROOT_ENV "COPPER_PERSIST_CARRY_ROOT"
+/* The image always carries /bin/busybox; a host test without it points this at
+   a shim, so the copy path runs instead of failing on an absent applet. */
+#define PERSIST_BUSYBOX_ENV "COPPER_BUSYBOX"
+
+static const char *busybox_path(void) {
+    const char *p = getenv(PERSIST_BUSYBOX_ENV);
+    return (p && *p) ? p : "/bin/busybox";
+}
+
+static int carry_firstboot_answers(const char *dev, const char *user) {
+    const char *bench = getenv(PERSIST_CARRY_ROOT_ENV);
+    const char *bb = busybox_path();
+    const char *mnt = PERSIST_CARRY_MNT;
+    int mounted = 0;
+
+    if (bench && *bench) {
+        mnt = bench;
+    } else {
+        run_quiet("%s mkdir -p %s", bb, PERSIST_CARRY_MNT);
+        if (run_quiet("%s mount -t ext4 /dev/%s %s", bb, dev, mnt) != 0) {
+            printf("(could not reopen /dev/%s to carry your answers across)\n", dev);
+            return -1;
+        }
+        mounted = 1;
     }
-    run_quiet("/bin/busybox mkdir -p %s/etc %s/home", mnt, mnt);
+
+    char upper[512];
+    int n = snprintf(upper, sizeof upper, "%s/%s", mnt, PERSIST_UPPER_SUBDIR);
+    if (n < 0 || (size_t)n >= sizeof upper) {
+        printf("(the disk's path is too long to carry your answers across)\n");
+        if (mounted) run_quiet("%s umount %s", bb, mnt);
+        return -1;
+    }
+    run_quiet("%s mkdir -p %s/etc %s/home", bb, upper, upper);
 /* -a preserves modes so shadow stays private; missing files are skipped. */
-    run_quiet("/bin/busybox cp -a /etc/passwd /etc/shadow /etc/group "
+    run_quiet("%s cp -a /etc/passwd /etc/shadow /etc/group "
               "/etc/hostname /etc/hosts /etc/localtime /etc/timezone "
               "/etc/copper-firstboot.done /etc/copper-desktop "
-              "/etc/copper.conf /etc/copper-init %s/etc/", mnt);
-    run_quiet("/bin/busybox cp -a /home/. %s/home/", mnt);
-    run_quiet("/bin/busybox sync");
-    if (run_quiet("/bin/busybox umount %s", mnt) == 0)
-        printf("Your answers are on it, so the next boot does not ask again.\n");
-    else
+              "/etc/copper.conf /etc/copper-init %s/etc/", bb, upper);
+    run_quiet("%s cp -a /home/. %s/home/", bb, upper);
+    run_quiet("%s sync", bb);
+
+/* Read the marker back. A copy that did not land is exactly the failure this
+   used to report as success, and the next boot then asked everything again. */
+    char marker[600];
+    n = snprintf(marker, sizeof marker, "%s/etc/copper-firstboot.done", upper);
+    int carried = 0;
+    if (n > 0 && (size_t)n < sizeof marker) {
+        FILE *f = fopen(marker, "r");
+        if (f) {
+            char who[FIELD_CAP];
+            who[0] = '\0';
+            if (!fgets(who, sizeof who, f)) who[0] = '\0';
+            fclose(f);
+            who[strcspn(who, "\r\n")] = '\0';
+            carried = who[0] && (user[0] == '\0' || strcmp(who, user) == 0);
+        }
+    }
+
+    int unmounted = 1;
+    if (mounted && run_quiet("%s umount %s", bb, mnt) != 0) {
+        unmounted = 0;
         printf("(could not unmount /dev/%s cleanly; a reboot clears it up)\n", dev);
+    }
+    if (!carried) {
+        printf("(your answers did not land on /dev/%s; the next boot asks again)\n", dev);
+        return -1;
+    }
+    if (unmounted)
+        printf("Your answers are on it, so the next boot does not ask again.\n");
+    return 0;
 }
 
 /* Reboot so the disk is live now, after the sync above. The override is for
@@ -962,7 +1023,7 @@ static void reboot_into_persistence(void) {
     printf("Could not reboot automatically — reboot when you are ready.\n");
 }
 
-static int offer_persistence(void) {
+static int offer_persistence(const char *user) {
     if (access(PERSIST_MARKER, R_OK) != 0) return 0;
     read_boot_marker();
 
@@ -1027,7 +1088,7 @@ static int offer_persistence(void) {
             printf("\nDone. /dev/%s is labeled COPPER.\n", disks[0]);
         }
 
-        carry_firstboot_answers(disks[0]);
+        carry_firstboot_answers(disks[0], user);
         reboot_into_persistence();
         return 1;
     }
@@ -1074,7 +1135,7 @@ static int offer_persistence(void) {
 
     if (format_persistence_disk(dev) != 0) return 1;
     printf("\nDone. /dev/%s is labeled COPPER.\n", dev);
-    carry_firstboot_answers(dev);
+    carry_firstboot_answers(dev, user);
     reboot_into_persistence();
     return 1;
 }
@@ -1223,7 +1284,7 @@ int main(void) {
 
 /* Offer persistence only after the done-marker, so an interrupt still leaves
    a finished account. Hold the screen only when a page was actually shown. */
-    if (offer_persistence() && ui_fancy) {
+    if (offer_persistence(user) && ui_fancy) {
         printf("\nPress Enter to continue. ");
         fflush(stdout);
         char hold[8];

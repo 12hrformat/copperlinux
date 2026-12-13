@@ -97,18 +97,28 @@ run_case "the already-COPPER path formats the disk anyway (loses the session)" \
 
 # 4. claiming but not rebooting leaves the session in RAM: a silent no-op.
 run_case "the already-COPPER path forgets to reboot into the disk" \
-    '        carry_firstboot_answers(disks[0]);
+    '        carry_firstboot_answers(disks[0], user);
         reboot_into_persistence();
         return 1;
     }
 
     /* More than one candidate' \
-    '        carry_firstboot_answers(disks[0]);
+    '        carry_firstboot_answers(disks[0], user);
         return 1;
     }
 
     /* More than one candidate' \
     "already-COPPER path did not reach the reboot"
+
+# 5. answering into the disk root instead of the overlay upper/ layer: every
+# file lands in a directory no boot reads, so the next boot asks everything
+# again while the wizard reports success.
+run_case "the answers are carried to the disk root, not the overlay upper" \
+    '    char upper[512];
+    int n = snprintf(upper, sizeof upper, "%s/%s", mnt, PERSIST_UPPER_SUBDIR);' \
+    '    char upper[512];
+    int n = snprintf(upper, sizeof upper, "%s", mnt);' \
+    "did not reach upper/etc|written to the disk root"
 
 echo
 if [ "$fails" -eq 0 ]; then

@@ -304,6 +304,17 @@ hasre iso/build.sh '^  unified\)' "the unified stage is dispatachable"
 hasre iso/build.sh 'unified.*all' "default_flavour normalises a cached unified tree"
 
 echo
+echo "config: the wizard and /init agree where the writable layer lives"
+# Two files that are never compiled together decide where persistence keeps its
+# files: /init points overlayfs at <disk>/upper, and the wizard copies the
+# answers into that same directory. One side renaming it is silent -- the disk
+# mounts, the overlay is empty, and the wizard asks everything again.
+has iso/live/init 'upperdir=/mnt/upper/upper' \
+    "live init points the overlay upper at the disk's upper/ directory"
+has iso/firstboot/copper-firstboot.c '#define PERSIST_UPPER_SUBDIR "upper"' \
+    "the wizard carries the answers into that same upper/ directory"
+
+echo
 echo "config: the PPA stages survive a flapping Launchpad"
 # Launchpad answers 503 intermittently and apt-get update can still exit 0,
 # so retry until the pinned package has a real candidate or CI goes red.

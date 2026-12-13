@@ -17,6 +17,9 @@ WIZ=$ROOT/wizard
 DRIVER="$REPO/tests/firstboot-drive.py"
 # PERSIST_SRC exists so a gate test can point this at a sabotaged copy later.
 SRC=${PERSIST_SRC:-$REPO/iso/firstboot/copper-firstboot.c}
+# Set for the one case that proves where the answers are carried: a directory
+# stands in for the freshly formatted disk, so no mount or loop device is needed.
+CARRY_ROOT=
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "tests/persist.sh must run as root: sudo tests/persist.sh" >&2
@@ -79,6 +82,16 @@ exit 0
 EOF
 chmod +x "$ROOT/bin/blkid"
 
+# The image's shell is /bin/busybox. A host without it gets a shim so the
+# answers-carry step really runs: the shim execs the applet by name, and PATH
+# already points at $ROOT/bin then /usr/bin:/bin. Without this the copy failed
+# on an absent applet and the test would have proved nothing about the layout.
+cat > "$ROOT/bin/busybox" <<'EOF'
+#!/bin/sh
+exec "$@"
+EOF
+chmod +x "$ROOT/bin/busybox"
+
 # Run the driver from $ROOT under /tmp: the private /home bind would hide a
 # driver living in the repo on CI runners.
 cp "$DRIVER" "$ROOT/driver.py"
@@ -98,6 +111,8 @@ run_wizard() {
         export PATH='$ROOT/bin:/usr/bin:/bin'
         export COPPER_PERSIST_SECONDS=1
         export COPPER_PERSIST_NO_REBOOT=1
+        export COPPER_PERSIST_CARRY_ROOT='$CARRY_ROOT'
+        export COPPER_BUSYBOX='$ROOT/bin/busybox'
         exec python3 '$ROOT/driver.py' '$WIZ' \"\$@\"
     " sh "$@" 2>&1)
     rc=$?
@@ -455,6 +470,48 @@ else
 fi
 rm -rf "$ROOT/sys/block/xvda" "$ROOT/sys/block/pmem0" \
        "$ROOT/sys/block/dasda" "$ROOT/sys/block/zram0"
+
+# 13. the answers must be carried into the disk's upper/ directory, which is the
+# overlay upperdir /init points at on the next boot. The disk root is never read
+# by any boot, so a copy there looks like success and is thrown away -- that was
+# the bug this case exists for. The directory stands in for the mounted disk.
+rm -rf "$ROOT/carry"
+CARRY_ROOT="$ROOT/carry"
+run_wizard "Press Enter to continue|"
+CARRY_ROOT=
+if [ -s "$ROOT/carry/upper/etc/copper-firstboot.done" ]; then
+    ok "the answers were carried into upper/etc, where the next boot looks"
+else
+    bad "the answers did not reach upper/etc (the next boot would ask again)"
+    show
+fi
+if head -n 1 "$ROOT/carry/upper/etc/copper-firstboot.done" 2>/dev/null \
+        | grep -qx 'bo'; then
+    ok "the carried marker names the account the wizard just made"
+else
+    bad "the carried marker does not name the account the wizard made"
+fi
+if grep -q '^bo:' "$ROOT/carry/upper/etc/passwd" 2>/dev/null; then
+    ok "the account files were carried with the marker"
+else
+    bad "the account files are missing from upper/etc"
+fi
+if [ -d "$ROOT/carry/upper/home" ]; then
+    ok "home was carried into the same upper layer"
+else
+    bad "home is missing from the carried upper layer"
+fi
+if [ -e "$ROOT/carry/etc" ] || [ -e "$ROOT/carry/home" ]; then
+    bad "the answers were written to the disk root, where no boot reads them"
+else
+    ok "nothing was written to the disk root"
+fi
+if printf '%s' "$out" | grep -q 'next boot does not ask again'; then
+    ok "the success line only prints after the marker was read back"
+else
+    bad "the wizard did not confirm the answers were read back"
+    show
+fi
 
 echo
 if [ $fail -gt 0 ]; then
