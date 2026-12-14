@@ -65,6 +65,17 @@ has iso/network/copper-wifi 'iwctl' \
     "the first-boot Wi-Fi menu also offers iwctl"
 has iso/systemd/copper-firstboot.service 'After=copper-seatd.service copper-network.service iwd.service NetworkManager.service' \
     "the systemd first-boot wizard waits for iwd and NetworkManager"
+# The default init has no service manager: if copper-init does not start the
+# bus and both daemons itself, the Wi-Fi page in the wizard runs nmcli against
+# nothing and reports no adapter on every fresh boot.
+has iso/src-init/copper-init.c 'start_system_bus();' \
+    "the busybox init brings up the system bus before the wizard"
+has iso/src-init/copper-init.c 'start_wifi_services();' \
+    "the busybox init starts iwd and NetworkManager for the Wi-Fi page"
+has iso/src-init/copper-init.c '"/usr/sbin/NetworkManager"' \
+    "the busybox init finds NetworkManager at the path the package installs"
+has iso/src-init/copper-init.c '"/usr/sbin/iwd"' \
+    "the busybox init finds iwd at the path the package installs"
 if [ "$(cat "$REPO/iso/rootfs-overlay/etc/copper-init" 2>/dev/null)" = busybox ]; then
     ok "/etc/copper-init defaults to busybox"
 else

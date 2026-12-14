@@ -532,8 +532,14 @@ mknod "$INIT_TREE/dev/sda" b 8 0
 mknod "$INIT_TREE/dev/sda1" b 8 1
 mknod "$INIT_TREE/dev/sda2" b 8 2
 mknod "$INIT_TREE/dev/sdb" b 8 16
+# Example: /init resolves a by-label link with busybox readlink before deciding
+# whether a device is the boot medium. The image always has /bin/busybox; a
+# test host may not, so the shim created above stands in for it, the same way
+# the carry case does. Without that, readlink fails and every candidate is
+# rejected, which is safe in the image but proves nothing here.
 sed -n '/^_upper_use_candidate() {/,/^}/p' "$REPO/iso/live/init" \
-    | sed "s#/sys/class/block#$BLOCK_TREE#g" > "$INIT_TREE/candidate.sh"
+    | sed "s#/sys/class/block#$BLOCK_TREE#g; s#/bin/busybox#$ROOT/bin/busybox#g" \
+    > "$INIT_TREE/candidate.sh"
 if [ ! -s "$INIT_TREE/candidate.sh" ]; then
     bad "could not load /init's live-media protection predicate"
 else

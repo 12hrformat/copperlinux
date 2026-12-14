@@ -942,6 +942,50 @@ static void start_vmtools(void) {
     say("VMware guest tools are up (the console follows the window size)");
 }
 
+/* NetworkManager owns Wi-Fi on this image, and its backend is iwd: the two
+   talk over the system bus. Under systemd, copper-firstboot.service only has
+   to wait for their units. Under copper-init nothing else starts them, so the
+   wizard's Wi-Fi page would find no adapter and nmcli would have no daemon to
+   talk to. Start both here, after the bus, before the wizard is forked. A
+   missing package is not fatal -- the page says there is no adapter. */
+static void start_wifi_services(void) {
+    static const struct {
+        const char *name;
+        const char *paths[3];
+    } daemons[] = {
+        { "iwd",            { "/usr/sbin/iwd", "/usr/bin/iwd", NULL } },
+        { "NetworkManager", { "/usr/sbin/NetworkManager",
+                              "/usr/bin/NetworkManager", NULL } },
+    };
+
+    for (size_t d = 0; d < sizeof daemons / sizeof daemons[0]; d++) {
+        const char *exe = NULL;
+        for (int i = 0; daemons[d].paths[i]; i++) {
+            if (access(daemons[d].paths[i], X_OK) == 0) {
+                exe = daemons[d].paths[i];
+                break;
+            }
+        }
+        if (!exe) continue;
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            say("could not fork %s: %s", daemons[d].name, strerror(errno));
+            continue;
+        }
+        if (pid == 0) {
+            setsid();
+/* Their unit files expect the daemon in the foreground; this fork is what
+   keeps it alive for the session on the copper-init path. */
+            execl(exe, daemons[d].name, (char *)NULL);
+            _exit(127);
+        }
+    }
+/* A head start, not the deadline: copper-wifi waits up to 30s for an adapter
+   and nmcli retries its D-Bus calls while the daemons claim their names. */
+    usleep(500 * 1000);
+}
+
 
 /* Steal the tty with TIOCSCTTY(1) when it belongs to another session: under
    systemd the service already owns tty1, and without /dev/tty sudo cannot
@@ -1413,6 +1457,14 @@ static void run_session(void) {
 
     load_console_font();
 
+/* The Wi-Fi page is part of the wizard, so the bus and both network daemons
+   have to be up before it is forked. On --console the systemd units own all
+   three and starting them here would fight the service manager. */
+    if (!g_console_only) {
+        start_system_bus();
+        start_wifi_services();
+    }
+
     struct stat st_done;
     if (stat("/etc/copper-firstboot.done", &st_done) != 0) {
         pid_t wiz = fork();
@@ -1470,10 +1522,10 @@ static void run_session(void) {
     if (!g_console_only)
         say("Ctrl-Alt-F3 opens a password-protected login shell");
 
-/* Start the seat and bus before the shell so niri and the polkit agent never
-   wait on them; under --console units already own both. */
+/* Start the seat before the shell so niri and the polkit agent never wait on
+   it; the bus and the Wi-Fi daemons were already started before the wizard.
+   Under --console units already own all of them. */
     if (!g_console_only) {
-        start_system_bus();
         start_seatd();
         start_vmtools();
     }
