@@ -400,6 +400,8 @@ has iso/build.sh '--enable FUSION --enable FUSION_SAS' \
     "the kernel build enables Fusion MPT and its SAS1068 driver"
 has tests/boot-gate.sh 'mptsas1068,id=scsi' \
     "the SCSI boot gate uses a SAS1068 controller"
+has tests/boot-gate.sh 'wwn=0x5000c50000000001' \
+    "the emulated SAS disk has a discoverable WWN"
 has tests/boot-gate.sh 'the interactive first-boot wizard; ending this check' \
     "the SCSI gate stops waiting when an unanswered first-boot screen appears"
 has tests/boot-gate.sh 'qemu-xhci' "the USB boot gate supplies an xHCI controller"

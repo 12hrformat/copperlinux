@@ -306,7 +306,7 @@ scsi)
         -cdrom "$ISO" \
         -device mptsas1068,id=scsi \
         -drive if=none,format=raw,file="$WORK/scsi-persist.img",id=scsipersist \
-        -device scsi-hd,bus=scsi.0,drive=scsipersist \
+        -device scsi-hd,bus=scsi.0,drive=scsipersist,wwn=0x5000c50000000001 \
         -nic user,model=e1000
 
     wait_for 'persistent upper: /dev/sd[a-z] carries the COPPER label' \
