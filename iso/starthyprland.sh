@@ -126,8 +126,8 @@ fi
 
 # seatd access alone is not enough: libinput drops devices libudev calls
 # uninitialized, and drops ones whose only tag is ID_INPUT, not ID_INPUT_*.
-# No udev daemon here, so PID 1 writes one record per input device at boot
-# (seed_udev_input_db in copper-init.c); say which half is missing.
+# systemd-udevd populates the records libinput uses; report missing records
+# so the service can be inspected.
 if [ -d "$INPUT_SYS" ] && ! ls "$UDEV_DATA"/c* >"$NULLDEV" 2>&1; then
     say "warning: no libudev records under $UDEV_DATA, so libinput will take no"
     say "  input device and the session will have a dead pointer and no keyboard."
@@ -162,7 +162,7 @@ elif [ -d "$INPUT_SYS" ]; then
         IFS=$nl
         for line in $listed; do say "$line"; done
         IFS=$oldifs
-        say "  PID 1 writes each record from the device's sysfs capabilities (seed_udev_input_db in copper-init.c), so a line above with no ID_INPUT_* is a device it read no capabilities out of, and a device that is not listed at all had no event node to write."
+        say "  systemd-udevd creates these records from sysfs; check its unit and the device's udev properties."
     fi
 fi
 
@@ -228,7 +228,7 @@ report_check() {
         say "seat: logind present (no seatd socket at $SEATD_SOCK)"
     else
         say "seat: NO seatd socket at $SEATD_SOCK and no logind"
-        say "  PID 1 starts seatd on the Copper-init image; if it did not, the compositor will exit"
+        say "  systemd starts seatd; if it did not, inspect copper-seatd.service"
     fi
 
     # Configuration.

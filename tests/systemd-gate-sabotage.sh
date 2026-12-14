@@ -34,11 +34,21 @@ open(path, 'w', encoding='utf-8').write(s.replace(old, new, 1))
 PY
 }
 
+# The systemd gate reads only the ISO source tree and itself. Copy just those
+# paths; the workspace also holds unrelated screenshots and build artifacts.
+copy_repo() {
+    dst=$1
+    mkdir -p "$dst"
+    tar -C "$REPO" \
+        --exclude=iso/work --exclude=iso/out -cf - iso tests/systemd-gate.sh \
+        | tar -C "$dst" -xf -
+}
+
 # run_case <label> <file> <old> <new> <expected-text>
 run_case() {
     label=$1; file=$2; old=$3; new=$4; expect=$5
     T=$(mktemp -d /tmp/systemd-sabotage.XXXXXX) || exit 1
-    cp -a "$REPO" "$T/repo"
+    copy_repo "$T/repo"
     if ! msg=$(edit "$T/repo/$file" "$old" "$new" 2>&1); then
         echo "BROKEN sabotage (did not apply): $label -- $msg"
         fails=$((fails + 1)); rm -rf "$T"; return
@@ -57,7 +67,6 @@ run_case() {
 }
 
 B=iso/build.sh
-C=iso/src-init/copper-init.c
 U=iso/systemd
 
 echo "sabotaging the systemd migration, one defect at a time:"
@@ -65,7 +74,7 @@ echo "sabotaging the systemd migration, one defect at a time:"
 # A misplaced key is a real error; deleting it is a valid unit the gate should pass.
 # Deleting the key leaves a valid unit, and the gate would be right to pass it.
 # The key has to genuinely be misplaced to be a defect.
-T=$(mktemp -d /tmp/systemd-sabotage.XXXXXX); cp -a "$REPO" "$T/repo"
+T=$(mktemp -d /tmp/systemd-sabotage.XXXXXX); copy_repo "$T/repo"
 python3 - "$T/repo/$U/copper-console.service" <<'PY'
 import sys
 p = sys.argv[1]
@@ -105,8 +114,12 @@ run_case "bare *.network glob reinstated" "$B" \
 
 # 4. The swap itself not happening.
 run_case "sbin/init not repointed to systemd" "$B" \
-    'ln -sf /lib/systemd/systemd "$TGT/sbin/init"' \
-    'true' \
+    '# The swap itself. One symlink, and everything about boot ordering follows
+  # from it.
+  ln -sf /lib/systemd/systemd "$TGT/sbin/init"' \
+    '# The swap itself. One symlink, and everything about boot ordering follows
+  # from it.
+  ln -sf /bin/busybox "$TGT/sbin/init"' \
     "init_flavour reads the staged tree as systemd"
 
 # 5. A unit present but not wired into the target (a service that never starts).
@@ -114,14 +127,6 @@ run_case "copper-seatd.service left unwired" "$B" \
     'for u in copper-seatd.service copper-network.service copper-plymouth-quit.service copper-vmtools.service; do' \
     'for u in copper-network.service copper-plymouth-quit.service copper-vmtools.service; do' \
     "wired copper.target.wants/copper-seatd.service"
-
-# --console removal would start PID-1 copper-init under systemd (mounts, signals, second seatd).
-# copper-console.service would then start PID-1 copper-init under systemd.
-# It would install power handlers, mount, and start a second seatd.
-run_case "--console no longer recognised" "$C" \
-    'strcmp(argv[1], "--console") == 0' \
-    '0' \
-    "copper-init recognises --console"
 
 # Every re-run desktop stage calls power_links, so a busybox link there leaks into the systemd ISO.
 # The wrapper links live in power_links, which the stage calls after swapping PID 1.
@@ -154,7 +159,7 @@ run_case "systemd-analyze left in the tree" "$B" \
 run_case "tree_hash blind to the init swap" "$B" \
     '      find . -type l -printf '"'"'link %p -> %l\n'"'"' | LC_ALL=C sort' \
     '      :' \
-    "tree_hash sees the init swap"
+    "tree_hash sees an init-link change"
 
 # Removing build_musl from the dispatch arm reproduced CI's unbound CC; section 2 calls build_systemd alone.
 # CI saw 'line 638: CC: unbound variable' on the runner after 'copper built-ins'.
@@ -176,8 +181,12 @@ run_case "verify filter weakened to a version-specific deny-list" "$B" \
 # Disable the whole outer condition: the fixture has a squatter, so neutering one branch would only remove dead code.
 # CI said "39 packages unpacked (58M)" then "/lib/systemd/systemd did not arrive".
 run_case "merged-usr bridge disabled entirely (PID 1 unreachable at /lib)" "$B" \
-    '  if [ -x "$TGT/usr/lib/systemd/systemd" ]; then' \
-    '  if false; then' \
+    '  # out where PID 1 actually landed and make /lib answer for it, from whatever
+  # state the tree is in.
+  if [ -x "$TGT/usr/lib/systemd/systemd" ]; then' \
+    '  # out where PID 1 actually landed and make /lib answer for it, from whatever
+  # state the tree is in.
+  if false; then' \
     "lib/systemd/systemd resolves to a real executable"
 
 # Second CI failure: the guard asked "is lib/systemd absent?", skipped the squatter and died claiming no packages.
@@ -269,7 +278,7 @@ Before=sysinit.target systemd-udevd.service copper-firstboot.service copper-cons
 # The stage runs on CI: a gate that only proves itself does not protect the build.
 # The gate's own transaction check would see a planted cycle, but CI runs the stage.
 # Removing the stage's check must go red.
-T=$(mktemp -d /tmp/systemd-sabotage.XXXXXX); cp -a "$REPO" "$T/repo"
+T=$(mktemp -d /tmp/systemd-sabotage.XXXXXX); copy_repo "$T/repo"
 python3 - "$T/repo/$B" <<'PY'
 import sys
 p = sys.argv[1]
@@ -387,7 +396,7 @@ Documentation=man:udhcpc(1)' \
     "FAIL.*carry no Documentation="
 
 # ARPHRD_ETHER is what first_nonloop_iface asks for; any other type finds nothing and DHCP is skipped.
-# first_nonloop_iface() in copper-init asks for exactly this type.
+# the DHCP helper discovers only real wired interfaces from sysfs.
 # Any other type finds nothing and DHCP is skipped on every machine.
 run_case "the dhcp helper stops asking for ARPHRD_ETHER" \
     "$U/copper-dhcp" \

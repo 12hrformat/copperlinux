@@ -9,7 +9,7 @@
 # for the first frame; copper-plymouth-quit waits out the theme's frame count.
 # Switches are Copper's, not the package's: grub.cfg asks for "splash", ignore-udev
 # skips enumeration this image never runs, ignore-serial-consoles keeps the serial
-# port out of the display, and copper-init used to pass both itself.
+# port out of the display; systemd starts this unit directly.
 # DefaultDependencies=no keeps it out of automatic edges, like copper-tty-clear.
 [Unit]
 Description=Copper Linux boot splash

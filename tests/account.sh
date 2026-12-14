@@ -187,8 +187,8 @@ if [ -n "$bo_uid" ]; then
     fi
 fi
 
-# The image-wide settings are not cosmetic: the passwd shell is what copper-init
-# execs for the session, and /etc/copper.conf is what the launchers read for
+# The image-wide settings are not cosmetic: the passwd shell selects the login
+# session, and /etc/copper.conf is what the launchers read for
 # audio. A new user is not asked about these, so the wizard must still write a
 # usable default for each one -- and the account test is where that is checked.
 bo_shell=$(printf '%s' "$bo_line" | cut -d: -f7)
@@ -207,10 +207,10 @@ if grep -qx 'audio=pulseaudio' "$ROOT/etc/copper.conf" 2>/dev/null; then
 else
     bad "/etc/copper.conf does not record audio=pulseaudio"
 fi
-if [ "$(cat "$ROOT/etc/copper-init" 2>/dev/null)" = busybox ]; then
-    ok "/etc/copper-init records busybox (the default)"
+if [ ! -e "$ROOT/etc/copper-init" ]; then
+    ok "the obsolete init selector is absent"
 else
-    bad "/etc/copper-init does not record busybox"
+    bad "the obsolete init selector must not be present"
 fi
 if [ "$(cat "$ROOT/etc/copper-desktop" 2>/dev/null)" = xfce ]; then
     ok "/etc/copper-desktop records xfce (the default)"

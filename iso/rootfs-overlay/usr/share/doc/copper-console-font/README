@@ -26,8 +26,8 @@ corners included), arrows, shades and the solid geometric shapes. btop detects
 the console and switches itself to its ASCII "tty" graphs, so braille is the
 one thing that does not need to be here (which is good, because it cannot be).
 
-copper-init loads it with `busybox setfont -C /dev/tty1` before it spawns the
-shell. The systemd image gets it from the same place (copper-init --console).
+`copper-tty-clear.service` loads it with `setfont -C /dev/tty1` before the
+first-boot wizard and login prompt appear.
 
 Licence
 -------

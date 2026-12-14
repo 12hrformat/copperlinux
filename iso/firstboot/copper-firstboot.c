@@ -1,6 +1,6 @@
 /*
  * copper-firstboot — first-boot personalization, in the spirit of the OOBE
- * on real distros / Windows. copper-init runs this once (until the marker
+ * on real distros / Windows. systemd runs this once (until the marker
  * /etc/copper-firstboot.done exists).
  *
  * Draws the boot animation, then a centred table of every question, then
@@ -976,7 +976,7 @@ static int carry_firstboot_answers(const char *dev, const char *user) {
     run_quiet("%s cp -a /etc/passwd /etc/shadow /etc/group "
               "/etc/hostname /etc/hosts /etc/localtime /etc/timezone "
               "/etc/copper-firstboot.done /etc/copper-desktop "
-              "/etc/copper.conf /etc/copper-init %s/etc/", bb, upper);
+              "/etc/copper.conf %s/etc/", bb, upper);
     run_quiet("%s cp -a /home/. %s/home/", bb, upper);
     run_quiet("%s sync", bb);
 
@@ -1182,7 +1182,6 @@ int main(void) {
     const char *shell_word = "bash";
     const char *shell_path = "/usr/bin/bash";
     const char *audio_word = "pulseaudio";
-    const char *init_word = "busybox";
 
     if (!ui_fancy) printf("\nSetting things up...\n");
 
@@ -1246,8 +1245,7 @@ int main(void) {
     }
     draw_progress(4);
 
-/* Marker line 1 is the LOGIN NAME: copper-init chdir()s to /home/<line 1>.
-   Line 2 is the display name for greetings. */
+/* Marker line 1 is the login name; line 2 is the display name. */
     {
         FILE *m = fopen("/etc/copper-firstboot.done", "w");
         if (m) {
@@ -1256,8 +1254,7 @@ int main(void) {
         }
     }
 
-/* Default desktop is xfce, the one in the base image; copper-init uses it
-   for its hint. The launchers do not read this file. */
+/* Default desktop is xfce, the one in the base image. */
     {
         FILE *d = fopen("/etc/copper-desktop", "w");
         if (d) {
@@ -1266,35 +1263,18 @@ int main(void) {
         }
     }
 
-/* Settings are defaults an advanced user may edit later. /etc/copper-init
-   only affects the NEXT boot; this boot's init came from GRUB or persistence. */
+/* Settings are defaults an advanced user may edit later. */
     {
         FILE *c = fopen("/etc/copper.conf", "w");
         if (c) {
             fprintf(c, "# Copper Linux settings (written by the first-boot wizard).\n");
             fprintf(c, "# shell=bash|zsh, audio=pulseaudio|pipewire.\n");
-            fprintf(c, "# The init is /etc/copper-init; the GRUB menu can override it.\n");
+            fprintf(c, "# systemd is Copper's only init.\n");
             fprintf(c, "shell=%s\n", shell_word);
             fprintf(c, "audio=%s\n", audio_word);
             fclose(c);
         }
     }
-    {
-        FILE *i = fopen("/etc/copper-init", "w");
-        if (i) {
-            fprintf(i, "%s\n", init_word);
-            fclose(i);
-        }
-    }
-
-/* Let the new user join Wi-Fi or create a shared hotspot before relying on
-   online access. systemd orders this wizard after iwd and NetworkManager. */
-    if (access("/usr/bin/copper-wifi", X_OK) == 0) {
-        printf("\nWi-Fi setup\n");
-        printf("Scan and connect to a network, create a hotspot, or skip.\n");
-        (void)run("/usr/bin/copper-wifi");
-    }
-
 /* Offer persistence only after the done-marker, so an interrupt still leaves
    a finished account. Hold the screen only when a page was actually shown. */
     if (offer_persistence(user) && ui_fancy) {

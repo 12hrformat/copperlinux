@@ -3,8 +3,8 @@
 # Every other gate is structural or stubbed, so all can be green while the disc
 # does not start: GRUB, kernel, initramfs, medium discovery, overlay and PID 1
 # only exist together on the ISO.
-# grub asserts the initramfs handover and the network; --serial proves the wizard
-# gets a console; --systemd proves /init execs systemd and its units start.
+# grub asserts the systemd initramfs handover and network; --serial proves the
+# first-boot wizard gets a console; --systemd boots the same sole PID 1 directly.
 # Uses KVM when usable, TCG otherwise; BOOT_TIMEOUT covers slow emulation.
 #
 #   tests/boot-gate.sh iso/out/copper.iso
@@ -33,8 +33,7 @@ boot-gate.sh -- boot a Copper ISO in QEMU and check it comes up
   --usb         boot the ISO from an emulated xHCI USB mass-storage device
   --scsi        boot with persistence on an emulated LSI SAS SCSI disk
   --serial      boot kernel+initrd directly with ttyS0 as the console
-  --systemd     boot kernel+initrd directly, asking for the systemd init
-                (copper.init=systemd), and watch it reach the Copper units
+  --systemd     boot kernel+initrd directly and watch systemd reach the Copper units
   --timeout=N   seconds to wait for a milestone (default 300, BOOT_TIMEOUT)
 
 Environment:
@@ -195,10 +194,24 @@ case "$MODE" in
 grub)
 # -boot d boots the disc; the NIC is explicit because build.sh asserts E1000.
 # The skip lines only shorten the wait and are still reported as failures.
-    start_qemu -cdrom "$ISO" -boot d -nic user,model=e1000
+    command -v mkfs.ext4 >/dev/null 2>&1 || {
+        echo "boot-gate: the default systemd service check needs mkfs.ext4" >&2
+        exit 2
+    }
+    mkdir -p "$WORK/persist-root/upper/etc"
+    printf 'gate-user\nBoot Gate\n' > "$WORK/persist-root/upper/etc/copper-firstboot.done"
+    truncate -s 128M "$WORK/boot-gate-persist.img"
+    mkfs.ext4 -F -q -L COPPER -d "$WORK/persist-root" \
+        "$WORK/boot-gate-persist.img" || {
+        echo "boot-gate: could not seed the systemd service-check disk" >&2
+        exit 1
+    }
+    start_qemu -cdrom "$ISO" -boot d -nic user,model=e1000 \
+        -drive if=none,format=raw,file="$WORK/boot-gate-persist.img",id=gatepersist \
+        -device virtio-blk-pci,drive=gatepersist
 
 # The handover is stricter than any prompt: /init must find the medium.
-    wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
+    wait_for 'copper: handing over to systemd \(PID 1\)' "the initramfs handover"; rc=$?
     report "$rc" "GRUB, the kernel, the initramfs and the overlay reached PID 1"
     [ "$rc" -eq 0 ] || failed=1
 
@@ -210,10 +223,10 @@ grub)
 # just end the wait quickly. The prefix varies: busybox logs "copper:", while
 # systemd's DHCP and lease units log as copper-dhcp:/copper-net:.
         if [ "$rc" -eq 0 ] && grep -qE 'copper(-[a-z]+)?: .*is up, asking DHCP' "$LOG"; then
-            note_ok "copper-init brought the emulated NIC up and said so on the serial port"
+            note_ok "systemd network service brought the emulated NIC up"
         else
-            [ "$rc" -eq 0 ] && say "copper-init reported no usable network interface"
-            note_bad "copper-init brought the emulated NIC up and said so on the serial port"
+            [ "$rc" -eq 0 ] && say "systemd reported no usable network interface"
+            note_bad "systemd network service brought the emulated NIC up"
             failed=1
         fi
     fi
@@ -261,7 +274,7 @@ usb)
     [ "$rc" -eq 0 ] || failed=1
 
 # The handover is stricter than any prompt: /init must find the medium.
-    wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
+    wait_for 'copper: handing over to systemd \(PID 1\)' "the initramfs handover"; rc=$?
     report "$rc" "xHCI USB storage, the initramfs and overlay reached PID 1"
     [ "$rc" -eq 0 ] || failed=1
     ;;
@@ -301,7 +314,7 @@ scsi)
     [ "$rc" -eq 4 ] && DUMP_BEFORE_WIZARD=1
     report "$rc" "the mptsas SAS1068 controller exposed the persistence disk"
     [ "$rc" -eq 0 ] || failed=1
-    wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
+    wait_for 'copper: handing over to systemd \(PID 1\)' "the initramfs handover"; rc=$?
     report "$rc" "SCSI persistence, the initramfs and overlay reached PID 1"
     [ "$rc" -eq 0 ] || failed=1
     ;;
@@ -329,8 +342,7 @@ serial)
     [ "$rc" -eq 0 ] || failed=1
     ;;
 systemd)
-# The unified image's other half: boot the entry's own command line on serial,
-# since a headless guest has no tty0 to read systemd's status from.
+# Boot the only init directly on serial, since a headless guest has no tty0.
     command -v xorriso >/dev/null 2>&1 || {
         echo "boot-gate: --systemd needs xorriso to extract the kernel" >&2
         exit 2
@@ -345,13 +357,13 @@ systemd)
     }
 
     start_qemu -kernel "$WORK/vmlinuz" -initrd "$WORK/initrd.img" \
-        -append 'console=ttyS0,115200 rdinit=/init nosplash copper.init=systemd' \
+        -append 'console=ttyS0,115200 rdinit=/init nosplash systemd.show_status=1' \
         -cdrom "$ISO" -nic user,model=e1000
 
-# Only the systemd branch prints this handover line.
-    wait_for 'handing over to systemd \(copper\.init=systemd\)' \
+# The initramfs has one handover path: systemd is PID 1 on every boot.
+    wait_for 'handing over to systemd \(PID 1\)' \
         "the initramfs handing over to systemd"; rc=$?
-    report "$rc" "/init read copper.init=systemd and exec'd /lib/systemd/systemd"
+    report "$rc" "/init exec'd /lib/systemd/systemd as PID 1"
     [ "$rc" -eq 0 ] || failed=1
 
 # Systemd starts the wizard as a unit, so wait for "Starting/Started", not its

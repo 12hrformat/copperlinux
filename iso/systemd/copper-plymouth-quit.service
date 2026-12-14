@@ -1,6 +1,6 @@
 # Copper Linux — hand the boot splash back to the console.
-# After the splash and network (the no-systemd init used the DHCP beat to hold the
-# splash up) and before anything that draws on tty1 for real: wizard, shell, clear.
+# After the splash and before anything that draws on tty1 for real: wizard,
+# shell, clear. The helper waits for the full animation duration itself.
 # ExecStart is a helper, not `plymouth --quit`: quitting when the network came up
 # cut the 150-frame animation at frame 20. The helper reads frame_count and the
 # refresh rate from the theme, waits against copper-splash-show's stamp, then
@@ -12,7 +12,7 @@
 [Unit]
 Description=Copper Linux boot splash -- hand the console back
 DefaultDependencies=no
-After=copper-plymouth.service copper-network.service
+After=copper-plymouth.service
 Before=copper-firstboot.service copper-console.service
 
 [Service]

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Gate for the boot splash's plymouthd invocation (bug 25).
-# The only stable part here is the argv copper-init hands plymouthd: an option
+# The only stable part here is the argv systemd hands plymouthd: an option
 # it does not know makes the daemon print usage instead of starting, while a
 # serial console it thinks owns the display yields no frame at all.
 # The gate parses argv with getopts(1) grammar and compares it to an expected
@@ -13,7 +13,6 @@
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-SRC="$REPO/iso/src-init/copper-init.c"
 ENTRIES="$REPO/iso/boot/entries"
 SHOWUNIT="$REPO/iso/systemd/copper-plymouth.service"
 QUITUNIT="$REPO/iso/systemd/copper-plymouth-quit.service"
@@ -22,11 +21,6 @@ QUIT="$REPO/iso/systemd/copper-splash-quit"
 THEME="$REPO/iso/plymouth/copper/copper.script"
 
 fail=0
-if [ ! -f "$SRC" ]; then
-    echo "FAIL $SRC does not exist" >&2
-    exit 1
-fi
-
 # 1. the shared entry list, not one provider's menu, must ask for the splash,
 # ignore serial consoles, keep the kernel quiet with systemd status on, and
 # leave tty0 last (last console= owns /dev/console -- bug 7). GRUB is only the
@@ -65,44 +59,34 @@ else
     fi
 fi
 
-# Pull the two execl argument lists out of the real source and keep --flags.
-args=$(awk '
-    /execl\("\/usr\/sbin\/plymouthd"/ { in_call = 1 }
-    in_call {
-        line = $0
-        while (match(line, /"[^"]*"/)) {
-            tok = substr(line, RSTART + 1, RLENGTH - 2)
-            if (tok ~ /^--/) print tok
-            line = substr(line, RSTART + RLENGTH)
-        }
-        if ($0 ~ /\)/) in_call = 0
-    }
-' "$SRC" | sort -u)
+# Read the actual systemd unit command and keep --flags.
+args=$(sed -n 's/^ExecStart=\/usr\/sbin\/plymouthd //p' "$SHOWUNIT" \
+    | tr ' ' '\n' | grep '^--' | sort -u)
 
 if [ -z "$args" ]; then
     echo "FAIL no plymouthd options found in $SRC"
     fail=1
 fi
 
-# --mode=boot includes its value; update this list when copper-init changes.
-want=$(printf '%s\n' --attach-to-session --ignore-serial-consoles \
-    --mode=boot --no-daemon --pid-file=/run/plymouth/pid | sort -u)
+# --mode=boot includes its value; this list follows the unit's actual command.
+want=$(printf '%s\n' --ignore-serial-consoles --mode=boot \
+    --pid-file=/run/plymouth/pid | sort -u)
 if [ "$args" = "$want" ]; then
-    echo "ok   copper-init passes plymouthd exactly: $(printf '%s' "$args" | tr '\n' ' ')"
+    echo "ok   the systemd unit passes plymouthd exactly: $(printf '%s' "$args" | tr '\n' ' ')"
 else
-    echo "FAIL copper-init's plymouthd options changed"
+    echo "FAIL the systemd unit's plymouthd options changed"
     printf '  want: %s\n' "$(printf '%s' "$want" | tr '\n' ' ')"
     printf '  got : %s\n' "$(printf '%s' "$args" | tr '\n' ' ')"
     fail=1
 fi
 
-# The serial switch must be on both call forms, including the fallback path.
-calls=$(grep -c 'execl("/usr/sbin/plymouthd"' "$SRC")
-withsw=$(grep -A3 'execl("/usr/sbin/plymouthd"' "$SRC" | grep -c -- '--ignore-serial-consoles')
-if [ "$calls" -ge 2 ] && [ "$withsw" -ge "$calls" ]; then
-    echo "ok   --ignore-serial-consoles on all $calls plymouthd call forms"
+# The serial switch must remain on the one service command.
+calls=$(grep -c '^ExecStart=/usr/sbin/plymouthd' "$SHOWUNIT")
+withsw=$(grep '^ExecStart=/usr/sbin/plymouthd' "$SHOWUNIT" | grep -c -- '--ignore-serial-consoles')
+if [ "$calls" -eq 1 ] && [ "$withsw" -eq 1 ]; then
+    echo "ok   --ignore-serial-consoles is on the systemd plymouthd command"
 else
-    echo "FAIL --ignore-serial-consoles on $withsw of $calls plymouthd call forms"
+    echo "FAIL --ignore-serial-consoles missing from the systemd plymouthd command"
     fail=1
 fi
 

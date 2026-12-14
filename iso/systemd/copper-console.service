@@ -1,18 +1,11 @@
-# Copper Linux — the console: the wizard's shell, on tty1.
-# copper-init as a service instead of PID 1: the smallest honest migration step.
-# --console keeps the hard, already-right parts: account drop (the shell runs as
-# the wizard's user, or Firefox refuses to start), controlling tty (so /dev/tty
-# works), and the respawn loop (logout returns the same shell/session).
-# Everything a real PID 1 does -- mounts, power, hostname, DHCP, seatd, udev
-# seeding, reaping -- moves to systemd and the units here (see console_main()).
-#
-# Type=simple, Restart=always: the inner loop respawns the SHELL; systemd respawns
-# --console itself only if the process died. Two layers, not redundant.
+# Copper Linux console login on tty1. systemd owns PID 1; agetty and login
+# handle sessions. A user's login profile starts XFCE on the first VT, and
+# tty2 through tty6 remain available as visible text consoles.
 [Unit]
 Description=Copper console (login shell on tty1)
 # Wants=, not Requires=, for firstboot and seatd: After= does ordering, and a
 # failed wizard or seatd must not take the only way in -- Requires= turns either
-# into a black tty with no login or diagnosis (SYSTEMD-MIGRATION.md).
+# into a black tty with no login or diagnosis.
 Wants=copper-firstboot.service
 After=copper-firstboot.service copper-seatd.service copper-network.service
 # Conflicts with getty@tty1: two writers on one tty is the two-shells bug in unit form.
@@ -25,7 +18,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/copper-init --console
+ExecStart=/sbin/agetty --noclear tty1 linux
 StandardInput=tty
 StandardOutput=tty
 StandardError=tty
@@ -38,8 +31,8 @@ RestartSec=1s
 # Bound the stop hard: the desktop lives in this cgroup, and the default
 # KillMode=control-group SIGTERMs everyone then waits the full 90 s TimeoutStopSec.
 # KillMode=mixed signals only the main process, then SIGKILLs the rest after 5 s.
-# --console has no SIGTERM handler (power handlers belong to PID 1), so it exits
-# at once. SendSIGKILL=yes is spelled out so a global "no" cannot turn bound to wait.
+# SendSIGKILL=yes is spelled out so a global "no" cannot turn bounded shutdown
+# into an unbounded wait.
 KillMode=mixed
 SendSIGKILL=yes
 TimeoutStopSec=5s

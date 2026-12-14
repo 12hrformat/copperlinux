@@ -7,8 +7,8 @@ iso/build.sh                the whole pipeline, stage by stage
 iso/live/init               live initramfs: find medium, overlay, hand off
 iso/boot/entries            shared boot entries (id | title | kernel args)
 iso/bootloaders/            pluggable bootloader providers (grub is default)
-iso/src-init/copper-init.c  our PID 1 (no systemd)
 iso/firstboot/copper-firstboot.c   first-boot personalization wizard
+iso/systemd/               systemd PID 1 units and boot services
 iso/rootfs-overlay/         default /etc for the rootfs
 iso/rootfs-overlay/usr/share/udhcpc/default.script   the DHCP lease script
 ```
@@ -25,10 +25,10 @@ A Copper ISO is a `grub-mkrescue` image. It boots like this:
    into the merged tree. The writable layer is a tmpfs unless a disk carrying
    the label `COPPER` is attached — that disk is claimed instead, and that is
    what makes a session survive a reboot.
-3. `copper-init` (our PID 1) mounts the basics, applies `/etc/hostname`,
-   brings the network up, runs the OOBE wizard once (marker:
-   `/etc/copper-firstboot.done`), then keeps a Bash login shell
-   alive on tty1.
+3. `/lib/systemd/systemd` becomes PID 1. Its units run the first-boot
+   account wizard on tty1, then start the network managers and agetty login.
+   The user can switch to tty2 through tty6 for text consoles. On the first
+   tty1 login, the account's Bash profile starts XFCE.
 
 The overlay is why the session is writable even though the ISO is
 read-only. With no `COPPER` disk attached the upper layer is tmpfs
@@ -39,8 +39,10 @@ later boot.
 
 ## Getting online
 
-Nobody has logged in yet, but the machine should already be reachable, so
-`copper-init` sorts the network out before the wizard runs:
+The wired DHCP unit and NetworkManager/iwd services start after the first-boot
+account wizard. NetworkManager uses iwd for Wi-Fi; the Copper Wi-Fi launcher
+provides a scan/connect/hotspot menu, and `iwctl` is available in a terminal.
+The wired DHCP helper:
 
 - finds the first interface in `/sys/class/net` that isn't `lo`, waiting a
   couple of seconds for a cold one to turn up
@@ -89,7 +91,7 @@ wget https://example.com  # DNS and TLS together
 | tar                | 1.35     | ftp.gnu.org                                   |
 | gzip               | 1.13     | ftp.gnu.org                                   |
 | xz                 | 5.4.6    | tukaani-project/xz (GitHub releases)          |
-| copper-init        | —        | `iso/src-init/` (our PID 1)                   |
+| systemd            | distro package | PID 1 and service manager                |
 | copper-firstboot   | —        | `iso/firstboot/` (OOBE wizard)                |
 
 Userland is static musl binaries. Kernel config is a curated subset of the
@@ -104,7 +106,8 @@ sudo bash iso/build.sh            # everything
 sudo bash iso/build.sh kernel     # just one stage (reuses iso/work/)
 ```
 
-Stages: `kernel | base | tools | copper | rootfs | initramfs | iso`.
+Stages: `kernel | base | tools | copper | rootfs | gui | niri | plymouth |
+sudo | systemd | unified | initramfs | iso`.
 Each stage skips work that's already done under `iso/work/`, which is how
 CI re-runs stay cheap.
 
@@ -124,32 +127,29 @@ Two things in the build exist purely to catch trouble early:
 1. Download the `copper-iso` artifact from the build, save as `copper.iso`.
 2. VMware Workstation / Player → **New Virtual Machine** → *Custom*.
 3. Guest OS: **Linux → Other Linux 6.x kernel 64-bit** (a generic x86_64 baseline).
-4. Memory 2 GB, disk 20 GB. The wizard takes a spare disk automatically and
-   reboots into it, so the session is kept — add it as **NVMe** (a SCSI disk is
-   invisible: the kernel has no VMware SCSI host driver).
+4. Memory 2 GB, disk 20 GB. The wizard can prepare a separate persistence
+   disk; the live init scans supported SATA, IDE, SCSI, USB, virtio, NVMe and
+   MMC block devices for its `COPPER` label.
 5. VM Settings → Network Adapter: leave it on **NAT** (that has a DHCP server
    behind it). Bridged works too if your network hands out leases.
 6. VM Settings → CD/DVD → *Use ISO image* → `copper.iso`. Set to boot
    from CD (first boot device).
-7. Power on. Pick "Copper Linux" in GRUB. The live session boots, DHCP gets
-   the box online while the wizard asks your name / username / hostname /
-   passwords / timezone, and then you land in Bash.
+7. Power on. Pick "Copper Linux" in GRUB. The wizard asks your name /
+   username / hostname / passwords / timezone. After setup, log in on tty1 to
+   start XFCE; Wi-Fi controls are in the desktop applications menu.
 
 Tip: the screen blanking timer can make the console look unresponsive —
 press Enter when prompted, it's waiting for input.
 
 ## Current status
 
-- CI builds the ISO end-to-end from source; that pipeline is green.
-- `copper-init.c` compiles clean under GCC 12.2 (`-std=c11 -O2 -Wall
-  -Wextra -Wpedantic -Wshadow -Wwrite-strings`, zero warnings).
+- systemd is the only init; the initramfs fails into its rescue shell if the
+  systemd payload is missing.
 - The DHCP lease script is tested on its own: every valid netmask, the
   malformed ones, and a full run of each lease state against a stub `ip`.
   `HANDOFF.md` lists what that caught.
-- `tests/boot-gate.sh` boots the built ISO in QEMU and asserts, from the
-  serial console, that `grub.cfg`, the kernel, the initramfs `init` and the
-  overlay reached copper-init and that it brought an interface up. It stops
-  where the first-boot wizard takes the console and waits for a person; the
-  wizard itself is driven by `tests/account.sh`. Ethernet + DHCP against a
-  real server is still unproven — `ping 1.1.1.1` in the shell is that test.
-- Bluetooth and a desktop are still to do.
+- `tests/boot-gate.sh` boots the actual ISO in QEMU. Its USB mode checks xHCI
+  mass-storage discovery, persistence, and the systemd handover; its CD-ROM
+  and SCSI modes remain separate checks.
+- Wi-Fi hardware support depends on the adapter's in-tree driver and firmware.
+  The image includes a broad set, but not every vendor adapter is supported.

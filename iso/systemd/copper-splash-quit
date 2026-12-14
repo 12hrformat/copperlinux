@@ -29,7 +29,7 @@ case "$rate" in ''|*[!0-9]*) rate=12 ;; esac
 # Rounded up: a partly played last frame still counts as played.
 want=$(( (frames + rate - 1) / rate ))
 
-# Nothing to wait for without plymouthd: --ping is cheap, as copper-init uses it.
+# Nothing to wait for without plymouthd: --ping is cheap.
 if ! /usr/bin/plymouth --ping >/dev/null 2>&1; then
     rm -f /run/plymouth/started
     exit 0

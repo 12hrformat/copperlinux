@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copper Linux -- find the interface worth handing to DHCP, and run the client on it.
-# The systemd counterpart of copper-init's bring_up_network(): ask sysfs which
-# interface is real, then start udhcpc on it. Wired only -- no wireless stack.
+# Ask sysfs which interface is real, then start udhcpc on it. Wired only;
+# NetworkManager owns Wi-Fi.
 #
 # Why a helper, not a literal in the unit: the unit used to say
 #     ExecStart=/sbin/udhcpc -i eth0 -b -p /run/udhcpc.eth0.pid
@@ -47,7 +47,7 @@ iface_type() {
 
 # The first interface with the wanted link-layer type -- not the first name:
 # built-in drivers invent sit0-like tunnels before the real NIC probes, and DHCP
-# on a tunnel broadcasts DISCOVER into nowhere. The type decides, as in copper-init.c.
+# on a tunnel broadcasts DISCOVER into nowhere. The type decides which links are usable.
 find_iface() {
     want_type=$1
     for d in /sys/class/net/*; do
@@ -67,7 +67,7 @@ pick_iface() {
 }
 
 # A freshly attached NIC can land a moment after systemd starts, so wait two
-# whole seconds (busybox sleep truncates fractions) like copper-init does -- a
+# whole seconds (busybox sleep truncates fractions) -- a
 # VMware guest's NIC can arrive late.
 tries_left=2
 while [ "$tries_left" -gt 0 ]; do

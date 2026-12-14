@@ -148,17 +148,6 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
-echo "--- tests/init-session.sh: the console shell drops to the wizard user ---"
-if [ "$ROOT" -ne 1 ]; then
-    record init-session.sh skipped "needs root to call setuid"
-elif out=$(bash tests/init-session.sh 2>&1); then
-    n=$(printf '%s' "$out" | grep -c '^ok' || true)
-    record init-session.sh ok "$n checks"
-else
-    record init-session.sh bad "a session-privilege check failed"
-    printf '%s\n' "$out" | sed 's/^/    /'
-fi
-
 # ---------------------------------------------------------------------------
 echo
 echo "--- tests/persist.sh: the wizard's disk choice for persistence ---"

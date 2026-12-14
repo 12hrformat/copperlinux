@@ -49,7 +49,7 @@ fun refresh_callback ()
   {
     # Hold the last frame instead of looping. The animation reads as an intro,
     # and snapping back to frame 1 would be a visible jolt on a boot slow enough
-    # to outlast it. copper-init quits the splash before the login prompt, so
+    # to outlast it. The systemd splash unit quits before the login prompt, so
     # the held frame is only ever on screen for a moment.
     if (current_frame > frame_count)
       return;

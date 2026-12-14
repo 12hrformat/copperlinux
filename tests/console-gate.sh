@@ -14,14 +14,14 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 PROFILE="$REPO/iso/rootfs-overlay/etc/profile"
 BASHRC="$REPO/iso/rootfs-overlay/etc/bash.bashrc"
 SKEL="$REPO/iso/rootfs-overlay/etc/skel/.bashrc"
-INIT="$REPO/iso/src-init/copper-init.c"
+CONSOLE="$REPO/iso/systemd/copper-console.service"
 BUILD="$REPO/iso/build.sh"
 
 fails=0
 ok()  { printf '  ok    %s\n' "$1"; }
 bad() { printf '  FAIL  %s\n        %s\n' "$1" "${2:-}"; fails=$((fails + 1)); }
 
-for f in "$PROFILE" "$BASHRC" "$SKEL" "$INIT" "$BUILD"; do
+for f in "$PROFILE" "$BASHRC" "$SKEL" "$CONSOLE" "$BUILD"; do
     [ -f "$f" ] || { bad "$(basename "$f") is missing" "$f"; exit 1; }
 done
 
@@ -112,17 +112,11 @@ else
         "a resize or a font change can leave the right margin wrong"
 fi
 
-# ---- copper-init sets it before anything can spawn a shell -----------------
-term_line=$(grep -n 'getenv("TERM")' "$INIT" | head -1 | cut -d: -f1)
-dumb_line=$(grep -n 'strcmp(term, "dumb")' "$INIT" | head -1 | cut -d: -f1)
-set_line=$(grep -n 'setenv("TERM", "linux", 1)' "$INIT" | head -1 | cut -d: -f1)
-spawn_line=$(grep -n 'spawn_tty(1)' "$INIT" | head -1 | cut -d: -f1)
-if [ -n "$term_line" ] && [ -n "$dumb_line" ] && [ -n "$set_line" ] \
-   && [ -n "$spawn_line" ] && [ "$term_line" -lt "$spawn_line" ]; then
-    ok "copper-init fixes TERM (dumb included) before it spawns the shell"
+# ---- systemd owns tty1 and starts a real login -----------------------------
+if grep -q '^ExecStart=/sbin/agetty --noclear tty1 linux$' "$CONSOLE"; then
+    ok "systemd starts agetty with the Linux console TERM on tty1"
 else
-    bad "copper-init does not set TERM before spawning the shell" \
-        "term ${term_line:-?}, dumb ${dumb_line:-?}, set ${set_line:-?}, spawn ${spawn_line:-?}"
+    bad "systemd does not start the visible tty1 login prompt"
 fi
 
 # ---- the applets the startup files reach for are in busybox ----------------

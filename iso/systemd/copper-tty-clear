@@ -1,5 +1,6 @@
 #!/bin/sh
-# Wipe the console and leave the cursor at the top left.
+# Load Copper's full console font, then wipe the console and leave the cursor
+# at the top left.
 # The kernel's own text stays on tty1, and systemd paints [ OK ] / [ FAILED ] at
 # the current row, so a boot shows two half-screens fighting. One erase before
 # the first status line fixes it; this is the body of copper-tty-clear.service.
@@ -13,4 +14,7 @@
 # that cannot be opened is one that cannot fail (serial-only boot, no tty).
 # `|| exit 0` and SuccessExitStatus keep that from ever stopping a boot.
 printf '\033[r\033[2J\033[3J\033[H' > /dev/tty1 2>/dev/null || exit 0
+if [ -x /bin/setfont ] && [ -r /usr/share/consolefonts/Uni2-VGA16.psf ]; then
+    /bin/setfont -C /dev/tty1 /usr/share/consolefonts/Uni2-VGA16.psf 2>/dev/null || :
+fi
 exit 0

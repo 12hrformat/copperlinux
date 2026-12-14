@@ -19,7 +19,7 @@ jobs:
           bad=0
           for s in tests/account-gate.sh \
                    tests/persist.sh tests/branch-gate.sh tests/startxfce-gate.sh \
-                   tests/account.sh tests/init-session.sh \
+                   tests/account.sh \
                    tests/ingot-gate.sh tests/ingot-security-gate.sh \
                    tests/shutdown-gate.sh tests/xprobe-gate.sh \
                    tests/startniri-gate.sh \
@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: iso/work
-          key: copper-work-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/src-init/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
+          key: copper-work-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
           restore-keys: |
             copper-work-
 
@@ -109,7 +109,7 @@ jobs:
       - name: Build sudo
         run: sudo bash iso/build.sh sudo
 
-      - name: Live initramfs
+      - name: Stage systemd as the only PID 1 and build the live initramfs
         run: sudo bash iso/build.sh initramfs
 
       - name: Make the build tree readable by the cache
@@ -124,9 +124,9 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: iso/work
-          key: copper-work-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/src-init/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
+          key: copper-work-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
 
-      - name: Merge both inits into one image
+      - name: Verify the systemd-only image tree
         run: sudo bash iso/build.sh unified
 
       - name: Make the ISO
@@ -154,5 +154,5 @@ jobs:
       - name: Boot the default ISO to the wizard
         run: ./tests/boot-gate.sh --serial iso/out/copper.iso
 
-      - name: Boot the systemd init on the same ISO
+      - name: Boot systemd as the only PID 1
         run: ./tests/boot-gate.sh --systemd iso/out/copper.iso
