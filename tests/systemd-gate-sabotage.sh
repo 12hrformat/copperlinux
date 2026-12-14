@@ -322,9 +322,9 @@ run_case "power_links links straight to systemctl" "$B" \
 # getty@tty1.service drew its login banner over the form the user was filling in.
 run_case "copper-firstboot.service no longer claims tty1 from getty" \
     "$U/copper-firstboot.service" \
-    'Conflicts=getty@tty1.service
+    'Conflicts=getty@tty1.service serial-getty@ttyS0.service
 ' \
-    '#Conflicts=getty@tty1.service
+    'Conflicts=serial-getty@ttyS0.service
 ' \
     "FAIL.*claims tty1 from getty"
 
