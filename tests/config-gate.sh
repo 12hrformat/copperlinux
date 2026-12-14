@@ -75,6 +75,8 @@ has iso/rootfs-overlay/etc/skel/.bash_profile '/usr/bin/startxfce' \
     "the first tty login starts the desktop for the created user"
 has iso/systemd/copper-console.service '/sbin/agetty --noclear tty1 linux' \
     "systemd starts a visible login prompt after the wizard"
+has iso/systemd/copper-firstboot.service 'TTYPath=/dev/console' \
+    "the first-boot wizard uses the active console, including serial boot tests"
 has iso/systemd/copper-firstboot.service 'Before=copper-console.service copper-network.service iwd.service NetworkManager.service' \
     "network and login services start after first-user setup"
 if [ ! -e "$REPO/iso/rootfs-overlay/etc/copper-init" ]; then

@@ -1,10 +1,10 @@
 # Copper Linux — the first-boot wizard.
-# Runs once on tty1 before the login service: ConditionPathExists=! on
+# Runs once on the active console before the login service: ConditionPathExists=! on
 # /etc/copper-firstboot.done is the once marker.
 # Type=oneshot + RemainAfterExit=yes gives copper.target an ordering point to hang
 # copper-console.service off, and the wizard must finish before the shell starts.
 # It needs a controlling terminal: getpass() reads /dev/tty, so StandardInput=tty
-# pins stdin at tty1 and TTYPath= makes it the controlling tty.
+# pins stdin at the active kernel console and TTYPath= makes it controlling.
 #
 [Unit]
 Description=Copper first-boot wizard
@@ -14,15 +14,16 @@ ConditionPathExists=!/etc/copper-firstboot.done
 Wants=copper-seatd.service
 After=copper-seatd.service
 Before=copper-console.service copper-network.service iwd.service NetworkManager.service
-# The wizard draws its whole form on tty1, and getty@tty1.service wants the same
-# tty (getty.target wants it, multi-user.target wants both branches) with nothing
+# On normal boots /dev/console resolves to tty0; serial boot tests select ttyS0.
+# The corresponding getty services would otherwise draw over the wizard.
+# getty.target wants tty1 and a serial getty may be generated for ttyS0, with nothing
 # ordering them: the login banner lands across the form.
 # Conflicts= drops getty's start job outright, so the banner is never printed.
 # Measured, not assumed: with a conflict and no ordering the job is dropped; the
 # ordering only decides which wins when both are wanted. This is the same conflict
 # copper-console.service has, one unit later -- Before= means its own Conflicts=
 # never covered the wizard's window on a first boot.
-Conflicts=getty@tty1.service
+Conflicts=getty@tty1.service serial-getty@ttyS0.service
 # It formats the persistence disk, so it needs udev's block devices, not a
 # half-populated /dev.
 After=systemd-udev-settle.service
@@ -35,7 +36,7 @@ ExecStart=/usr/bin/copper-firstboot
 StandardInput=tty
 StandardOutput=tty
 StandardError=tty
-TTYPath=/dev/tty1
+TTYPath=/dev/console
 TTYReset=yes
 TTYVHangup=no
 

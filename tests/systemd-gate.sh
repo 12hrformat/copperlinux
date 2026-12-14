@@ -565,6 +565,14 @@ for u in copper-firstboot.service copper-console.service; do
             "no Conflicts= against getty@tty1.service; getty would draw over the console"
     fi
 done
+if grep -q '^TTYPath=/dev/console$' \
+       "$TGT/etc/systemd/system/copper-firstboot.service" \
+   && grep -q '^Conflicts=.*serial-getty@ttyS0.service' \
+       "$TGT/etc/systemd/system/copper-firstboot.service"; then
+    ok "the wizard owns the active serial console without a competing getty"
+else
+    bad "the wizard owns the active serial console without a competing getty"
+fi
 
 # ---- the DHCP interface is discovered, not assumed -------------------------
 # eth0 is a name, not a fact: the unit must use its sysfs discovery helper.
