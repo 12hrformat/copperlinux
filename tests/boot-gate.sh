@@ -288,12 +288,15 @@ scsi)
         exit 1
     }
 
+# QEMU's mptsas only reports an SSP device once the disk has a SAS address;
+# with wwn=0 the IOC comes up but the guest never sees a disk at all. Real
+# SAS disks always carry a WWN, so hand the emulated one the same.
     start_qemu -kernel "$WORK/vmlinuz" -initrd "$WORK/initrd.img" \
         -append 'console=ttyS0,115200 rdinit=/init nosplash' \
         -cdrom "$ISO" \
         -device mptsas1068,id=scsi \
         -drive if=none,format=raw,file="$WORK/scsi-persist.img",id=scsipersist \
-        -device scsi-hd,bus=scsi.0,drive=scsipersist \
+        -device scsi-hd,bus=scsi.0,drive=scsipersist,wwn=0x5000c50000000001 \
         -nic user,model=e1000
 
     wait_for 'persistent upper: /dev/sd[a-z] carries the COPPER label' \
