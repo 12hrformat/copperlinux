@@ -320,6 +320,18 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/iwd-gate.sh: iwd starts and hands Wi-Fi to NetworkManager ---"
+# Static wiring plus the optional --root tree check; no service start here.
+if out=$(sh tests/iwd-gate.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record iwd-gate.sh ok "$n checks"
+else
+    record iwd-gate.sh bad "an iwd wiring check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL|^       ' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "--- tests/network-gate.sh: a lease always leaves a resolver ---"
 # A lease without a search domain left only public DNS and broke lookups on
 # networks that block it; the real lease script runs against a stub ip(8).

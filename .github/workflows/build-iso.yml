@@ -24,7 +24,7 @@ jobs:
                    tests/shutdown-gate.sh tests/xprobe-gate.sh \
                    tests/startniri-gate.sh \
                    tests/plymouth-gate.sh tests/polkit-gate.sh \
-                   tests/network-gate.sh tests/console-gate.sh \
+                   tests/network-gate.sh tests/iwd-gate.sh tests/console-gate.sh \
                    tests/systemd-gate.sh tests/systemd-gate-sabotage.sh \
                    tests/persist-sabotage.sh \
                    tests/kernel-gate.sh tests/kernel-gate-sabotage.sh \

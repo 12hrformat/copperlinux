@@ -43,7 +43,19 @@ User-provided VMware screenshots show the fresh image still has failed units:
 - Screenshot shows `copper-network.service` started successfully. Do not conflate that wired DHCP service with failed iwd/NetworkManager Wi-Fi units.
 - Audio hardware is detected in the screenshot (Ensoniq AudioPCI ENS1371), but working PulseAudio playback is not proven.
 
-## Next actions
+## Runtime fixes in the working tree (boot validation still required)
+
+These address the screenshots above; none has been proven in a rebuilt ISO yet:
+
+- tty1 keeps `agetty --noclear`, so boot/systemd messages stay visible. After the wizard writes `/etc/copper-firstboot.done`, `copper-console` autologins that account; before the marker (or if the wizard failed) it falls back to a plain login prompt.
+- `/etc/skel/.bash_profile` no longer execs `startxfce`: autologin lands in a shell, and the desktop is opt-in.
+- `ping` now comes from `iputils-ping`, with `net.ipv4.ping_group_range = 0 2147483647`, so ordinary users can open ping sockets without sudo.
+- iwd gets `/var/lib/iwd` in the image, an `/etc/tmpfiles.d` rule, and a `StateDirectory=iwd` drop-in. NetworkManager no longer `Requires=iwd.service`, so a failed iwd cannot fail NM as well.
+- The rootfs stage no longer deletes `regulatory.db`/`regulatory.db.p7s`; the systemd stage installs the database into both firmware roots and the ISO stage asserts it.
+- The system accounts the packaged tmpfiles rules expect (systemd-network, systemd-journal, etc.) are now in the overlay's passwd/group/shadow, and the runtime directories are created at build time.
+- `tests/iwd-gate.sh` is the standalone iwd gate: rootless source checks by default, optional `--root DIR` tree checks, and it runs from `tests/branch-gate.sh` and the build workflow.
+
+Next actions
 
 1. Fix/verify runtime iwd, NetworkManager, tmpfiles, and regulatory database failures using the missing journal details; add image-build assertions for required installed files/units.
 2. Boot a rebuilt ISO in VMware/QEMU and inspect `systemctl --failed`, iwd/NM logs, tmpfiles logs, `rfkill`, Wi-Fi device detection, and audio playback.

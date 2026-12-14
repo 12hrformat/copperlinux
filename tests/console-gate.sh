@@ -15,13 +15,14 @@ PROFILE="$REPO/iso/rootfs-overlay/etc/profile"
 BASHRC="$REPO/iso/rootfs-overlay/etc/bash.bashrc"
 SKEL="$REPO/iso/rootfs-overlay/etc/skel/.bashrc"
 CONSOLE="$REPO/iso/systemd/copper-console.service"
+CONSOLE_HELPER="$REPO/iso/systemd/copper-console"
 BUILD="$REPO/iso/build.sh"
 
 fails=0
 ok()  { printf '  ok    %s\n' "$1"; }
 bad() { printf '  FAIL  %s\n        %s\n' "$1" "${2:-}"; fails=$((fails + 1)); }
 
-for f in "$PROFILE" "$BASHRC" "$SKEL" "$CONSOLE" "$BUILD"; do
+for f in "$PROFILE" "$BASHRC" "$SKEL" "$CONSOLE" "$CONSOLE_HELPER" "$BUILD"; do
     [ -f "$f" ] || { bad "$(basename "$f") is missing" "$f"; exit 1; }
 done
 
@@ -112,11 +113,13 @@ else
         "a resize or a font change can leave the right margin wrong"
 fi
 
-# ---- systemd owns tty1 and starts a real login -----------------------------
-if grep -q '^ExecStart=/sbin/agetty --noclear tty1 linux$' "$CONSOLE"; then
-    ok "systemd starts agetty with the Linux console TERM on tty1"
+# ---- systemd owns tty1 and starts a real console ----------------------------
+if grep -q '^ExecStart=/usr/bin/copper-console$' "$CONSOLE" \
+   && grep -q '/sbin/agetty --noclear' "$CONSOLE_HELPER" \
+   && grep -q 'tty1 linux' "$CONSOLE_HELPER"; then
+    ok "systemd starts the tty1 console helper with the Linux console TERM"
 else
-    bad "systemd does not start the visible tty1 login prompt"
+    bad "systemd does not start a visible tty1 console"
 fi
 
 # ---- the applets the startup files reach for are in busybox ----------------

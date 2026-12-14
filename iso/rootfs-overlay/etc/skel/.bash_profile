@@ -1,5 +1,4 @@
-# The account wizard hands tty1 to agetty. On the user's first login, start the
-# default desktop in that account's session; tty2 through tty6 remain text VTs.
-if [ -t 0 ] && [ "$(tty 2>/dev/null)" = /dev/tty1 ] && [ -x /usr/bin/startxfce ]; then
-    exec /usr/bin/startxfce
-fi
+# Login shell on the virtual console. The wizard-created account is
+# autologged in by copper-console.service; the desktop is opt-in now.
+# Run `startxfce` (or pick a desktop from the menu) when a GUI is wanted.
+# Do not exec it here: tty1 is meant to be a usable shell.

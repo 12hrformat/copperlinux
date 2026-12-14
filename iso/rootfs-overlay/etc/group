@@ -12,3 +12,9 @@ messagebus:x:101:
 polkitd:x:997:
 shadow:x:42:
 _seatd:x:998:
+systemd-network:x:990:
+systemd-resolve:x:991:
+systemd-timesync:x:992:
+systemd-journal:x:993:
+systemd-coredump:x:994:
+pulse:x:995:

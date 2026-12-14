@@ -1,0 +1,26 @@
+#!/bin/sh
+# Copper Linux tty1 console launcher.
+#
+# The first-boot wizard writes /etc/copper-firstboot.done (login name on the
+# first line) and is ordered before this service. Once that marker names a
+# real account, autologin it: the user asked for a shell, not another prompt.
+# Before the wizard, or if it failed, there is no account to autologin, so
+# fall back to a plain login prompt instead of looping on a bad agetty.
+#
+# --noclear is deliberate: boot and systemd messages stay visible on tty1.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+user=
+marker=${COPPER_USER_MARKER:-/etc/copper-firstboot.done}
+
+if [ -r "$marker" ]; then
+    user=$(sed -n '1p' "$marker" 2>/dev/null | tr -d '[:space:]')
+fi
+
+if [ -n "$user" ] && [ "$user" != root ] && id "$user" >/dev/null 2>&1; then
+    exec /sbin/agetty --noclear --autologin "$user" tty1 linux
+fi
+
+exec /sbin/agetty --noclear tty1 linux

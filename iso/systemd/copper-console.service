@@ -1,8 +1,11 @@
-# Copper Linux console login on tty1. systemd owns PID 1; agetty and login
-# handle sessions. A user's login profile starts XFCE on the first VT, and
-# tty2 through tty6 remain available as visible text consoles.
+# Copper Linux console on tty1. systemd owns PID 1. After the first-boot
+# wizard creates the account, copper-console starts agetty with --autologin
+# so tty1 lands in that user's shell; before the wizard there is no account
+# to autologin, so the helper falls back to a normal login prompt. Boot logs
+# stay on the VT because agetty runs with --noclear. tty2 through tty6 are
+# separate text consoles.
 [Unit]
-Description=Copper console (login shell on tty1)
+Description=Copper console (autologin shell on tty1)
 # Wants=, not Requires=, for firstboot and seatd: After= does ordering, and a
 # failed wizard or seatd must not take the only way in -- Requires= turns either
 # into a black tty with no login or diagnosis.
@@ -18,7 +21,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/sbin/agetty --noclear tty1 linux
+ExecStart=/usr/bin/copper-console
 StandardInput=tty
 StandardOutput=tty
 StandardError=tty
@@ -28,8 +31,8 @@ TTYVHangup=no
 # Do not thrash, but always come back.
 Restart=always
 RestartSec=1s
-# Bound the stop hard: the desktop lives in this cgroup, and the default
-# KillMode=control-group SIGTERMs everyone then waits the full 90 s TimeoutStopSec.
+# Bound the stop hard: the shell's children live in this cgroup, and the
+# default KillMode=control-group SIGTERMs everyone then waits the full 90 s TimeoutStopSec.
 # KillMode=mixed signals only the main process, then SIGKILLs the rest after 5 s.
 # SendSIGKILL=yes is spelled out so a global "no" cannot turn bounded shutdown
 # into an unbounded wait.

@@ -53,6 +53,13 @@ has iso/rootfs-overlay/etc/copper.conf 'audio=pulseaudio|pipewire' \
     "/etc/copper.conf names the audio choices where a user reads them"
 has iso/build.sh 'network-manager wpasupplicant iwd iw dnsmasq-base nftables' \
     "the image stages Wi-Fi managers and hotspot DHCP/firewall support"
+has iso/build.sh 'iputils-ping linux-firmware wireless-regdb' \
+    "the image stages iputils ping and the regulatory database"
+has iso/rootfs-overlay/etc/sysctl.d/99-copper-ping.conf \
+    'net.ipv4.ping_group_range = 0 2147483647' \
+    "unprivileged ping is enabled without a setuid helper"
+hasnt iso/build.sh 'regulatory.db regulatory.db.p7s )' \
+    "the build does not delete regulatory.db from the firmware payload"
 has iso/network/copper-wifi 'device wifi list ifname' \
     "the first-boot Wi-Fi menu can scan for networks"
 has iso/network/copper-wifi 'device wifi connect' \
@@ -67,14 +74,22 @@ has iso/network/copper-wifi 'systemctl start iwd' \
     "iwctl starts iwd and waits for its service before opening"
 has iso/build.sh 'EnableNetworkConfiguration=false' \
     "NetworkManager remains the only Wi-Fi IP and DNS manager"
+has iso/build.sh 'StateDirectory=iwd' \
+    "iwd creates its state directory even if tmpfiles does not run"
 has iso/build.sh 'usr/bin/systemctl' \
     "the ISO build requires the systemctl client in the installed image"
 has iso/rootfs-overlay/usr/share/applications/copper-wifi.desktop 'sudo /usr/bin/copper-wifi' \
     "the desktop exposes the Wi-Fi scan/connect/hotspot menu after login"
-has iso/rootfs-overlay/etc/skel/.bash_profile '/usr/bin/startxfce' \
-    "the first tty login starts the desktop for the created user"
-has iso/systemd/copper-console.service '/sbin/agetty --noclear tty1 linux' \
-    "systemd starts a visible login prompt after the wizard"
+hasnt iso/rootfs-overlay/etc/skel/.bash_profile '/usr/bin/startxfce' \
+    "tty1 autologin lands in a shell, not a desktop session"
+has iso/systemd/copper-console.service '/usr/bin/copper-console' \
+    "the console unit uses the autologin helper"
+has iso/systemd/copper-console '/sbin/agetty --noclear --autologin' \
+    "the wizard-created user is autologged in on tty1"
+has iso/systemd/copper-console 'exec /sbin/agetty --noclear tty1 linux' \
+    "the helper falls back to a login prompt before the wizard"
+has iso/systemd/copper-console.service 'TTYVHangup=no' \
+    "boot logs stay visible on tty1"
 has iso/systemd/copper-firstboot.service 'TTYPath=/dev/console' \
     "the first-boot wizard uses the active console, including serial boot tests"
 has iso/systemd/copper-firstboot.service 'Before=copper-console.service copper-network.service iwd.service NetworkManager.service' \

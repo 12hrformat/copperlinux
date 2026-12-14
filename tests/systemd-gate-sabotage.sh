@@ -224,8 +224,8 @@ run_case "seatd binary missing from the tree" "tests/systemd-gate.sh" \
 # build_gui appends the group, build_rootfs' second pass clobbers /etc/group.
 # Removing the line from the fixture must make the assertion fire.
 run_case "_seatd group lost from /etc/group" "tests/systemd-gate.sh" \
-    "_seatd:x:999:\\n' \\" \
-    "' \\" \
+    "_seatd:x:999:\\nsystemd-network:x:990:" \
+    "systemd-network:x:990:" \
     "no _seatd group"
 
 # Plant the hard-coded path after install by sabotaging the stage; the gate reads the installed unit.

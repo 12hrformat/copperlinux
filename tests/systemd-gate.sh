@@ -129,8 +129,18 @@ printf '[Unit]\nDescription=placeholder\n' > "$TGT/usr/lib/systemd/user/dconf.se
 
 # build_rootfs overwrites /etc/group and the appending stage skips, so the fixture must carry _seatd or the good run fails; sabotage deletes it.
 # The sabotage suite deletes the line to prove the assertion fires.
-printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\n_seatd:x:999:\n' \
+printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\n_seatd:x:999:\nsystemd-network:x:990:\nsystemd-resolve:x:991:\nsystemd-timesync:x:992:\nsystemd-journal:x:993:\nsystemd-coredump:x:994:\npulse:x:995:\n' \
     > "$TGT/etc/group"
+printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n_seatd:x:998:998:seatd:/nonexistent:/bin/false\nsystemd-network:x:990:990:systemd Network Management:/nonexistent:/bin/false\nsystemd-resolve:x:991:991:systemd Resolver:/nonexistent:/bin/false\nsystemd-timesync:x:992:992:systemd Time Synchronization:/nonexistent:/bin/false\nsystemd-journal:x:993:993:systemd Journal:/nonexistent:/bin/false\nsystemd-coredump:x:994:994:systemd Coredump:/nonexistent:/bin/false\npulse:x:995:995:PulseAudio:/nonexistent:/bin/false\n' \
+    > "$TGT/etc/passwd"
+# build_rootfs would have copied these; this gate runs build_systemd directly.
+mkdir -p "$TGT/etc/tmpfiles.d" "$TGT/etc/sysctl.d" \
+         "$TGT/lib/firmware" "$TGT/usr/lib/firmware"
+cp -a "$ROOT/rootfs-overlay/etc/tmpfiles.d/99-copper.conf" "$TGT/etc/tmpfiles.d/"
+cp -a "$ROOT/rootfs-overlay/etc/sysctl.d/99-copper-ping.conf" "$TGT/etc/sysctl.d/"
+printf 'regulatory database\n' > "$TGT/lib/firmware/regulatory.db"
+printf 'signature\n' > "$TGT/lib/firmware/regulatory.db.p7s"
+printf '#!/bin/sh\nexit 0\n' > "$TGT/usr/bin/ping"; chmod 0755 "$TGT/usr/bin/ping"
 
 STUB="$TMP/bin"; mkdir -p "$STUB"
 cat > "$STUB/apt-get" <<'STUBEOF'
@@ -351,20 +361,52 @@ done
 # managers and NetworkManager uses iwd as its Wi-Fi backend.
 if grep -q '^Before=.*iwd.service.*NetworkManager.service' \
        "$TGT/etc/systemd/system/copper-firstboot.service" \
+   && grep -qx 'Wants=dbus.service iwd.service' \
+       "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+   && ! grep -qx 'Requires=iwd.service' \
+       "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
    && grep -q '^After=dbus.service iwd.service copper-firstboot.service' \
        "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
    && grep -q '^After=dbus.service copper-firstboot.service' \
        "$TGT/etc/systemd/system/iwd.service.d/10-copper-firstboot.conf"; then
-    ok "iwd and NetworkManager start after first-user setup, with iwd as backend"
+    ok "iwd and NetworkManager start after first-user setup; a failed iwd does not take NM down"
 else
-    bad "iwd and NetworkManager start after first-user setup, with iwd as backend"
+    bad "iwd and NetworkManager start after first-user setup; a failed iwd does not take NM down"
 fi
-if [ -f "$REPO/iso/rootfs-overlay/etc/skel/.bash_profile" ] \
-   && grep -q '/usr/bin/startxfce' "$REPO/iso/rootfs-overlay/etc/skel/.bash_profile" \
+if [ -f "$REPO/iso/systemd/copper-console" ] \
+   && grep -q '/sbin/agetty --noclear --autologin' "$REPO/iso/systemd/copper-console" \
+   && ! grep -q '/usr/bin/startxfce' "$REPO/iso/rootfs-overlay/etc/skel/.bash_profile" \
    && grep -q 'for vt in tty2 tty3 tty4 tty5 tty6' "$BUILD"; then
-    ok "the created user's first tty login starts the GUI and spare VTs stay available"
+    ok "tty1 autologin lands in a shell and spare VTs stay available"
 else
-    bad "the created user's first tty login starts the GUI and spare VTs stay available"
+    bad "tty1 autologin lands in a shell and spare VTs stay available"
+fi
+# The reported iwd failure came from ReadWritePaths=/var/lib/iwd with no such
+# directory (postinst never ran), while tmpfiles failed on owners that were
+# never created. Check the state and accounts the boot now depends on.
+if [ -d "$TGT/var/lib/iwd" ] && [ -d "$TGT/var/lib/ead" ] \
+   && [ -s "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" ] \
+   && grep -qx 'StateDirectory=iwd' \
+        "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
+   && [ -s "$TGT/etc/tmpfiles.d/99-copper.conf" ] \
+   && grep -q '^systemd-network:' "$TGT/etc/passwd" \
+   && grep -q '^systemd-journal:' "$TGT/etc/group"; then
+    ok "iwd state and tmpfiles owners exist in the staged image"
+else
+    bad "iwd state and tmpfiles owners exist in the staged image"
+fi
+if [ -s "$TGT/lib/firmware/regulatory.db" ] \
+   && [ -s "$TGT/usr/lib/firmware/regulatory.db" ]; then
+    ok "regulatory.db is present in both firmware roots"
+else
+    bad "regulatory.db is present in both firmware roots"
+fi
+if [ -x "$TGT/usr/bin/ping" ] \
+   && grep -qx 'net.ipv4.ping_group_range = 0 2147483647' \
+        "$TGT/etc/sysctl.d/99-copper-ping.conf"; then
+    ok "normal users can ping without sudo"
+else
+    bad "normal users can ping without sudo"
 fi
 if [ -f "$REPO/iso/rootfs-overlay/usr/share/applications/copper-wifi.desktop" ] \
    && grep -q 'sudo /usr/bin/copper-wifi' \
