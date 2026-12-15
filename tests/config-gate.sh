@@ -301,6 +301,18 @@ has iso/rootfs-overlay/etc/gtk-3.0/settings.ini 'gtk-cursor-theme-name = ' \
     "the overlay supplies a cursor theme fallback"
 hasnt iso/rootfs-overlay/etc/gtk-3.0/settings.ini 'Yaru' \
     "the fallback does not name a theme Copper does not ship"
+# A name that is not on the image is worse than no fallback: GTK/Electron reads
+# this file before XSETTINGS answers and a missing theme is a renderer SIGSEGV.
+# The build checks it against the staged tree; check it against the overlay too
+# so a stale package-provided name cannot pass here and fail a cold build.
+gtk_theme=$(sed -n 's/^gtk-theme-name[[:space:]]*=[[:space:]]*//p' \
+    "$REPO/iso/rootfs-overlay/etc/gtk-3.0/settings.ini" | head -n 1)
+if [ -n "$gtk_theme" ] \
+   && [ -d "$REPO/iso/rootfs-overlay/usr/share/themes/$gtk_theme" ]; then
+    ok "the GTK fallback theme '$gtk_theme' ships in the overlay"
+else
+    bad "the GTK fallback theme '${gtk_theme:-none}' is not in the overlay"
+fi
 has iso/build.sh 'usr/share/$kind/$name' \
     "the build checks each GTK fallback name against the staged tree"
 has iso/build.sh '-extract /etc/gtk-3.0/settings.ini' \
