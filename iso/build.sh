@@ -169,10 +169,22 @@ fetch() {                   # fetch url -> prints tarball path (stdout only)
   echo "  < $url" >&2
   # Download to the side and rename: an interrupted wget leaves a partial
   # file, and the existence test above would trust that file forever after.
-  wget -t 3 -O "$f.part" "$url"
-  [ -s "$f.part" ] || { echo "fetch failed: $url" >&2; exit 1; }
-  mv "$f.part" "$f"
-  echo "$f"
+  # A mirror can time out for a minute and take the whole build with it, so
+  # try three separate connections before giving up.
+  local try
+  for try in 1 2 3; do
+    rm -f "$f.part"
+    if wget -t 3 -T 60 -O "$f.part" "$url" && [ -s "$f.part" ]; then
+      mv "$f.part" "$f"
+      echo "$f"
+      return
+    fi
+    rm -f "$f.part"
+    echo "fetch attempt $try failed: $url" >&2
+    [ "$try" -eq 3 ] || sleep $((try * 10))
+  done
+  echo "fetch failed: $url" >&2
+  exit 1
 }
 
 unpack() {                  # unpack tarball -> prints its dir
