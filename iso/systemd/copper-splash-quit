@@ -1,33 +1,18 @@
 #!/bin/sh
-# Copper Linux -- let the whole boot animation play, then hand the console back.
-# copper-plymouth-quit.service used to quit as soon as the network was up, around
-# frame 20 of 150, cutting the animation off under the wizard's form.
-# How long to wait comes from the theme's own frame_count and SetRefreshRate, so
-# re-exporting with more frames cannot silently outrun the wait.
+# Copper Linux -- show the opening of the boot splash, then hand the console back.
+# The splash is decoration, not a gate on reaching the login/wizard. Waiting out
+# every frame (300 at 12 fps = 25s) made the machine look hung before the prompt
+# appeared. Hold the animation only for a short, bounded grace, then quit and let
+# the wizard draw. The wait is a cap, not the theme's frame count: re-exporting a
+# longer animation cannot make the boot slower.
 # The clock starts at /run/plymouth/started (stamped by copper-splash-show);
 # /proc/uptime is monotonic, date(1) is not, and the boot clock often jumps.
 set -u
 
-SCRIPT=/usr/share/plymouth/themes/copper/copper.script
-
-frames=""
-rate=""
-if [ -r "$SCRIPT" ]; then
-    frames=$(sed -n \
-        's/^[[:space:]]*frame_count[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
-        "$SCRIPT" | head -n 1)
-    rate=$(sed -n \
-        's/^[[:space:]]*Plymouth\.SetRefreshRate[[:space:]]*(\([0-9][0-9]*\)).*/\1/p' \
-        "$SCRIPT" | head -n 1)
-fi
-[ -n "$frames" ] || frames=150
-[ -n "$rate" ] || rate=12
-case "$frames" in ''|*[!0-9]*) frames=150 ;; esac
-case "$rate" in ''|*[!0-9]*) rate=12 ;; esac
-[ "$rate" -gt 0 ] || rate=12
-
-# Rounded up: a partly played last frame still counts as played.
-want=$(( (frames + rate - 1) / rate ))
+# Seconds of the animation to show before handing back. 0 quits immediately;
+# raise this in the unit's environment if you want to watch more of the splash.
+SPLASH_WAIT=${SPLASH_WAIT:-3}
+case "$SPLASH_WAIT" in ''|*[!0-9]*) SPLASH_WAIT=3 ;; esac
 
 # Nothing to wait for without plymouthd: --ping is cheap.
 if ! /usr/bin/plymouth --ping >/dev/null 2>&1; then
@@ -43,15 +28,16 @@ esac
 
 now=$(cut -d. -f1 /proc/uptime 2>/dev/null)
 [ -n "$now" ] || now=$start
-while [ $((now - start)) -lt "$want" ]; do
+while [ $((now - start)) -lt "$SPLASH_WAIT" ]; do
     sleep 1
     now=$(cut -d. -f1 /proc/uptime 2>/dev/null)
-    [ -n "$now" ] || now=$((start + want))
+    [ -n "$now" ] || now=$((start + SPLASH_WAIT))
 done
 
 /usr/bin/plymouth --quit || true
 # Wait for the daemon to RELEASE the VT, not just receive the request: the wizard
-# draws on that console a moment later.
+# draws on that console a moment later. Skipping this is what used to leave the
+# splash sitting under the wizard's form.
 /usr/bin/plymouth --wait >/dev/null 2>&1 || true
 rm -f /run/plymouth/started
 exit 0

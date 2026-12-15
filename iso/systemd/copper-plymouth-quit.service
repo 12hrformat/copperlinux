@@ -1,11 +1,11 @@
 # Copper Linux — hand the boot splash back to the console.
 # After the splash and before anything that draws on tty1 for real: wizard,
-# shell, clear. The helper waits for the full animation duration itself.
-# ExecStart is a helper, not `plymouth --quit`: quitting when the network came up
-# cut the 150-frame animation at frame 20. The helper reads frame_count and the
-# refresh rate from the theme, waits against copper-splash-show's stamp, then
-# quits and waits for the daemon to release the VT -- so the wizard draws after the
-# last frame, not over the middle.
+# shell, clear. The helper holds the animation only for a short grace, so boot
+# never waits out all 300 frames.
+# ExecStart is a helper, not `plymouth --quit`: a bare quit used to race the VT
+# handover and left the splash under the wizard's form. The helper waits against
+# copper-splash-show's stamp, then quits and waits for the daemon to release the
+# VT -- so the wizard draws on a free console, not over the splash.
 # The clear helper is NOT in Before=: it erases boot text ahead of sysinit, before
 # the splash is even up, and adding that edge closes an unbootable cycle.
 # Without this unit plymouthd would run until shutdown, hiding the wizard's tty.

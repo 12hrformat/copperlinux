@@ -130,13 +130,25 @@ else
     fail=1
 fi
 
-# The wait length must come from the theme, not from a copied 6 or 7.
-if grep -q 'frame_count' "$QUIT" && grep -q 'SetRefreshRate' "$QUIT"; then
-    echo "ok   the quit helper reads the animation length out of the theme"
+# Boot must not be gated on the whole animation: the quit helper holds a short
+# bounded grace, not the theme's frame_count. It must still quit after waiting,
+# and the grace must stay well below a full play-through.
+if grep -q 'SPLASH_WAIT' "$QUIT" && ! grep -q 'frame_count' "$QUIT"; then
+    echo "ok   the quit helper caps the splash instead of waiting out every frame"
 else
-    echo "FAIL the quit helper does not read frame_count/SetRefreshRate"
+    echo "FAIL the quit helper still waits out the whole animation"
     fail=1
 fi
+grace=$(sed -n 's/^SPLASH_WAIT=.*:-\([0-9][0-9]*\).*/\1/p' "$QUIT" | head -n 1)
+case "$grace" in
+    ''|*[!0-9]*) echo "FAIL the quit helper has no numeric splash grace"; fail=1 ;;
+    *) if [ "$grace" -le 10 ]; then
+           echo "ok   the splash grace is ${grace}s, not a full play-through"
+       else
+           echo "FAIL the splash grace (${grace}s) still holds boot too long"
+           fail=1
+       fi ;;
+esac
 quit_line=$(grep -n -- '/usr/bin/plymouth --quit' "$QUIT" 2>/dev/null | head -n 1 | cut -d: -f1)
 sleep_line=$(grep -n '^[[:space:]]*sleep 1' "$QUIT" 2>/dev/null | head -n 1 | cut -d: -f1)
 if [ -n "$quit_line" ] && [ -n "$sleep_line" ] && [ "$sleep_line" -lt "$quit_line" ]; then
@@ -153,8 +165,7 @@ if [ -r "$THEME" ]; then
     ondisk=$(ls "$REPO"/iso/plymouth/copper/frames/*.png 2>/dev/null | wc -l | tr -d ' ')
     if [ -n "$frames" ] && [ -n "$rate" ] && [ "$rate" -gt 0 ] \
        && [ "$ondisk" -ge "$frames" ]; then
-        secs=$(( (frames + rate - 1) / rate ))
-        echo "ok   theme declares $frames frames at $rate fps (${secs}s wait), $ondisk on disk"
+        echo "ok   theme declares $frames frames at $rate fps, $ondisk on disk"
     else
         echo "FAIL theme frame_count/rate do not match the frames on disk" \
              "(frames=${frames:-?} rate=${rate:-?} ondisk=${ondisk:-?})"
