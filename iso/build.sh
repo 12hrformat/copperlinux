@@ -309,6 +309,24 @@ require_kernel_config() {
     exit 1
   fi
 
+  # iwd (the Wi-Fi backend) uses the kernel crypto userspace API (af_alg) for
+  # SAE/WPA2/EAP primitives. Without these, iwd exits at startup with
+  # "No HMAC/SHA256/AES/... support found" and Wi-Fi is dead. They must survive
+  # olddefconfig as built-ins on this module-free image.
+  for sym in CRYPTO_USER_API CRYPTO_USER_API_HASH CRYPTO_USER_API_SKCIPHER \
+      CRYPTO_USER_API_AEAD KEY_DH_OPERATIONS \
+      CRYPTO_ECB CRYPTO_CBC CRYPTO_CTR CRYPTO_CCM CRYPTO_GCM \
+      CRYPTO_MD5 CRYPTO_SHA1 CRYPTO_SHA256 CRYPTO_SHA512 \
+      CRYPTO_AES CRYPTO_DES CRYPTO_CMAC CRYPTO_HMAC ; do
+    grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
+  done
+  if [ -n "$missing" ]; then
+    echo "kernel: crypto needed by iwd did not survive olddefconfig:$missing" >&2
+    echo "        iwd uses the kernel af_alg crypto userspace API; without these" >&2
+    echo "        it exits at startup and Wi-Fi cannot work." >&2
+    exit 1
+  fi
+
   # The disk controllers, asserted for the same reason the display drivers are:
   # a symbol whose dependencies are unmet is dropped by olddefconfig without a
   # word, and a kernel with no driver for the machine's disk boots to a shell
@@ -429,7 +447,14 @@ build_kernel() {
       --enable SND_INTEL_DSP_CONFIG --enable SND_HDA_INTEL_HDMI_SILENT_STREAM \
       --enable SND_ENS1370 --enable SND_ENS1371 --enable SND_AC97_CODEC \
       --enable SND_USB_AUDIO --enable SND_USB_AUDIO_MIDI_V2 \
-      --enable SND_VIRTIO
+      --enable SND_VIRTIO \
+      --enable CRYPTO_USER_API --enable CRYPTO_USER_API_HASH --enable CRYPTO_USER_API_SKCIPHER \
+      --enable CRYPTO_USER_API_AEAD --enable KEY_DH_OPERATIONS \
+      --enable CRYPTO_ECB --enable CRYPTO_CBC --enable CRYPTO_CTR --enable CRYPTO_CCM --enable CRYPTO_GCM \
+      --enable CRYPTO_MD5 --enable CRYPTO_SHA1 --enable CRYPTO_SHA256 --enable CRYPTO_SHA512 \
+      --enable CRYPTO_AES --enable CRYPTO_DES --enable CRYPTO_CMAC --enable CRYPTO_HMAC \
+      --enable CRYPTO_AES_NI_INTEL --enable CRYPTO_SHA1_SSSE3 --enable CRYPTO_SHA256_SSSE3 \
+      --enable CRYPTO_SHA512_SSSE3
     local wireless_sym
     for wireless_sym in \
         WLAN RFKILL CFG80211 CFG80211_WEXT MAC80211 MMC \

@@ -161,6 +161,23 @@ has "$BUILD" 'usr/lib/firmware/regulatory.db' \
 has "$BUILD" 'no regulatory.db landed in either firmware root' \
     "the build fails when regulatory.db did not land"
 
+echo "iwd: the kernel exposes the crypto iwd needs (af_alg)"
+
+has "$BUILD" '--enable CRYPTO_USER_API_HASH --enable CRYPTO_USER_API_SKCIPHER' \
+    "the kernel config enables the af_alg hash/skcipher userspace API iwd needs"
+has "$BUILD" '--enable KEY_DH_OPERATIONS' \
+    "the kernel config enables DH operations iwd needs for SAE/EAP"
+has "$BUILD" '--enable CRYPTO_CMAC --enable CRYPTO_HMAC' \
+    "the kernel config enables CMAC/HMAC iwd needs"
+has "$BUILD" '--enable CRYPTO_AES' \
+    "the kernel config enables AES iwd needs"
+has "$BUILD" '--enable CRYPTO_SHA256' \
+    "the kernel config enables SHA256 iwd needs"
+has "$BUILD" 'CRYPTO_USER_API_HASH CRYPTO_USER_API_SKCIPHER' \
+    "the kernel olddefconfig guard asserts iwd crypto survives"
+has "$BUILD" 'kernel: crypto needed by iwd did not survive olddefconfig' \
+    "the build fails loudly if iwd crypto is dropped"
+
 root=
 if [ $# -gt 0 ]; then
     if [ "$1" != --root ] || [ $# -ne 2 ]; then
