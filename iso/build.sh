@@ -17,9 +17,9 @@
 # Stages: kernel | base | tools | copper | rootfs | gui | niri |
 #         plymouth | sudo | systemd | unified | initramfs | iso
 #
-# systemd is opt-in and deliberately NOT part of `all`: see build_systemd. A
-# normal build is the busysbox-init image the gates and the ISO expect; the
-# systemd stage is the migration, run on purpose.
+# The image is the unified one: systemd is PID 1 by default, copper-init ships
+# as the copper-init boot-menu fallback and as copper-console.service's session
+# helper. build_systemd stages the systemd payload; build_unified packages both.
 #
 # Stages share iso/work/, so CI can run them one step at a time and each
 # step skips straight past whatever is already built.
@@ -902,7 +902,7 @@ build_copper() {
 # disk survives the server that made it and the next boot reuses a dead display.
   $CC $CFLAGS -std=c11 -o "$TGT/usr/bin/xprobe" \
      "$ROOT/x11/probe/xprobe.c"
-  ln -sf /usr/bin/copper-init "$TGT/sbin/init"   # our PID 1
+  ln -sf /usr/bin/copper-init "$TGT/sbin/init"   # the fallback init at this stage
 
   install -m 0755 "$ROOT/copper.sh" "$TGT/usr/bin/copper"
 
@@ -2472,12 +2472,12 @@ build_sudo() {
 }
 
 # ---------------------------------------------------------------
-# 6i. systemd as PID 1 -- the migration, opt-in
+# 6i. systemd payload and PID 1
 # ---------------------------------------------------------------
-# Opt-in only (`bash iso/build.sh systemd`): SYSTEMD-MIGRATION.md says a half swap is unbootable, and this
-# image has never been booted.
-# Swap /sbin/init, not the kernel command line, so /init still builds the overlay; keep copper-init as
-# copper-console.service and keep seatd rather than logind, so one change at a time.
+# The unified image's default init: build_unified runs this stage and leaves
+# /sbin/init pointing at systemd. copper-init stays for the fallback entry and
+# copper-console.service; seatd stays instead of logind, one change at a time.
+# Swap /sbin/init, not the kernel command line, so /init still builds the overlay.
 build_systemd() {
 # Unit files and their four helper scripts are this stage's inputs: a helper left out of sdin lets a
 # cached ISO ship the PREVIOUS helper under a matching stamp -- a stale artifact with a green light.
@@ -2496,7 +2496,7 @@ build_systemd() {
      && stamped_skip "$WORK/systemd.stamp" "${sdin[@]}"; then
     echo "systemd: already staged, skipping"; return
   fi
-  echo "==> systemd as PID 1 (migration, opt-in)"
+  echo "==> systemd payload and PID 1 (the unified image's default)"
   local DS="$DL/systemd" STAGE="$WORK/systemd-root" deb p ndeb
 
   # The gui/niri closures bring their own os-release with them; the
@@ -3088,18 +3088,21 @@ EOF
 }
 
 # ---------------------------------------------------------------
-# 6j. the unified image: systemd's payload, copper-init's default
+# 6j. the unified image: systemd is PID 1, copper-init is the fallback
 # ---------------------------------------------------------------
-# One ISO ships both inits; the "systemd init" menu entry or saved /etc/copper-init picks at boot. Keep the
-# payload and the /lib bridge (default_flavour would drop it), but point /sbin/init back at copper-init
+# One ISO ships both inits; systemd is the default and /sbin/init, and the
+# copper-init entry passes copper.init=busybox. Keep the payload and the /lib
+# bridge (default_flavour would drop it).
 build_unified() {
   build_systemd
 
-  # The default boot. /sbin/init is the path /init execs when the answer is
-  # busybox; the systemd branch execs /lib/systemd/systemd directly.
-  if [ "$(readlink "$TGT/sbin/init")" != "/usr/bin/copper-init" ]; then
-    ln -sf /usr/bin/copper-init "$TGT/sbin/init"
-    echo "  sbin/init: systemd -> copper-init (the unified image's default)"
+  # The default boot. /init execs /lib/systemd/systemd directly for systemd and
+  # /usr/bin/copper-init for the busybox answer; /sbin/init is the standard
+  # path for a boot without the initramfs, so it names systemd like any other
+  # systemd distro.
+  if [ "$(readlink "$TGT/sbin/init")" != "/lib/systemd/systemd" ]; then
+    ln -sf /lib/systemd/systemd "$TGT/sbin/init"
+    echo "  sbin/init: -> /lib/systemd/systemd (the unified image's default)"
   fi
   make_merged_usr_bridge "$TGT"
   # Every power name is the runtime wrapper on both inits, so this is the same
@@ -3110,17 +3113,18 @@ build_unified() {
   # ---- gates --------------------------------------------------------------
   # Both halves have to be present and reachable, or the menu entry is a
   # promise the image cannot keep.
-  if [ "$(readlink "$TGT/sbin/init")" != "/usr/bin/copper-init" ]; then
-    echo "unified: sbin/init does not point at copper-init (the default boot)" >&2
-    exit 1
-  fi
-  if [ ! -x "$TGT/usr/bin/copper-init" ]; then
-    echo "unified: /usr/bin/copper-init is missing; the default boot would fail" >&2
+  if [ "$(readlink "$TGT/sbin/init")" != "/lib/systemd/systemd" ]; then
+    echo "unified: sbin/init does not point at systemd (the default boot)" >&2
     exit 1
   fi
   if [ ! -x "$TGT/lib/systemd/systemd" ]; then
-    echo "unified: /lib/systemd/systemd is not reachable; the GRUB systemd" >&2
-    echo "         entry would fall back to copper-init (or fail)" >&2
+    echo "unified: /lib/systemd/systemd is not reachable; the default boot" >&2
+    echo "         would fail" >&2
+    exit 1
+  fi
+  if [ ! -x "$TGT/usr/bin/copper-init" ]; then
+    echo "unified: /usr/bin/copper-init is missing; the copper-init menu" >&2
+    echo "         entry and copper-console.service would fail" >&2
     exit 1
   fi
   if ! merged_usr_bridge "$TGT"; then
@@ -3141,6 +3145,11 @@ build_unified() {
       exit 1
     fi
   done
+  if [ "$(cat "$TGT/etc/copper-init" 2>/dev/null)" != systemd ]; then
+    echo "unified: /etc/copper-init does not say systemd; a boot that names" >&2
+    echo "         no init would start the fallback on a fresh image" >&2
+    exit 1
+  fi
   # The menu entry is the interface a user sees. Every provider renders it from
   # the shared entry list, so a missing switch here is a missing switch on the
   # disc whatever bootloader packaged it.
@@ -3149,7 +3158,11 @@ build_unified() {
     echo "         the image would carry systemd but offer no way to boot it" >&2
     exit 1
   fi
-  echo "  unified: copper-init is the default, systemd is the GRUB entry"
+  if ! grep -q 'copper\.init=busybox' "$ROOT/boot/entries"; then
+    echo "unified: the boot entry list has no copper-init fallback entry" >&2
+    exit 1
+  fi
+  echo "  unified: systemd is the default, copper-init is the fallback entry"
 }
 
 # ---------------------------------------------------------------
@@ -3194,7 +3207,7 @@ build_iso() {
   # gets a disc that mounts.
   printf 'copper live media\n' > "$TGT/boot/copper-media"
   # The unified tree carries the systemd payload under usr/lib/systemd with
-  # /sbin/init pointing at copper-init. The /lib bridge is what makes
+  # /sbin/init pointing at systemd. The /lib bridge is what makes
   # /lib/systemd/systemd reachable inside the merged root, and a stage that
   # ran again between build_unified and here (build_gui re-runs when
   # build_rootfs clobbers /etc/group) copies packages in through
@@ -3730,7 +3743,8 @@ full() {
 
 # Default chains normalise a cached systemd tree back to copper-init; `iso` deliberately does not (the
 # tree's own state says which flavour to package), while `systemd` does so build_copper's init assertion
-# and the swap itself both start from a known default tree.
+# and the swap itself both start from a known default tree. `unified` re-points /sbin/init at systemd
+# after the normalisation.
 case "$STAGE" in
   rootfs|gui|niri|plymouth|sudo|initramfs|copper|systemd|unified|all|"")
     default_flavour ;;
@@ -3750,9 +3764,10 @@ case "$STAGE" in
 # `bash iso/build.sh systemd` died at `line 638: CC: unbound variable`.
   systemd)    build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_copper; build_systemd ;;
   # One image, both inits. build_systemd stages the systemd payload and makes
-  # it PID 1; build_unified then takes the DEFAULT back to copper-init and
-  # keeps the bridge, so the disc boots busybox unless a boot entry asks for
-  # systemd. Everything the old systemd chain ran is still needed here.
+  # it PID 1 (and /sbin/init); build_unified keeps the bridge and verifies the
+  # copper-init fallback entry, so the disc boots systemd by default and
+  # copper.init=busybox still works. Everything the old systemd chain ran is
+  # still needed here.
   unified)    build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_copper; build_systemd; build_unified ;;
   initramfs)  build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_initramfs ;;
   iso)        build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_initramfs; build_iso ;;

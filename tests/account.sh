@@ -207,10 +207,10 @@ if grep -qx 'audio=pulseaudio' "$ROOT/etc/copper.conf" 2>/dev/null; then
 else
     bad "/etc/copper.conf does not record audio=pulseaudio"
 fi
-if [ "$(cat "$ROOT/etc/copper-init" 2>/dev/null)" = busybox ]; then
-    ok "/etc/copper-init records busybox (the default)"
+if [ "$(cat "$ROOT/etc/copper-init" 2>/dev/null)" = systemd ]; then
+    ok "/etc/copper-init records systemd (the default)"
 else
-    bad "/etc/copper-init does not record busybox"
+    bad "/etc/copper-init does not record systemd"
 fi
 if [ "$(cat "$ROOT/etc/copper-desktop" 2>/dev/null)" = xfce ]; then
     ok "/etc/copper-desktop records xfce (the default)"

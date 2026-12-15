@@ -10,10 +10,12 @@
 #   splash / plymouth.*  the Copper animation; nosplash turns it off
 #   quiet loglevel=3     the screen belongs to the animation, then systemd
 #   systemd.show_status=1  without it the splash suppresses the [ OK ] lines
-# The systemd entry adds copper.init=systemd; no switch on default leaves the
-# wizard's saved /etc/copper-init to decide.
+# systemd is the default init: the wizard saves it to /etc/copper-init, and the
+# default entry names no init so that saved answer decides. The copper-init
+# entry passes copper.init=busybox for a machine that needs the fallback.
 default|Copper Linux|splash plymouth.ignore-udev plymouth.ignore-serial-consoles quiet loglevel=3 systemd.show_status=1 console=ttyS0,115200 console=tty0
 systemd|Copper Linux (systemd init)|splash plymouth.ignore-udev plymouth.ignore-serial-consoles quiet loglevel=3 systemd.show_status=1 copper.init=systemd console=ttyS0,115200 console=tty0
+copper-init|Copper Linux (copper-init, fallback)|splash plymouth.ignore-udev plymouth.ignore-serial-consoles quiet loglevel=3 copper.init=busybox console=ttyS0,115200 console=tty0
 verbose|Copper Linux (verbose)|console=ttyS0,115200 console=tty0 panic=10
 debug|Copper Linux (debug)|console=ttyS0,115200 console=tty0 ignore_loglevel loglevel=8 earlyprintk=serial,ttyS0,115200 panic=10
 initramfs-shell|Copper Linux (initramfs shell)|console=ttyS0,115200 console=tty0 rdinit=/bin/busybox sh

@@ -1,6 +1,7 @@
 #!/bin/busybox sh
 # copper live initramfs -- find the Copper medium, build a writable overlay
-# on top of the read-only ISO, then hand over to copper-init (our PID 1).
+# on top of the read-only ISO, then hand over to systemd (the default) or to
+# copper-init (the boot menu's fallback).
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
@@ -329,11 +330,10 @@ fi
     echo "upper=${UPPER_DEV:-ram}"
 } > /mnt/merged/var/lib/copper/live-boot
 
-# Which init runs as PID 1.
-
-# The kernel command line wins (the systemd entry passes copper.init=systemd);
-# with no word, /etc/copper-init is the wizard's saved answer, carried across by
-# the overlay. An image without systemd falls back to copper-init.
+# Which init runs as PID 1. systemd is the default; the kernel command line
+# wins (the copper-init entry passes copper.init=busybox), then the wizard's
+# saved /etc/copper-init answer, then systemd. An image without systemd falls
+# back to copper-init below.
 # $cmdline was read at the top -- do NOT re-read /proc/cmdline with cat: there is
 # no cat here and its silent failure looks exactly like "no arguments". Unquoted
 # on purpose: the loop wants word splitting.
@@ -344,28 +344,30 @@ for arg in $cmdline; do
         copper.init=busybox) init_choice=busybox ;;
     esac
 done
-if [ -z "$init_choice" ]; then
-    init_choice=busybox
-    if [ -r /mnt/merged/etc/copper-init ]; then
-        saved=
-        read -r saved < /mnt/merged/etc/copper-init 2>/dev/null || :
-        [ "$saved" = systemd ] && init_choice=systemd
-    fi
+if [ -z "$init_choice" ] && [ -r /mnt/merged/etc/copper-init ]; then
+    saved=
+    read -r saved < /mnt/merged/etc/copper-init 2>/dev/null || :
+    case "$saved" in
+        systemd|busybox) init_choice=$saved ;;
+    esac
 fi
+[ -n "$init_choice" ] || init_choice=systemd
 
 # Name the missing file: switch_root on a root with no init gives one bare
 # "not found". Test the binary, not /sbin/init: its absolute symlink resolves
 # against the initramfs root before chroot, where /usr/bin does not exist.
+# /sbin/init points at systemd on the unified image, so the busybox branch
+# names copper-init's binary instead of trusting the link.
 [ -x /mnt/merged/usr/bin/copper-init ] \
     || rescue "no copper-init in the merged root (it did not get built into the ISO)"
 
 if [ "$init_choice" = systemd ]; then
     if [ -x /mnt/merged/lib/systemd/systemd ]; then
-        say "handing over to systemd (copper.init=systemd)"
+        say "handing over to systemd"
         exec /bin/busybox switch_root /mnt/merged /lib/systemd/systemd
     fi
     notice "systemd was asked for but is not in this image; using copper-init"
 fi
 
 say "handing over to copper-init"
-exec /bin/busybox switch_root /mnt/merged /sbin/init
+exec /bin/busybox switch_root /mnt/merged /usr/bin/copper-init

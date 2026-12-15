@@ -70,9 +70,15 @@ EOF
 chmod +x "$ROOT/bin/mkfs.ext4"
 
 # Stub blkid distinguishes "has a filesystem" from "is Copper's": case 9 needs
-# a disk that answers yes to one and no to the other.
+# a disk that answers yes to one and no to the other. A probe that fails (exit
+# 1) stands in for an unreadable disk or a broken blkid; the wizard must treat
+# that as "unknown", never as "blank".
 cat > "$ROOT/bin/blkid" <<EOF
 #!/bin/sh
+if [ -f "$ROOT/blkid-fails" ]; then
+    echo "blkid: cannot open \$1" >&2
+    exit 1
+fi
 if [ -f "$ROOT/is-copper" ] && grep -qx "\$1" "$ROOT/is-copper"; then
     echo "\$1: LABEL=\"COPPER\" UUID=1234-5678 TYPE=ext4"
 elif [ -f "$ROOT/has-fs" ] && grep -qx "\$1" "$ROOT/has-fs"; then
@@ -470,6 +476,69 @@ else
 fi
 rm -rf "$ROOT/sys/block/xvda" "$ROOT/sys/block/pmem0" \
        "$ROOT/sys/block/dasda" "$ROOT/sys/block/zram0"
+
+# 12b. eMMC exposes mmcblk0boot0/mmcblk0rpmb as whole devices. Neither is
+# storage: boot0 holds the bootloader area and rpmb is replay-protected.
+# Formatting either can leave the board unbootable, so with only the real
+# blank sdy left the wizard must take sdy and never name the hardware areas.
+mkdir -p "$ROOT/sys/block/mmcblk0boot0" "$ROOT/sys/block/mmcblk0rpmb"
+echo 1048576 > "$ROOT/sys/block/mmcblk0boot0/size"
+echo 524288  > "$ROOT/sys/block/mmcblk0rpmb/size"
+run_wizard "Press Enter to continue|"
+if printf '%s' "$out" | grep -q 'mmcblk0boot0\|mmcblk0rpmb'; then
+    bad "an eMMC hardware partition was offered as a disk to erase"
+    show
+else
+    ok "eMMC boot and rpmb hardware partitions were never offered"
+fi
+if grep -q -- '-q -F -L COPPER /dev/sdy' "$ROOT/calls/mkfs"; then
+    ok "with only the hardware partitions hidden, the real spare was still taken"
+else
+    bad "the eMMC hardware partitions made the wizard skip the real spare"
+    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
+fi
+if printf '%s' "$out" | grep -q 'Disk to keep files on'; then
+    bad "the eMMC hardware partitions forced a pointless disk list"
+    show
+else
+    ok "no disk list from devices that are not storage"
+fi
+rm -rf "$ROOT/sys/block/mmcblk0boot0" "$ROOT/sys/block/mmcblk0rpmb"
+
+# 12c. the real eMMC/SD whole disk is still a candidate: mmcblk<digits> is
+# storage, and the hardware-partition guard must not reject it too.
+mv "$ROOT/sys/block/sdy" "$ROOT/sdy.off"
+mkdir -p "$ROOT/sys/block/mmcblk0"
+echo 20971520 > "$ROOT/sys/block/mmcblk0/size"
+run_wizard "Press Enter to continue|"
+if grep -q -- '-q -F -L COPPER /dev/mmcblk0' "$ROOT/calls/mkfs"; then
+    ok "a real eMMC whole disk was offered and formatted"
+else
+    bad "the eMMC guard also rejected the real eMMC disk"
+    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
+    show
+fi
+rm -rf "$ROOT/sys/block/mmcblk0"
+mv "$ROOT/sdy.off" "$ROOT/sys/block/sdy"
+
+# 12d. a filesystem probe that fails is not an empty disk. An unreadable disk
+# or a broken blkid once read as "no filesystem" and the single-disk path
+# formatted it without a question. Unknown must go to the ERASE list.
+: > "$ROOT/blkid-fails"
+run_wizard "Disk to keep files on|" \
+           "Press Enter to continue|"
+if printf '%s' "$out" | grep -q 'Disk to keep files on'; then
+    ok "a disk whose filesystem probe failed was listed, not taken"
+else
+    bad "a failed filesystem probe was read as an empty disk"
+    show
+fi
+if [ -s "$ROOT/calls/mkfs" ]; then
+    bad "a disk was formatted after its filesystem probe failed: $(cat "$ROOT/calls/mkfs")"
+else
+    ok "nothing was formatted when the filesystem probe failed"
+fi
+rm -f "$ROOT/blkid-fails"
 
 # 13. the answers must be carried into the disk's upper/ directory, which is the
 # overlay upperdir /init points at on the next boot. The disk root is never read

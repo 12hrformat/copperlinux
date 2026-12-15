@@ -65,9 +65,9 @@ has iso/network/copper-wifi 'iwctl' \
     "the first-boot Wi-Fi menu also offers iwctl"
 has iso/systemd/copper-firstboot.service 'After=copper-seatd.service copper-network.service iwd.service NetworkManager.service' \
     "the systemd first-boot wizard waits for iwd and NetworkManager"
-# The default init has no service manager: if copper-init does not start the
-# bus and both daemons itself, the Wi-Fi page in the wizard runs nmcli against
-# nothing and reports no adapter on every fresh boot.
+# The copper-init fallback has no service manager: if copper-init does not
+# start the bus and both daemons itself, the Wi-Fi page in the wizard runs
+# nmcli against nothing and reports no adapter on every fallback boot.
 has iso/src-init/copper-init.c 'start_system_bus();' \
     "the busybox init brings up the system bus before the wizard"
 has iso/src-init/copper-init.c 'start_wifi_services();' \
@@ -76,10 +76,10 @@ has iso/src-init/copper-init.c '"/usr/sbin/NetworkManager"' \
     "the busybox init finds NetworkManager at the path the package installs"
 has iso/src-init/copper-init.c '"/usr/sbin/iwd"' \
     "the busybox init finds iwd at the path the package installs"
-if [ "$(cat "$REPO/iso/rootfs-overlay/etc/copper-init" 2>/dev/null)" = busybox ]; then
-    ok "/etc/copper-init defaults to busybox"
+if [ "$(cat "$REPO/iso/rootfs-overlay/etc/copper-init" 2>/dev/null)" = systemd ]; then
+    ok "/etc/copper-init defaults to systemd"
 else
-    bad "/etc/copper-init does not say busybox"
+    bad "/etc/copper-init does not say systemd"
 fi
 
 echo
@@ -87,9 +87,13 @@ echo "config: the shared boot list is the init switch"
 has iso/boot/entries 'Copper Linux (systemd init)' \
     "the boot list offers a systemd-init entry"
 hasre iso/boot/entries 'copper\.init=systemd' \
-    "the systemd entry passes copper.init=systemd"
-# The default entry must name no init: that leaves /etc/copper-init in charge.
-# Read by id, not line number; providers may add header lines.
+    "the boot entry list passes copper.init=systemd"
+has iso/boot/entries 'Copper Linux (copper-init, fallback)' \
+    "the boot list offers the copper-init fallback"
+hasre iso/boot/entries 'copper\.init=busybox' \
+    "the fallback entry passes copper.init=busybox"
+# The default entry names no init: the wizard's saved /etc/copper-init decides,
+# and a fresh image saves systemd. Read by id, not line number.
 if grep '^default|' "$REPO/iso/boot/entries" | grep -qE 'copper\.init='; then
     bad "the default boot entry names an init (it must leave the choice to /etc/copper-init)"
 else
@@ -115,7 +119,8 @@ has iso/live/init 'copper.init=systemd' "/init reads copper.init=systemd"
 has iso/live/init 'copper.init=busybox' "/init reads copper.init=busybox"
 has iso/live/init '/etc/copper-init' "/init falls back to the wizard's saved init"
 has iso/live/init '/lib/systemd/systemd' "/init execs systemd at the merged-usr path"
-has iso/live/init 'switch_root /mnt/merged /sbin/init' "/init execs /sbin/init for the default"
+has iso/live/init 'switch_root /mnt/merged /usr/bin/copper-init' \
+    "/init execs copper-init directly for the fallback"
 # The initramfs has no cat/grep/sed: a bare external command fails under
 # 2>/dev/null, making the cmdline look empty. Use the read builtin.
 has iso/live/init 'read -r cmdline < /proc/cmdline' \
@@ -131,7 +136,7 @@ echo "config: the wizard asks about the person, not the plumbing"
 for q in 'Which desktop, xfce, niri or hyprland?' 'Desktop [xfce]:' \
          'Which shell, bash or zsh?' 'Shell [bash]:' \
          'Which audio, pulseaudio or pipewire?' 'Audio [pulseaudio]:' \
-         'Which init, busybox or systemd?' 'Init [busybox]:'; do
+         'Which init, systemd or busybox?' 'Init [systemd]:'; do
     hasnt iso/firstboot/copper-firstboot.c "$q" \
         "the wizard no longer asks: $q"
 done
@@ -139,8 +144,8 @@ has iso/firstboot/copper-firstboot.c 'const char *shell_word = "bash";' \
     "the default shell is bash"
 has iso/firstboot/copper-firstboot.c 'const char *audio_word = "pulseaudio";' \
     "the default audio server is PulseAudio"
-has iso/firstboot/copper-firstboot.c 'const char *init_word = "busybox";' \
-    "the default init is copper-init"
+has iso/firstboot/copper-firstboot.c 'const char *init_word = "systemd";' \
+    "the default init is systemd"
 has iso/firstboot/copper-firstboot.c 'fprintf(d, "xfce\n");' \
     "the default desktop marker is xfce"
 has iso/firstboot/copper-firstboot.c 'fprintf(c, "shell=%s\n", shell_word)' \
@@ -318,9 +323,11 @@ has iso/build.sh 'chmod 0755 "$TGT/usr/bin/copper-audio"' \
 hasre iso/build.sh 'usr/bin/zsh usr/bin/pipewire usr/bin/pipewire-pulse' \
     "the gui stage asserts the audio and shell binaries in the tree"
 hasre iso/build.sh '^build_unified' "the unified stage exists"
-has iso/build.sh 'copper.init=systemd' "the unified stage requires the GRUB systemd entry"
-has iso/build.sh 'sbin/init: systemd -> copper-init' \
-    "the unified stage takes the default back to copper-init"
+has iso/build.sh 'copper.init=systemd' "the unified stage requires the systemd entry"
+has iso/build.sh 'sbin/init: -> /lib/systemd/systemd' \
+    "the unified stage points sbin/init at systemd"
+has iso/build.sh 'copper\.init=busybox' \
+    "the unified stage requires the copper-init fallback entry"
 has iso/build.sh 'make_merged_usr_bridge "$TGT"' \
     "the unified stage keeps the systemd payload reachable"
 hasre iso/build.sh '^  unified\)' "the unified stage is dispatachable"
@@ -421,8 +428,10 @@ has tests/boot-gate.sh 'mkfs.ext4 -F -q -L COPPER' \
     "the USB boot gate prepares a labeled persistence disk"
 has tests/boot-gate.sh 'the initramfs found and mounted the secondary USB persistence disk' \
     "the USB boot gate requires persistence discovery before handover"
-has tests/boot-gate.sh 'copper: handing over to copper-init' \
-    "the USB boot gate requires the normal Copper init handover"
+has tests/boot-gate.sh 'copper: handing over to systemd' \
+    "the USB boot gate requires the systemd default handover"
+has tests/boot-gate.sh 'copper.init=busybox' \
+    "the serial boot gate exercises the copper-init fallback"
 has iso/live/init '/bin/busybox mdev -s' \
     "live-media discovery populates device nodes before scanning"
 has iso/live/init 'while [ "$attempt" -le 30 ]' \

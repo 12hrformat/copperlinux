@@ -68,7 +68,7 @@ mode=${mode:-$name_mode}
 sync
 
 # ---- systemd or busybox? ----------------------------------------------------
-# Both inits ship in one image and /sbin/init points at copper-init, so ask the
+# Both inits ship in one image and either can be PID 1, so ask the
 # running system: /proc/1/comm is the kernel's own name for PID 1 ("systemd" or
 # "copper-init"), read with the shell's `read`. /run/systemd/system can be baked
 # into the tree and readlink /sbin/init says nothing about what is running.

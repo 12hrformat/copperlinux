@@ -1,6 +1,7 @@
 /*
  * copper-firstboot — first-boot personalization, in the spirit of the OOBE
- * on real distros / Windows. copper-init runs this once (until the marker
+ * on real distros / Windows. The first-boot service (or copper-init in the
+ * fallback boot) runs this once (until the marker
  * /etc/copper-firstboot.done exists).
  *
  * Draws the boot animation, then a centred table of every question, then
@@ -769,8 +770,20 @@ static int is_disk_name(const char *n) {
         "sd", "hd", "vd", "xvd", "nvme", "mmcblk", "pmem", "ubd", "dasd"
     };
     for (size_t i = 0; i < sizeof classes / sizeof classes[0]; i++) {
-        if (strncmp(n, classes[i], strlen(classes[i])) == 0)
-            return 1;
+        size_t len = strlen(classes[i]);
+        if (strncmp(n, classes[i], len) != 0) continue;
+        const char *rest = n + len;
+        if (!*rest) return 0;
+/* eMMC exposes its hardware partitions as whole devices too: mmcblk0boot0
+   holds the bootloader area and mmcblk0rpmb is the replay-protected region.
+   Formatting either can leave the board unbootable, and neither is storage a
+   person hands to Copper. A real eMMC/SD disk is mmcblk<digits> only. */
+        if (strcmp(classes[i], "mmcblk") == 0) {
+            for (; *rest; rest++) {
+                if (!isdigit((unsigned char)*rest)) return 0;
+            }
+        }
+        return 1;
     }
     return 0;
 }
@@ -804,7 +817,10 @@ static int disk_has_partitions(const char *disk) {
     char dir[160];
     snprintf(dir, sizeof dir, "/sys/block/%s", disk);
     DIR *d = opendir(dir);
-    if (!d) return 0;
+/* A directory we cannot read is not proof the disk is blank: the silent
+   one-spare-disk path would format it. Treat unknown as "has a layout" and
+   send it to the explicit ERASE prompt. */
+    if (!d) return 1;
     int found = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -818,17 +834,27 @@ static int disk_has_partitions(const char *disk) {
 }
 
 /* blkid's exit status is a lie: decide from output, and search the same way
-   mkfs.ext4 is because the wizard's PATH is inherited. */
+   mkfs.ext4 is because the wizard's PATH is inherited. A probe that could not
+   run must not answer "no filesystem": the silent one-empty-disk path would
+   then format someone's data. Missing tool or a failed probe means unknown,
+   which takes the explicit ERASE path. */
 static int disk_has_fs(const char *disk) {
     char dev[PERSIST_NAME + 8];
     snprintf(dev, sizeof dev, "/dev/%s", disk);
     char out[256];
-    run_capture(out, sizeof out,
+    int rc = run_capture(out, sizeof out,
                 "if command -v blkid >/dev/null 2>&1; then blkid %s; "
                 "elif [ -x /sbin/blkid ]; then /sbin/blkid %s; "
                 "elif [ -x /usr/sbin/blkid ]; then /usr/sbin/blkid %s; "
                 "elif [ -x /bin/busybox ]; then /bin/busybox blkid %s; "
+                "else echo 'no blkid in this image'; exit 127; "
                 "fi", dev, dev, dev, dev);
+    if (strstr(out, "no blkid in this image")) return 1;
+/* pclose() hands back a wait status; blkid exits 2 when the device carries no
+   signature, which is a trustworthy "blank". Anything else is a probe that
+   failed or did not run. */
+    int st = rc == -1 ? -1 : (rc >> 8) & 0xff;
+    if (st != 0 && st != 2) return 1;
     return strstr(out, "TYPE=") != NULL || strstr(out, "UUID=") != NULL;
 }
 
@@ -1182,7 +1208,9 @@ int main(void) {
     const char *shell_word = "bash";
     const char *shell_path = "/usr/bin/bash";
     const char *audio_word = "pulseaudio";
-    const char *init_word = "busybox";
+/* The unified image boots systemd by default; copper-init remains the entry
+   on the boot menu, so the saved answer is systemd unless someone changed it. */
+    const char *init_word = "systemd";
 
     if (!ui_fancy) printf("\nSetting things up...\n");
 

@@ -55,6 +55,11 @@ if grep '^default|' "$ENTRIES" | grep -q 'copper\.init='; then
 else
     ok "the default entry leaves init to /etc/copper-init"
 fi
+if grep '^copper-init|' "$ENTRIES" | grep -q 'copper\.init=busybox'; then
+    ok "the copper-init entry selects the fallback"
+else
+    bad "the copper-init entry selects the fallback"
+fi
 for sw in splash plymouth.ignore-udev plymouth.ignore-serial-consoles \
           quiet loglevel=3 systemd.show_status=1 console=ttyS0,115200 \
           console=tty0; do
@@ -88,6 +93,7 @@ else
 fi
 if [ -f "$MENU" ]; then
     for title in "Copper Linux" "Copper Linux (systemd init)" \
+                 "Copper Linux (copper-init, fallback)" \
                  "Copper Linux (verbose)" "Copper Linux (debug)" \
                  "Copper Linux (initramfs shell)"; do
         if grep -qF "menuentry \"$title\"" "$MENU"; then

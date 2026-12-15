@@ -3,8 +3,9 @@
 # Every other gate is structural or stubbed, so all can be green while the disc
 # does not start: GRUB, kernel, initramfs, medium discovery, overlay and PID 1
 # only exist together on the ISO.
-# grub asserts the initramfs handover and the network; --serial proves the wizard
-# gets a console; --systemd proves /init execs systemd and its units start.
+# grub asserts the default (systemd) handover and the network; --serial forces
+# copper.init=busybox and proves the fallback wizard gets a console; --systemd
+# proves /init execs systemd and its units start.
 # Uses KVM when usable, TCG otherwise; BOOT_TIMEOUT covers slow emulation.
 #
 #   tests/boot-gate.sh iso/out/copper.iso
@@ -32,7 +33,8 @@ boot-gate.sh -- boot a Copper ISO in QEMU and check it comes up
   --grub        boot through the disc's own GRUB (default)
   --usb         boot the ISO from an emulated xHCI USB mass-storage device
   --scsi        boot with persistence on an emulated LSI SAS SCSI disk
-  --serial      boot kernel+initrd directly with ttyS0 as the console
+  --serial      boot kernel+initrd directly with ttyS0 as the console and
+                copper.init=busybox, so the copper-init fallback runs
   --systemd     boot kernel+initrd directly, asking for the systemd init
                 (copper.init=systemd), and watch it reach the Copper units
   --timeout=N   seconds to wait for a milestone (default 300, BOOT_TIMEOUT)
@@ -197,9 +199,10 @@ grub)
 # The skip lines only shorten the wait and are still reported as failures.
     start_qemu -cdrom "$ISO" -boot d -nic user,model=e1000
 
-# The handover is stricter than any prompt: /init must find the medium.
-    wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
-    report "$rc" "GRUB, the kernel, the initramfs and the overlay reached PID 1"
+# The handover is stricter than any prompt: /init must find the medium and the
+# default entry must reach systemd.
+    wait_for 'copper: handing over to systemd' "the initramfs handover"; rc=$?
+    report "$rc" "GRUB, the kernel, the initramfs and the overlay reached systemd"
     [ "$rc" -eq 0 ] || failed=1
 
 # Without the handover, waiting another deadline only delays the report.
@@ -210,10 +213,10 @@ grub)
 # just end the wait quickly. The prefix varies: busybox logs "copper:", while
 # systemd's DHCP and lease units log as copper-dhcp:/copper-net:.
         if [ "$rc" -eq 0 ] && grep -qE 'copper(-[a-z]+)?: .*is up, asking DHCP' "$LOG"; then
-            note_ok "copper-init brought the emulated NIC up and said so on the serial port"
+            note_ok "the boot's network setup brought the emulated NIC up and said so on the serial port"
         else
-            [ "$rc" -eq 0 ] && say "copper-init reported no usable network interface"
-            note_bad "copper-init brought the emulated NIC up and said so on the serial port"
+            [ "$rc" -eq 0 ] && say "the boot reported no usable network interface"
+            note_bad "the boot's network setup brought the emulated NIC up and said so on the serial port"
             failed=1
         fi
     fi
@@ -261,8 +264,8 @@ usb)
     [ "$rc" -eq 0 ] || failed=1
 
 # The handover is stricter than any prompt: /init must find the medium.
-    wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
-    report "$rc" "xHCI USB storage, the initramfs and overlay reached PID 1"
+    wait_for 'copper: handing over to systemd' "the initramfs handover"; rc=$?
+    report "$rc" "xHCI USB storage, the initramfs and overlay reached systemd"
     [ "$rc" -eq 0 ] || failed=1
     ;;
 scsi)
@@ -304,8 +307,8 @@ scsi)
     [ "$rc" -eq 4 ] && DUMP_BEFORE_WIZARD=1
     report "$rc" "the mptsas SAS1068 controller exposed the persistence disk"
     [ "$rc" -eq 0 ] || failed=1
-    wait_for 'copper: handing over to copper-init' "the initramfs handover"; rc=$?
-    report "$rc" "SCSI persistence, the initramfs and overlay reached PID 1"
+    wait_for 'copper: handing over to systemd' "the initramfs handover"; rc=$?
+    report "$rc" "SCSI persistence, the initramfs and overlay reached systemd"
     [ "$rc" -eq 0 ] || failed=1
     ;;
 serial)
@@ -322,13 +325,15 @@ serial)
         exit 1
     }
 
-# ttyS0 is the only console; nosplash keeps Plymouth off the serial log.
+# ttyS0 is the only console; nosplash keeps Plymouth off the serial log. The
+# wizard draws on the console, so this run asks for the copper-init fallback
+# explicitly; the default now hands over to systemd, whose units pin tty1.
     start_qemu -kernel "$WORK/vmlinuz" -initrd "$WORK/initrd.img" \
-        -append 'console=ttyS0,115200 rdinit=/init nosplash' \
+        -append 'console=ttyS0,115200 rdinit=/init nosplash copper.init=busybox' \
         -cdrom "$ISO" -nic user,model=e1000
 
     wait_for 'Welcome to Copper Linux' "the first-boot wizard"; rc=$?
-    report "$rc" "the wizard started on a terminal (kernel, /init, overlay, console)"
+    report "$rc" "the copper-init fallback started the wizard on a terminal"
     [ "$rc" -eq 0 ] || failed=1
     ;;
 systemd)
@@ -352,7 +357,7 @@ systemd)
         -cdrom "$ISO" -nic user,model=e1000
 
 # Only the systemd branch prints this handover line.
-    wait_for 'handing over to systemd \(copper\.init=systemd\)' \
+    wait_for 'handing over to systemd' \
         "the initramfs handing over to systemd"; rc=$?
     report "$rc" "/init read copper.init=systemd and exec'd /lib/systemd/systemd"
     [ "$rc" -eq 0 ] || failed=1

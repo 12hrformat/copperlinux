@@ -7,7 +7,7 @@ iso/build.sh                the whole pipeline, stage by stage
 iso/live/init               live initramfs: find medium, overlay, hand off
 iso/boot/entries            shared boot entries (id | title | kernel args)
 iso/bootloaders/            pluggable bootloader providers (grub is default)
-iso/src-init/copper-init.c  our PID 1 (no systemd)
+iso/src-init/copper-init.c  the fallback PID 1 and the console session helper
 iso/firstboot/copper-firstboot.c   first-boot personalization wizard
 iso/rootfs-overlay/         default /etc for the rootfs
 iso/rootfs-overlay/usr/share/udhcpc/default.script   the DHCP lease script
@@ -25,10 +25,10 @@ A Copper ISO is a `grub-mkrescue` image. It boots like this:
    into the merged tree. The writable layer is a tmpfs unless a disk carrying
    the label `COPPER` is attached — that disk is claimed instead, and that is
    what makes a session survive a reboot.
-3. `copper-init` (our PID 1) mounts the basics, applies `/etc/hostname`,
-   brings the network up, runs the OOBE wizard once (marker:
-   `/etc/copper-firstboot.done`), then keeps a Bash login shell
-   alive on tty1.
+3. `/init` hands over to **systemd** (the default) or to `copper-init` via the
+   boot menu's fallback entry. systemd starts the Copper units: the network
+   setup, udev, the OOBE wizard once (marker: `/etc/copper-firstboot.done`),
+   and the Bash login shell on tty1.
 
 The overlay is why the session is writable even though the ISO is
 read-only. With no `COPPER` disk attached the upper layer is tmpfs
@@ -39,8 +39,9 @@ later boot.
 
 ## Getting online
 
-Nobody has logged in yet, but the machine should already be reachable, so
-`copper-init` sorts the network out before the wizard runs:
+Nobody has logged in yet, but the machine should already be reachable. Under
+systemd, `copper-network.service` runs `copper-dhcp`, which sorts the network
+out before the wizard runs (the copper-init fallback does the same work itself):
 
 - finds the first interface in `/sys/class/net` that isn't `lo`, waiting a
   couple of seconds for a cold one to turn up
@@ -89,7 +90,7 @@ wget https://example.com  # DNS and TLS together
 | tar                | 1.35     | ftp.gnu.org                                   |
 | gzip               | 1.13     | ftp.gnu.org                                   |
 | xz                 | 5.4.6    | tukaani-project/xz (GitHub releases)          |
-| copper-init        | —        | `iso/src-init/` (our PID 1)                   |
+| copper-init        | —        | `iso/src-init/` (fallback init, console helper) |
 | copper-firstboot   | —        | `iso/firstboot/` (OOBE wizard)                |
 
 Userland is static musl binaries. Kernel config is a curated subset of the
