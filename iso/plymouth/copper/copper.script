@@ -1,6 +1,6 @@
 # Copper Linux boot splash -- Plymouth's script plugin.
 #
-# The owner's animation is 150 frames of 1920x1080 PNG. Plymouth runs this file
+# The owner's animation is 300 frames of 3840x2160 PNG. Plymouth runs this file
 # through a small interpreter and calls refresh_callback once per tick; whatever
 # sprites exist are composited right after. So the whole theme is one sprite and
 # a frame counter.
@@ -12,9 +12,9 @@
 # assigning a new image to a variable drops the reference to the previous one,
 # and Plymouth frees a pixel buffer when its last reference goes.
 
-frame_count = 150;
-frame_width = 1920;
-frame_height = 1080;
+frame_count = 300;
+frame_width = 3840;
+frame_height = 2160;
 
 screen_width = Window.GetWidth ();
 screen_height = Window.GetHeight ();
@@ -63,8 +63,7 @@ fun refresh_callback ()
 
 Plymouth.SetRefreshFunction (refresh_callback);
 
-# 12 fps. Each tick decodes a full 1080p PNG, so the ceiling is the decoder, not
-# the display. At 24 fps the decoder was falling behind and dropping frames,
-# which read as a stutter on the splash. 12 fps halves the decode pressure and
-# still looks smooth for a boot animation.
+# 12 fps. Each tick decodes a full 4K PNG, so the ceiling is the decoder, not
+# the display. 12 fps keeps decode pressure manageable on live-boot hardware
+# while still looking smooth for a boot animation.
 Plymouth.SetRefreshRate (12);

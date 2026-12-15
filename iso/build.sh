@@ -2386,7 +2386,7 @@ CONF
            usr/share/plymouth/themes/copper/copper.plymouth \
            usr/share/plymouth/themes/copper/copper.script \
            usr/share/plymouth/themes/copper/frames/1.png \
-           usr/share/plymouth/themes/copper/frames/150.png \
+           usr/share/plymouth/themes/copper/frames/300.png \
            etc/plymouth/plymouthd.conf; do
     if [ ! -e "$TGT/$f" ]; then
       echo "plymouth: $f did not arrive from the packages" >&2
@@ -2513,14 +2513,16 @@ build_systemd() {
 
 # An empty dpkg status fetches systemd's full dependency closure without installing a distro;
 # --no-install-recommends keeps it to what systemd links. systemd-sysv is named explicitly because
-# power_links normally removes its links and this stage wants them back.
+# power_links normally removes its links and this stage wants them back. util-linux is named
+# explicitly because getty@.service execs /sbin/agetty (from util-linux); without it the
+# console login restarts forever and the machine has no prompt.
   local status="$WORK/systemd-status"
   : > "$status"
   apt-get \
     -o Dir::State::status="$status" \
     -o Dir::Cache::archives="$DS" \
     -o APT::Sandbox::User=root \
-    --download-only --no-install-recommends -y install systemd udev systemd-sysv
+    --download-only --no-install-recommends -y install systemd udev systemd-sysv util-linux
 
   rm -rf "$STAGE"; mkdir -p "$STAGE"
   for deb in "$DS"/*.deb; do
