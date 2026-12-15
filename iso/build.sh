@@ -2521,14 +2521,17 @@ build_systemd() {
 
 # An empty dpkg status fetches systemd's full dependency closure without installing a distro;
 # --no-install-recommends keeps it to what systemd links. systemd-sysv is named explicitly because
-# power_links normally removes its links and this stage wants them back.
+# power_links normally removes its links and this stage wants them back. util-linux is named too:
+# getty@.service execs /sbin/agetty, and the agetty binary is the only piece of util-linux the boot
+# needs. It used to arrive through an older cache's desktop closure, so a fresh tree had no getty
+# binary at all and the gate below caught it on the first clean build.
   local status="$WORK/systemd-status"
   : > "$status"
   apt-get \
     -o Dir::State::status="$status" \
     -o Dir::Cache::archives="$DS" \
     -o APT::Sandbox::User=root \
-    --download-only --no-install-recommends -y install systemd udev systemd-sysv
+    --download-only --no-install-recommends -y install systemd udev systemd-sysv util-linux
 
   rm -rf "$STAGE"; mkdir -p "$STAGE"
   for deb in "$DS"/*.deb; do
