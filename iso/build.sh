@@ -3497,9 +3497,7 @@ build_iso() {
                 var/lib/iwd var/lib/ead \
                 lib/firmware usr/lib/firmware \
                 lib/firmware/regulatory.db lib/firmware/regulatory.db.p7s \
-                usr/lib/firmware/regulatory.db \
-                usr/share/doc/linux-firmware \
-                usr/share/doc/wireless-regdb ; do
+                usr/lib/firmware/regulatory.db ; do
     if [ ! -e "$TGT/$wrelic" ]; then
       echo "iso: Wi-Fi support is incomplete; missing $wrelic" >&2
       exit 1
