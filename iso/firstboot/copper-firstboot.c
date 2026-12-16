@@ -1223,7 +1223,7 @@ int main(void) {
    conventional DRM/input fallback groups when no logind/udev ACL grants access.
    Missing supplementary groups are harmless. */
     const char *supp[] = {"wheel", "users", "audio", "video", "render", "input",
-                          "dialout", "cdrom", "_seatd", NULL};
+                          "dialout", "cdrom", "netdev", "_seatd", NULL};
     for (const char **g = supp; *g; g++) {
 /* Missing supplementary groups are harmless; quiet output avoids "bad record" noise. */
         run_quiet("/bin/busybox addgroup %s %s", user, *g);

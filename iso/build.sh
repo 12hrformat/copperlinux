@@ -2184,7 +2184,7 @@ build_niri() {
   # render/video/input are conventional DRM/input access groups. logind/udev ACLs
   # normally handle active-session access, but Copper may run without them;
   # having the groups present lets firstboot assign a safe fallback.
-  for _g in render video input; do
+  for _g in render video input netdev; do
     if ! grep -q "^$_g:" "$TGT/etc/group"; then
       local gid=999
       while grep -q ":$gid:" "$TGT/etc/group"; do gid=$((gid - 1)); done
@@ -2810,6 +2810,11 @@ EOF
       exit 1
     fi
   done
+  if ! grep -q '^netdev:[^:]*:[0-9][0-9]*:' "$TGT/etc/group"; then
+    echo "systemd: netdev is missing from /etc/group; iwd's D-Bus policy" >&2
+    echo "          would reject iwctl for the desktop user" >&2
+    exit 1
+  fi
   for d in etc/tmpfiles.d/99-copper.conf etc/sysctl.d/99-copper-ping.conf; do
     if [ ! -s "$TGT/$d" ]; then
       echo "systemd: $d is missing; runtime state or unprivileged ping would fail" >&2

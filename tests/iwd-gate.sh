@@ -10,6 +10,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 BUILD="$REPO/iso/build.sh"
 WIFI="$REPO/iso/network/copper-wifi"
 FIRSTBOOT="$REPO/iso/systemd/copper-firstboot.service"
+FIRSTBOOT_C="$REPO/iso/firstboot/copper-firstboot.c"
 LIVE_INIT="$REPO/iso/live/init"
 PASSWD="$REPO/iso/rootfs-overlay/etc/passwd"
 GROUP="$REPO/iso/rootfs-overlay/etc/group"
@@ -68,7 +69,7 @@ block_hasnt() { # block_hasnt <block> <exact-line> <description>
     fi
 }
 
-for f in "$BUILD" "$WIFI" "$FIRSTBOOT" "$LIVE_INIT" "$PASSWD" "$GROUP" "$SHADOW" "$TMPFILES"; do
+for f in "$BUILD" "$WIFI" "$FIRSTBOOT" "$FIRSTBOOT_C" "$LIVE_INIT" "$PASSWD" "$GROUP" "$SHADOW" "$TMPFILES"; do
     [ -f "$f" ] || { echo "  FAIL  $f is missing"; exit 1; }
 done
 
@@ -86,6 +87,11 @@ has "$BUILD" 'usr/share/dbus-1/system.d/iwd-dbus.conf' \
     "the ISO asserts iwd's D-Bus policy"
 
 echo "iwd: iwd does the radio work and NetworkManager does IP/DNS"
+
+line "$GROUP" 'netdev:x:110:' \
+    "the image defines the group required by iwd's D-Bus policy"
+has "$FIRSTBOOT_C" '"dialout", "cdrom", "netdev", "_seatd", NULL' \
+    "first boot grants the created desktop user iwd access through netdev"
 
 line "$BUILD" 'wifi.backend=iwd' \
     "NetworkManager uses iwd as its Wi-Fi backend"
