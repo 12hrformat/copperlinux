@@ -124,6 +124,30 @@ run_case "the answers are carried to the disk root, not the overlay upper" \
     int n = snprintf(upper, sizeof upper, "%s", mnt);' \
     "did not reach upper/etc|written to the disk root"
 
+# 6. accepting mmcblk<non-digits> puts mmcblk0boot0/mmcblk0rpmb in the list a
+# person can pick; erasing boot0 can leave the board unbootable.
+run_case "eMMC hardware partitions are offered as disks again" \
+    '        if (strcmp(classes[i], "mmcblk") == 0) {
+            for (; *rest; rest++) {
+                if (!isdigit((unsigned char)*rest)) return 0;
+            }
+        }' \
+    '        if (strcmp(classes[i], "mmcblk") == 0) {
+            for (; *rest; rest++) {
+                if (0) return 0;
+            }
+        }' \
+    "an eMMC hardware partition was offered as a disk to erase"
+
+# 7. treating a failed filesystem probe as a blank disk silently formats the
+# one spare disk instead of asking for ERASE.
+run_case "a failed filesystem probe is read as an empty disk" \
+    '    int st = rc == -1 ? -1 : (rc >> 8) & 0xff;
+    if (st != 0 && st != 2) return 1;' \
+    '    int st = rc == -1 ? -1 : (rc >> 8) & 0xff;
+    if (st != 0 && st != 2) return 0;' \
+    "a failed filesystem probe was read as an empty disk|formatted after its filesystem probe failed"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "persistence sabotage suite: the gate catches every planted defect"

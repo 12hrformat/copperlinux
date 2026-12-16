@@ -283,29 +283,15 @@ require_kernel_config() {
     exit 1
   fi
 
-  # This image has no modules: mainstream laptop and USB Wi-Fi drivers must
-  # survive olddefconfig as built-ins, along with cfg80211/mac80211 and RFKILL.
-  for sym in WLAN CFG80211 MAC80211 RFKILL RTW88 RTW89 MMC \
-      IWLWIFI IWLMVM IWLDVM \
-      ATH5K ATH9K ATH9K_HTC ATH10K ATH10K_PCI ATH10K_USB \
-      ATH11K ATH11K_PCI ATH12K \
-      BRCMFMAC BRCMSMAC B43 B43LEGACY \
-      RTL8XXXU RTLWIFI RTLWIFI_PCI RTLWIFI_USB RTL8180 RTL8187 RTL8188EE \
-      RTL8192CE RTL8192CU RTL8192DE RTL8192DU RTL8192EE RTL8192SE \
-      RTL8723AE RTL8723BE RTL8821AE \
-      RTW88_8822BE RTW88_8822BU RTW88_8822CE RTW88_8821CE \
-      RTW88_8821CU RTW88_8723DE RTW88_8723DU \
-      RTW89_8851BE RTW89_8852AE RTW89_8852BE RTW89_8852CE RTW89_8922AE \
-      MT76_CORE MT76_USB MT7601U \
-      MT7615E MT7915E MT7921E MT7921U MT7925E MT7925U MT7996E \
-      MWIFIEX MWIFIEX_PCIE MWIFIEX_USB \
-      ZD1211RW AR5523 CARL9170 RSI_91X RSI_USB ; do
+  # This image has no modules. Keep the wireless core built in and discover
+  # every wireless driver symbol from this kernel tree's Kconfig files. This
+  # avoids a stale chipset allowlist silently omitting newer PCI/USB adapters.
+  for sym in WLAN CFG80211 MAC80211 RFKILL; do
     grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
   done
   if [ -n "$missing" ]; then
     echo "kernel: wireless support did not survive olddefconfig:$missing" >&2
-    echo "        Wireless needs built-in cfg80211/mac80211 and device drivers;" >&2
-    echo "        this image has no modules to load later." >&2
+    echo "        Wireless needs built-in cfg80211/mac80211 and RFKILL." >&2
     exit 1
   fi
 
@@ -455,32 +441,21 @@ build_kernel() {
       --enable CRYPTO_AES --enable CRYPTO_DES --enable CRYPTO_CMAC --enable CRYPTO_HMAC \
       --enable CRYPTO_AES_NI_INTEL --enable CRYPTO_SHA1_SSSE3 --enable CRYPTO_SHA256_SSSE3 \
       --enable CRYPTO_SHA512_SSSE3
+    # Discover driver tristates from the pinned kernel itself. With MODULES
+    # disabled, eligible wireless drivers resolve to built-ins, and PCI/USB
+    # IDs are matched by the kernel at probe time without a chipset allowlist.
     local wireless_sym
-    for wireless_sym in \
-        WLAN RFKILL CFG80211 CFG80211_WEXT MAC80211 MMC \
-        WLAN_VENDOR_ATH WLAN_VENDOR_BROADCOM WLAN_VENDOR_INTEL \
-        WLAN_VENDOR_MARVELL WLAN_VENDOR_MEDIATEK WLAN_VENDOR_RALINK \
-        WLAN_VENDOR_REALTEK WLAN_VENDOR_RSI WLAN_VENDOR_ZYDAS \
-        IWLWIFI IWLMVM IWLDVM \
-        ATH5K ATH9K ATH9K_HTC ATH10K ATH10K_PCI ATH10K_USB ATH10K_SDIO \
-        ATH11K ATH11K_PCI ATH12K \
-        BRCMFMAC BRCMSMAC B43 B43LEGACY \
-        RTL8XXXU RTLWIFI RTLWIFI_PCI RTLWIFI_USB RTL8180 RTL8187 RTL8188EE \
-        RTL8192CE RTL8192CU RTL8192DE RTL8192DU RTL8192EE RTL8192SE \
-        RTL8723AE RTL8723BE RTL8821AE \
-        RTW88 RTW89 RTW88_CORE RTW88_PCI RTW88_USB RTW88_8822BE RTW88_8822BU \
-        RTW88_8822CE RTW88_8821CE RTW88_8821CU RTW88_8723DE RTW88_8723DU \
-        RTW89_CORE RTW89_PCI RTW89_8851BE RTW89_8852AE RTW89_8852BE \
-        RTW89_8852CE RTW89_8922AE \
-        MT76_CORE MT76_USB MT7601U MT76x0E MT76x0U MT76x2E MT76x2U \
-        MT7615E MT7915E MT7921E MT7921U MT7925E MT7925U MT7996E \
-        RT2X00_LIB RT2X00_LIB_PCI RT2X00_LIB_USB RT2400PCI RT2500PCI \
-        RT2500USB RT2800PCI RT2800USB RT61PCI RT73USB \
-        MWIFIEX MWIFIEX_PCIE MWIFIEX_SDIO MWIFIEX_USB \
-        ZD1211RW AR5523 CARL9170 P54_USB RSI_91X RSI_USB RSI_SDIO \
-        FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ FW_LOADER_COMPRESS_ZSTD; do
+    while IFS= read -r wireless_sym; do
       scripts/config --enable "$wireless_sym"
-    done
+    done < <(find "$KD/drivers/net/wireless" -type f -name 'Kconfig*' -print0 \
+      | xargs -0 awk '
+          /^[[:space:]]*config[[:space:]]+/ { symbol=$2 }
+          /^[[:space:]]*tristate([[:space:]]|$)/ && symbol != "" { print symbol }
+        ' | sort -u)
+    while IFS= read -r wireless_sym; do
+      scripts/config --enable "$wireless_sym"
+    done < <(awk '/^config[[:space:]]+WLAN_VENDOR_/ { print $2 }' \
+      "$KD/drivers/net/wireless/Kconfig" | sort -u)
     # vmxnet3 was renamed at some point around 6.12; asking for both names
     # costs nothing, since kconfig drops whichever one doesn't exist.
     #
@@ -1540,7 +1515,7 @@ build_gui() {
   set -- xserver-xorg-core xserver-xorg-input-evdev xkb-data x11-xkb-utils \
          dbus dbus-x11 xfce4 xfce4-terminal hicolor-icon-theme \
          network-manager wpasupplicant iwd iw dnsmasq-base nftables \
-         iputils-ping linux-firmware wireless-regdb \
+         iputils-ping curl rfkill linux-firmware wireless-regdb \
          adwaita-icon-theme dmz-cursor-theme librsvg2-common openssl ca-certificates e2fsprogs \
          libc-bin make nano bash ncurses-base \
          fonts-dejavu-core fonts-noto-core fonts-noto-mono \

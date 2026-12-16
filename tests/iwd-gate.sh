@@ -193,7 +193,7 @@ fi
 
 echo "iwd: the regulatory database reaches the firmware loader"
 
-has "$BUILD" 'iputils-ping linux-firmware wireless-regdb' \
+has "$BUILD" 'iputils-ping curl rfkill linux-firmware wireless-regdb' \
     "the ISO stages the broad Linux firmware and regulatory packages"
 hasnt "$BUILD" 'rm -rf "$fw/ath9k_htc"' \
     "the build does not strip Qualcomm/Atheros USB firmware"

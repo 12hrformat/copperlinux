@@ -13,17 +13,11 @@ ConditionPathExists=!/etc/copper-firstboot.done
 # no account, no persistence offered, and a console with nobody to log in as.
 Wants=copper-seatd.service
 After=copper-seatd.service
-Before=copper-console.service copper-network.service iwd.service NetworkManager.service
+Before=copper-console.service copper-network.service iwd.service NetworkManager.service serial-getty@ttyS0.service
 # On normal boots /dev/console resolves to tty0; serial boot tests select ttyS0.
-# The corresponding getty services would otherwise draw over the wizard.
-# getty.target wants tty1 and a serial getty may be generated for ttyS0, with nothing
-# ordering them: the login banner lands across the form.
-# Conflicts= drops getty's start job outright, so the banner is never printed.
-# Measured, not assumed: with a conflict and no ordering the job is dropped; the
-# ordering only decides which wins when both are wanted. This is the same conflict
-# copper-console.service has, one unit later -- Before= means its own Conflicts=
-# never covered the wizard's window on a first boot.
-Conflicts=getty@tty1.service serial-getty@ttyS0.service
+# tty1 is replaced by copper-console after firstboot. A serial getty instead
+# waits for the wizard, so the user gets a serial login prompt when setup ends.
+Conflicts=getty@tty1.service
 # It formats the persistence disk, so it needs udev's block devices, not a
 # half-populated /dev.
 After=systemd-udev-settle.service

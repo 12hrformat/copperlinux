@@ -614,11 +614,13 @@ for u in copper-firstboot.service copper-console.service; do
 done
 if grep -q '^TTYPath=/dev/console$' \
        "$TGT/etc/systemd/system/copper-firstboot.service" \
-   && grep -q '^Conflicts=.*serial-getty@ttyS0.service' \
+   && grep -q '^Before=.*serial-getty@ttyS0.service' \
+       "$TGT/etc/systemd/system/copper-firstboot.service" \
+   && ! grep -q '^Conflicts=.*serial-getty@ttyS0.service' \
        "$TGT/etc/systemd/system/copper-firstboot.service"; then
-    ok "the wizard owns the active serial console without a competing getty"
+    ok "the wizard owns serial during setup and releases it to serial-getty"
 else
-    bad "the wizard owns the active serial console without a competing getty"
+    bad "the wizard owns serial during setup and releases it to serial-getty"
 fi
 
 # ---- the DHCP interface is discovered, not assumed -------------------------

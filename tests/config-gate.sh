@@ -53,8 +53,8 @@ has iso/rootfs-overlay/etc/copper.conf 'audio=pulseaudio|pipewire' \
     "/etc/copper.conf names the audio choices where a user reads them"
 has iso/build.sh 'network-manager wpasupplicant iwd iw dnsmasq-base nftables' \
     "the image stages Wi-Fi managers and hotspot DHCP/firewall support"
-has iso/build.sh 'iputils-ping linux-firmware wireless-regdb' \
-    "the image stages iputils ping and the regulatory database"
+has iso/build.sh 'iputils-ping curl rfkill linux-firmware wireless-regdb' \
+    "the image stages curl, rfkill, ping and the regulatory database"
 has iso/rootfs-overlay/etc/sysctl.d/99-copper-ping.conf \
     'net.ipv4.ping_group_range = 0 2147483647' \
     "unprivileged ping is enabled without a setuid helper"
@@ -92,8 +92,12 @@ has iso/systemd/copper-console.service 'TTYVHangup=no' \
     "boot logs stay visible on tty1"
 has iso/systemd/copper-firstboot.service 'TTYPath=/dev/console' \
     "the first-boot wizard uses the active console, including serial boot tests"
-has iso/systemd/copper-firstboot.service 'Before=copper-console.service copper-network.service iwd.service NetworkManager.service' \
+has iso/systemd/copper-firstboot.service 'Before=copper-console.service copper-network.service iwd.service NetworkManager.service serial-getty@ttyS0.service' \
     "network and login services start after first-user setup"
+has iso/systemd/copper-console 'install -d -o "$uid" -g "$gid" -m 0700 "$runtime"' \
+    "autologin prepares the user's private runtime directory for audio and sessions"
+has iso/rootfs-overlay/etc/skel/.bash_profile 'XDG_RUNTIME_DIR=/run/user/$uid' \
+    "login shells export the prepared per-user runtime directory"
 if [ ! -e "$REPO/iso/rootfs-overlay/etc/copper-init" ]; then
     ok "the obsolete init selector is removed"
 else

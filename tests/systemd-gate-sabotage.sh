@@ -322,16 +322,14 @@ run_case "power_links links straight to systemctl" "$B" \
     'ln -sf /usr/bin/systemctl "$root/sbin/$cmd"' \
     "power_links on a systemd tree"
 
-# The wizard runs first and did not claim tty1, so getty drew its banner over the form.
-# The wizard runs FIRST (Before=copper-console.service), so the console's conflict never covered its window.
-# getty@tty1.service drew its login banner over the form the user was filling in.
-run_case "copper-firstboot.service no longer claims tty1 from getty" \
+# A serial getty must be ordered after setup instead of being dropped by Conflicts=.
+run_case "copper-firstboot.service orders the serial getty after setup" \
     "$U/copper-firstboot.service" \
-    'Conflicts=getty@tty1.service serial-getty@ttyS0.service
+    'Before=copper-console.service copper-network.service iwd.service NetworkManager.service serial-getty@ttyS0.service
 ' \
-    'Conflicts=serial-getty@ttyS0.service
+    'Before=copper-console.service copper-network.service iwd.service NetworkManager.service
 ' \
-    "FAIL.*claims tty1 from getty"
+    "FAIL.*serial.*serial-getty"
 
 # The other half of that pair, present before this suite existed.
 # It was in the tree before this suite existed.

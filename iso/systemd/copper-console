@@ -20,6 +20,21 @@ if [ -r "$marker" ]; then
 fi
 
 if [ -n "$user" ] && [ "$user" != root ] && id "$user" >/dev/null 2>&1; then
+    # The login is autologged in without PAM, so no session manager creates
+    # XDG_RUNTIME_DIR. Prepare a root-owned parent and a private user directory
+    # before agetty drops privileges; profile scripts export it to the session.
+    uid=$(id -u "$user") || uid=
+    gid=$(id -g "$user") || gid=
+    case "$uid:$gid" in
+        *[!0-9:]*|:*) ;;
+        *)
+            runtime=/run/user/$uid
+            if [ ! -L /run/user ] && [ ! -L "$runtime" ]; then
+                install -d -o 0 -g 0 -m 0755 /run/user 2>/dev/null || :
+                install -d -o "$uid" -g "$gid" -m 0700 "$runtime" 2>/dev/null || :
+            fi
+            ;;
+    esac
     exec /sbin/agetty --noclear --autologin "$user" tty1 linux
 fi
 
