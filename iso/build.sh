@@ -227,22 +227,31 @@ fetch() {
     rm -f "$f"
   fi
   case "$url" in
+    https://musl.libc.org/releases/musl-1.2.5.tar.gz)
+      set -- "$url" \
+             "https://sources.voidlinux.org/musl-1.2.5/musl-1.2.5.tar.gz" \
+             "https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz" ;;
     https://mirrors.kernel.org/gnu/*)
       set -- "$url" \
              "https://ftp.gnu.org/gnu/${url#https://mirrors.kernel.org/gnu/}" \
              "https://ftpmirror.gnu.org/gnu/${url#https://mirrors.kernel.org/gnu/}" ;;
     *) set -- "$url" ;;
   esac
+  local attempt_timeout="$FETCH_TIMEOUT" attempts=3
+  if [ "$name" = musl-1.2.5.tar.gz ]; then
+    attempt_timeout=20
+    attempts=1
+  fi
   for alt in "$@"; do
     echo "  < $alt" >&2
-    for try in 1 2 3; do
+    for ((try=1; try<=attempts; try++)); do
       part="$f.part.$$"
       rm -f "$part"
       # Download to the side and rename: an interrupted wget leaves a partial
       # file, and the cache test above would trust that file forever after.
       rc=0
       if command -v timeout >/dev/null 2>&1; then
-        timeout --kill-after=10 "$FETCH_TIMEOUT" \
+        timeout --kill-after=10 "$attempt_timeout" \
           wget -t 1 -T 60 --connect-timeout=20 -O "$part" "$alt" || rc=$?
       else
         # No coreutils timeout: fall back to wget's own limits, and say so.
@@ -259,7 +268,7 @@ fetch() {
       [ "$rc" -eq 0 ] && [ ! -s "$part" ] && empty=1
       rm -f "$part"
       if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-        echo "  fetch attempt $try timed out after ${FETCH_TIMEOUT}s: $alt" >&2
+        echo "  fetch attempt $try timed out after ${attempt_timeout}s: $alt" >&2
       elif [ "$rc" -eq 0 ] && [ "$empty" -eq 1 ]; then
         echo "  fetch attempt $try returned an empty response (wget exit 0): $alt" >&2
       elif [ "$rc" -eq 0 ]; then
@@ -267,7 +276,7 @@ fetch() {
       else
         echo "  fetch attempt $try failed (wget exit $rc): $alt" >&2
       fi
-      [ "$try" -lt 3 ] && sleep $((try * 5))
+      if [ "$try" -lt "$attempts" ]; then sleep $((try * 5)); fi
     done
   done
   echo "fetch failed: $name (pinned SHA-256 $want)" >&2
