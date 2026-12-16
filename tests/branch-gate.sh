@@ -217,6 +217,18 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/copperinstaller-gate.sh: archinstall-shaped users, Ingot packages ---"
+# Scratch root and fake helpers: no host accounts, no network, no Arch tooling.
+if out=$(sh tests/copperinstaller-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    record copperinstaller-gate.sh ok "$n checks"
+else
+    record copperinstaller-gate.sh bad "a copperinstaller check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL|^       ' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "--- tests/systemd-gate.sh: the systemd PID-1 swap, structurally ---"
 # Root: chroots into the staged tree so ExecStart resolves as at boot. Runs the
 # real build_systemd with apt/dpkg stubbed; structural, not a boot claim.

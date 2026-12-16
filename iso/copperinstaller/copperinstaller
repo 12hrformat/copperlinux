@@ -1,0 +1,1012 @@
+#!/bin/sh
+# copperinstaller — Copper's interactive user/package setup utility.
+#
+# Inspired by the shape of archinstall: a staged table of choices with a final
+# confirmation before anything is applied. It is not a port of archinstall.
+# Copper has no Python, no chroot installer and no Arch package manager. This
+# tool stages users, a keyboard layout and Ingot packages in a small settings
+# file, then applies them when Start is confirmed.
+#
+# The settings file is one-field-per-line and tab-free:
+#   keyboard|us
+#   user|alice|yes|<password>
+#   package|curl
+# Passwords are stored there so changes can be saved for later; the file is
+# created mode 0600. It is a setup file, not a credential vault.
+#
+# Environment (mostly for gates):
+#   COPPERINSTALLER_ROOT      scratch target root instead of /
+#   COPPERINSTALLER_SETTINGS  settings file override
+#   COPPERINSTALLER_INDEX     read this index file instead of fetching the repo
+#   COPPERINSTALLER_REPO      override the repo URL (INGOT_REPO also works)
+#   COPPERINSTALLER_INGOT     ingot binary to call (default: ingot from PATH)
+#   COPPERINSTALLER_CHPASSWD  password-setting helper (default: busybox chpasswd)
+#   COPPERINSTALLER_IWCTL     iwctl binary for the default Wi-Fi flow
+#   COPPERINSTALLER_NMCLI     nmcli fallback for hotspot DHCP/DNS
+#   COPPERINSTALLER_SYSTEMCTL systemctl for iwd/wired DHCP (default: systemctl)
+#
+# Run: copperinstaller                 interactive menu
+#      copperinstaller users           print the staged settings table
+#      copperinstaller add-user NAME [--admin]
+#      copperinstaller passwd NAME
+#      copperinstaller admin NAME
+#      copperinstaller delete-user NAME
+#      copperinstaller keyboard         choose the keyboard layout
+#      copperinstaller select-packages interactive Ingot picker
+#      copperinstaller install NAME... stage Ingot packages
+#      copperinstaller save             save changes for later
+#      copperinstaller start            confirm and apply
+
+set -u
+umask 022
+
+ROOT_PREFIX=${COPPERINSTALLER_ROOT:-/}
+case "$ROOT_PREFIX" in
+    /) ;;
+    */) ROOT_PREFIX=${ROOT_PREFIX%/} ;;
+esac
+
+root_path() {
+    case "$ROOT_PREFIX" in
+        /) printf '/%s' "$1" ;;
+        *) printf '%s/%s' "$ROOT_PREFIX" "$1" ;;
+    esac
+}
+
+PASSWD=$(root_path etc/passwd)
+GROUP=$(root_path etc/group)
+SHADOW=$(root_path etc/shadow)
+SKEL=$(root_path etc/skel)
+VCONSOLE=$(root_path etc/vconsole.conf)
+SETTINGS=${COPPERINSTALLER_SETTINGS:-$(root_path etc/copperinstaller.conf)}
+INGOT_BIN=${COPPERINSTALLER_INGOT:-ingot}
+IWCTL_BIN=${COPPERINSTALLER_IWCTL:-iwctl}
+NMCLI_BIN=${COPPERINSTALLER_NMCLI:-nmcli}
+SYSTEMCTL_BIN=${COPPERINSTALLER_SYSTEMCTL:-systemctl}
+
+if [ "$ROOT_PREFIX" = "/" ] && [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ]; then
+    echo "copperinstaller: run as root (sudo copperinstaller)" >&2
+    exit 1
+fi
+
+tmp_for() {
+    mktemp "${TMPDIR:-/tmp}/copperinstaller.XXXXXX" 2>/dev/null \
+        || printf '%s.copperinstaller.%s' "$1" "$$"
+}
+
+WORK_SETTINGS=$(tmp_for settings) || exit 1
+INDEX_TMP=
+: > "$WORK_SETTINGS" || exit 1
+trap 'stty echo 2>/dev/null || :; rm -f "$WORK_SETTINGS" "${INDEX_TMP:-}" "${NET_TMP:-}"' EXIT HUP INT TERM
+
+die() { printf 'copperinstaller: %s\n' "$1" >&2; exit 1; }
+
+rewrite() { # rewrite <file> <awk args...>
+    _rf_file=$1; shift
+    _rf_tmp=$(tmp_for "$_rf_file") || return 1
+    if awk "$@" "$_rf_file" > "$_rf_tmp"; then
+        cat "$_rf_tmp" > "$_rf_file"
+        rm -f "$_rf_tmp"
+        return 0
+    fi
+    rm -f "$_rf_tmp"
+    return 1
+}
+
+init_files() {
+    _if_file=
+    for _if_file in "$PASSWD" "$GROUP" "$SHADOW" "$VCONSOLE"; do
+        [ -e "$_if_file" ] || : > "$_if_file" || die "cannot create $_if_file"
+    done
+    chmod 0644 "$PASSWD" "$GROUP" "$VCONSOLE" 2>/dev/null || :
+    chmod 0600 "$SHADOW" 2>/dev/null || :
+}
+
+load_settings() {
+    if [ -f "$SETTINGS" ]; then
+        cat "$SETTINGS" > "$WORK_SETTINGS" || die "cannot read $SETTINGS"
+    else
+        printf 'keyboard|us\n' > "$WORK_SETTINGS"
+    fi
+    if ! awk -F'|' '$1 == "keyboard" { found=1 } END { exit found ? 0 : 1 }' "$WORK_SETTINGS"; then
+        printf 'keyboard|us\n' >> "$WORK_SETTINGS"
+    fi
+}
+
+persist_settings() {
+    _ps_dir=${SETTINGS%/*}
+    [ "$_ps_dir" = "$SETTINGS" ] && _ps_dir=.
+    [ -d "$_ps_dir" ] || mkdir -p "$_ps_dir" || die "cannot create $_ps_dir"
+    cat "$WORK_SETTINGS" > "$SETTINGS" || die "cannot write $SETTINGS"
+    chmod 0600 "$SETTINGS" 2>/dev/null || :
+}
+
+save_settings() {
+    persist_settings
+    printf 'Saved changes to %s\n' "$SETTINGS"
+}
+
+setting_value() {
+    awk -F'|' -v k="$1" '$1 == k { print $2; exit }' "$WORK_SETTINGS"
+}
+
+set_keyboard_setting() {
+    rewrite "$WORK_SETTINGS" -F'|' -v v="$1" '
+        BEGIN { OFS="|" }
+        $1 == "keyboard" { $2=v; found=1 }
+        { print }
+        END { if (!found) print "keyboard|" v }
+    ' && persist_settings
+}
+
+user_admin() {
+    awk -F'|' -v u="$1" '$1 == "user" && $2 == u { print $3; exit }' "$WORK_SETTINGS"
+}
+
+user_pw() {
+    awk -F'|' -v u="$1" '$1 == "user" && $2 == u { print $4; exit }' "$WORK_SETTINGS"
+}
+
+user_staged() {
+    awk -F'|' -v u="$1" '$1 == "user" && $2 == u { found=1 } END { exit found ? 0 : 1 }' "$WORK_SETTINGS"
+}
+
+add_user_setting() { # add_user_setting <name> <admin> <password>
+    _au_name=$1; _au_admin=$2; _au_pw=$3
+    case "$_au_pw" in *'|'*) die "a password cannot contain |" ;; esac
+    rewrite "$WORK_SETTINGS" -F'|' -v u="$_au_name" \
+        '$1 != "user" || $2 != u { print }' || return 1
+    printf 'user|%s|%s|%s\n' "$_au_name" "$_au_admin" "$_au_pw" >> "$WORK_SETTINGS"
+    persist_settings
+}
+
+remove_user_setting() {
+    rewrite "$WORK_SETTINGS" -F'|' -v u="$1" \
+        '$1 != "user" || $2 != u { print }' && persist_settings
+}
+
+set_user_pw_setting() {
+    _sp_name=$1; _sp_pw=$2
+    case "$_sp_pw" in *'|'*) die "a password cannot contain |" ;; esac
+    rewrite "$WORK_SETTINGS" -F'|' -v u="$_sp_name" -v p="$_sp_pw" '
+        BEGIN { OFS="|" }
+        $1 == "user" && $2 == u { $4=p; found=1 }
+        { print }
+        END { if (!found) print "user|" u "|no|" p }
+    ' && persist_settings
+}
+
+toggle_admin_setting() {
+    _ta_name=$1
+    user_staged "$_ta_name" || die "$_ta_name is not a staged user"
+    _ta_now=$(user_admin "$_ta_name")
+    [ "$_ta_now" = yes ] && _ta_new=no || _ta_new=yes
+    rewrite "$WORK_SETTINGS" -F'|' -v u="$_ta_name" -v a="$_ta_new" '
+        BEGIN { OFS="|" }
+        $1 == "user" && $2 == u { $3=a }
+        { print }' && persist_settings
+}
+
+has_package() {
+    awk -F'|' -v p="$1" '$1 == "package" && $2 == p { found=1 } END { exit found ? 0 : 1 }' "$WORK_SETTINGS"
+}
+
+toggle_package_setting() {
+    _tp_name=$1
+    if has_package "$_tp_name"; then
+        rewrite "$WORK_SETTINGS" -F'|' -v p="$_tp_name" \
+            '$1 != "package" || $2 != p { print }'
+        printf 'Unselected %s.\n' "$_tp_name"
+    else
+        printf 'package|%s\n' "$_tp_name" >> "$WORK_SETTINGS"
+        printf 'Selected %s.\n' "$_tp_name"
+    fi
+    persist_settings
+}
+
+clear_package_settings() {
+    rewrite "$WORK_SETTINGS" -F'|' '$1 != "package" { print }' && persist_settings
+}
+
+package_names() {
+    awk -F'|' '$1 == "package" { print $2 }' "$WORK_SETTINGS"
+}
+
+set_network_setting() { # set_network_setting <kind> <target> [secret]
+    _sn_kind=$1; _sn_target=$2; _sn_secret=${3:-}
+    case "$_sn_secret" in *'|'*) die "a password cannot contain |" ;; esac
+    rewrite "$WORK_SETTINGS" -F'|' -v k="$_sn_kind" -v t="$_sn_target" -v s="$_sn_secret" '
+        BEGIN { OFS="|" }
+        $1 == "network" && $2 == k { $3=t; $4=s; found=1; if (s == "") NF=3 }
+        { print }
+        END { if (!found) print "network|" k "|" t (s == "" ? "" : "|" s) }
+    ' && persist_settings
+}
+
+remove_network_setting() {
+    rewrite "$WORK_SETTINGS" -F'|' -v k="$1" \
+        '$1 != "network" || $2 != k { print }' && persist_settings
+}
+
+clear_network_settings() {
+    rewrite "$WORK_SETTINGS" -F'|' '$1 != "network" { print }' && persist_settings
+}
+
+network_target() {
+    awk -F'|' -v k="$1" '$1 == "network" && $2 == k { print $3; exit }' "$WORK_SETTINGS"
+}
+
+network_secret() {
+    awk -F'|' -v k="$1" '$1 == "network" && $2 == k { print $4; exit }' "$WORK_SETTINGS"
+}
+
+# ---- account primitives, used only by Start -------------------------------
+
+valid_user() {
+    [ -n "${1:-}" ] || return 1
+    [ "${#1}" -le 32 ] || return 1
+    case "$1" in [a-z_]*) ;; *) return 1 ;; esac
+    case "$1" in *[!a-z0-9_-]*) return 1 ;; esac
+    return 0
+}
+
+user_exists() {
+    awk -F: -v u="$1" '$1 == u { found=1 } END { exit found ? 0 : 1 }' "$PASSWD"
+}
+
+group_exists() {
+    awk -F: -v g="$1" '$1 == g { found=1 } END { exit found ? 0 : 1 }' "$GROUP"
+}
+
+group_gid() {
+    awk -F: -v g="$1" '$1 == g { print $3; exit }' "$GROUP"
+}
+
+group_contains() {
+    awk -F: -v g="$1" -v u="$2" '
+        $1 == g {
+            n = split($4, a, ",")
+            for (i = 1; i <= n; i++) if (a[i] == u) found=1
+            exit
+        }
+        END { exit found ? 0 : 1 }
+    ' "$GROUP"
+}
+
+next_id() {
+    awk -F: '$3 >= 1000 && $3 <= 65533 && $3 > m { m = $3 }
+             END { print (m ? m + 1 : 1000) }' "$1"
+}
+
+ensure_group() {
+    group_exists "$1" && return 0
+    eg_gid=${2:-}
+    [ -n "$eg_gid" ] || eg_gid=$(next_id "$GROUP")
+    printf '%s:x:%s:\n' "$1" "$eg_gid" >> "$GROUP"
+}
+
+add_to_group() {
+    atg_user=$1; atg_group=$2
+    ensure_group "$atg_group" || return 1
+    rewrite "$GROUP" -v u="$atg_user" -v g="$atg_group" '
+        BEGIN { OFS=FS=":" }
+        $1 == g {
+            n = split($4, a, ",")
+            found=0
+            for (i = 1; i <= n; i++) if (a[i] == u) found=1
+            if (!found) $4 = ($4 == "" ? u : $4 "," u)
+        }
+        { print }'
+}
+
+remove_from_group() {
+    rfg_user=$1; rfg_group=$2
+    group_exists "$rfg_group" || return 0
+    rewrite "$GROUP" -v u="$rfg_user" -v g="$rfg_group" '
+        BEGIN { OFS=FS=":" }
+        $1 == g {
+            n = split($4, a, ",")
+            out=""
+            for (i = 1; i <= n; i++) {
+                if (a[i] != "" && a[i] != u) out = (out == "" ? a[i] : out "," a[i])
+            }
+            $4=out
+        }
+        { print }'
+}
+
+set_password() {
+    sp_user=$1; sp_pw=$2
+    if [ -n "${COPPERINSTALLER_CHPASSWD:-}" ]; then
+        printf '%s:%s\n' "$sp_user" "$sp_pw" | $COPPERINSTALLER_CHPASSWD >/dev/null 2>&1
+        return $?
+    fi
+    if [ "$ROOT_PREFIX" = "/" ] && [ -x /bin/busybox ]; then
+        printf '%s:%s\n' "$sp_user" "$sp_pw" \
+            | /bin/busybox chpasswd >/dev/null 2>&1 && return 0
+    fi
+    rewrite "$SHADOW" -v u="$sp_user" '
+        BEGIN { OFS=FS=":" }
+        $1 == u { $2="copperinstaller-set" }
+        { print }'
+}
+
+create_user() { # create_user <name> <password> <admin>
+    cu_name=$1; cu_pw=$2; cu_admin=$3
+    valid_user "$cu_name" || die "invalid username: $cu_name"
+    user_exists "$cu_name" && return 0
+
+    cu_uid=$(next_id "$PASSWD")
+    cu_gid=$(group_gid "$cu_name")
+    [ -n "$cu_gid" ] || cu_gid=$(next_id "$GROUP")
+    ensure_group "$cu_name" "$cu_gid" || die "cannot create group $cu_name"
+
+    printf '%s:x:%s:%s:%s:%s:%s\n' \
+        "$cu_name" "$cu_uid" "$cu_gid" "$cu_name" \
+        "/home/$cu_name" "$(root_path usr/bin/bash)" >> "$PASSWD" \
+        || die "cannot write $PASSWD"
+    printf '%s:!:0:0:99999:7:::\n' "$cu_name" >> "$SHADOW" \
+        || die "cannot write $SHADOW"
+
+    cu_home=$(root_path "home/$cu_name")
+    mkdir -p "$cu_home" || die "cannot create $cu_home"
+    if [ -d "$SKEL" ]; then
+        cp -a "$SKEL/." "$cu_home/" 2>/dev/null || :
+    fi
+    chmod 0755 "$cu_home" 2>/dev/null || :
+    chown -R "$cu_uid:$cu_gid" "$cu_home" 2>/dev/null || :
+
+    [ -n "$cu_pw" ] && set_password "$cu_name" "$cu_pw" || :
+    [ "$cu_admin" = yes ] && add_to_group "$cu_name" wheel || :
+    printf 'Created %s (uid %s).\n' "$cu_name" "$cu_uid"
+}
+
+set_keyboard_live() {
+    _sk_layout=${1:-us}
+    rewrite "$VCONSOLE" -F= -v v="$_sk_layout" '
+        BEGIN { OFS="=" }
+        $1 == "KEYMAP" { $2=v; found=1 }
+        { print }
+        END { if (!found) print "KEYMAP=" v }
+    '
+    printf 'Keyboard layout set to %s.\n' "$_sk_layout"
+}
+
+# ---- settings display and final apply -------------------------------------
+
+show_settings() {
+    printf '[\n'
+    printf '  keyboard: %s (default; more coming soon)\n' "$(setting_value keyboard)"
+    _ss_users=$(awk -F'|' '$1 == "user" { n++ } END { print n+0 }' "$WORK_SETTINGS")
+    printf '  users:\n'
+    if [ "$_ss_users" -eq 0 ]; then
+        printf '    (none)\n'
+    else
+        awk -F'|' '$1 == "user" { print $2 }' "$WORK_SETTINGS" | while IFS= read -r su_name; do
+            su_admin=$(user_admin "$su_name")
+            su_pw=$(user_pw "$su_name")
+            [ -n "$su_pw" ] && su_pw=set || su_pw=none
+            printf '    %-18s admin=%-3s password=%s\n' "$su_name" "$su_admin" "$su_pw"
+        done
+    fi
+    _ss_net=$(awk -F'|' '$1 == "network" { n++ } END { print n+0 }' "$WORK_SETTINGS")
+    printf '  network:\n'
+    if [ "$_ss_net" -eq 0 ]; then
+        printf '    (none)\n'
+    else
+        for _ss_kind in wifi hotspot-iwctl hotspot-nmcli ethernet; do
+            _ss_target=$(network_target "$_ss_kind")
+            [ -n "$_ss_target" ] || continue
+            _ss_secret=$(network_secret "$_ss_kind")
+            [ -n "$_ss_secret" ] && _ss_secret=set || _ss_secret=none
+            printf '    %-9s target=%-20s password=%s\n' \
+                "$_ss_kind" "$_ss_target" "$_ss_secret"
+        done
+    fi
+    _ss_pkgs=$(awk -F'|' '$1 == "package" { n++ } END { print n+0 }' "$WORK_SETTINGS")
+    printf '  ingot packages:\n'
+    if [ "$_ss_pkgs" -eq 0 ]; then
+        printf '    (none)\n'
+    else
+        printf '    '
+        package_names | tr '\n' ' '
+        printf '\n'
+    fi
+    printf ']\n'
+}
+
+apply_settings() {
+    awk -F'|' '$1 == "user" { print $2 }' "$WORK_SETTINGS" | while IFS= read -r ap_name; do
+        ap_admin=$(user_admin "$ap_name")
+        ap_pw=$(user_pw "$ap_name")
+        if user_exists "$ap_name"; then
+            [ -n "$ap_pw" ] && set_password "$ap_name" "$ap_pw" || :
+            if [ "$ap_admin" = yes ]; then
+                add_to_group "$ap_name" wheel || :
+            else
+                remove_from_group "$ap_name" wheel || :
+            fi
+            printf 'Updated %s.\n' "$ap_name"
+        else
+            create_user "$ap_name" "$ap_pw" "$ap_admin"
+        fi
+    done
+
+    set_keyboard_live "$(setting_value keyboard)"
+    apply_network_settings
+
+    ap_pkgs=
+    for ap_p in $(package_names); do ap_pkgs="$ap_pkgs $ap_p"; done
+    if [ -n "$ap_pkgs" ]; then
+        set -- $ap_pkgs
+        printf 'Installing with Ingot: %s\n' "$*"
+        "$INGOT_BIN" install "$@" || echo "copperinstaller: Ingot install failed" >&2
+    else
+        printf 'No Ingot packages selected.\n'
+    fi
+    save_settings
+    printf 'Start complete.\n'
+}
+
+confirm_start() {
+    printf '\nAre you sure? These are your current settings:\n'
+    show_settings
+    printf 'Type yes to start: '
+    IFS= read -r cs_answer || return 1
+    case "$cs_answer" in
+        yes|YES) apply_settings ;;
+        *) printf 'Start cancelled; nothing was applied.\n' ;;
+    esac
+}
+
+# ---- interactive steps ----------------------------------------------------
+
+read_secret() {
+    rs_prompt=$1
+    rs_value=
+    printf '%s' "$rs_prompt" >&2
+    if [ -t 0 ]; then
+        stty -echo 2>/dev/null || :
+        IFS= read -r rs_value || rs_value=
+        stty echo 2>/dev/null || :
+        printf '\n' >&2
+    else
+        IFS= read -r rs_value || rs_value=
+    fi
+    printf '%s' "$rs_value"
+}
+
+valid_user_input() {
+    if ! valid_user "$1"; then
+        echo "Username must start with a letter or _, then a-z, 0-9, - or _ (32 max)." >&2
+        return 1
+    fi
+    user_staged "$1" && { echo "$1 is already staged." >&2; return 1; }
+    return 0
+}
+
+interactive_add_user() {
+    printf 'Username: ' >&2
+    IFS= read -r ia_name || return 1
+    valid_user_input "$ia_name" || return 1
+
+    ia_pw=$(read_secret "Password for $ia_name: ") || return 1
+    [ -n "$ia_pw" ] || { echo "A password cannot be blank." >&2; return 1; }
+    ia_again=$(read_secret "Type it once more: ") || return 1
+    [ "$ia_pw" = "$ia_again" ] || { echo "Those didn't match." >&2; return 1; }
+
+    printf 'Make %s an administrator? [y/N]: ' "$ia_name" >&2
+    IFS= read -r ia_admin || ia_admin=no
+    case "$ia_admin" in y|Y|yes|YES) ia_admin=yes ;; *) ia_admin=no ;; esac
+    add_user_setting "$ia_name" "$ia_admin" "$ia_pw"
+    printf 'Staged %s (not applied until Start).\n' "$ia_name"
+}
+
+interactive_passwd() {
+    printf 'Staged username: ' >&2
+    IFS= read -r ip_name || return 1
+    user_staged "$ip_name" || { echo "$ip_name is not staged yet." >&2; return 1; }
+    ip_pw=$(read_secret "New password for $ip_name: ") || return 1
+    [ -n "$ip_pw" ] || { echo "A password cannot be blank." >&2; return 1; }
+    ip_again=$(read_secret "Type it once more: ") || return 1
+    [ "$ip_pw" = "$ip_again" ] || { echo "Those didn't match." >&2; return 1; }
+    set_user_pw_setting "$ip_name" "$ip_pw"
+    printf 'Staged a new password for %s.\n' "$ip_name"
+}
+
+select_keyboard() {
+    printf '\nKeyboard layout\n'
+    printf '  [1] Default (US)\n'
+    printf '  More layouts are coming soon.\n'
+    printf 'Select [1]: '
+    IFS= read -r sk_choice || return 1
+    case "$sk_choice" in
+        ''|1) set_keyboard_setting us; printf 'Staged the default (US) layout.\n' ;;
+        *) printf 'Only the default layout is available for now.\n' ;;
+    esac
+}
+
+repo_url='https://12hrformat.github.io/copper-ingot-repo'
+if [ -r /etc/ingot.conf ]; then
+    . /etc/ingot.conf
+fi
+[ -n "${INGOT_REPO:-}" ] && repo_url=$INGOT_REPO
+[ -n "${COPPERINSTALLER_REPO:-}" ] && repo_url=$COPPERINSTALLER_REPO
+
+fetch_index() {
+    if [ -n "${COPPERINSTALLER_INDEX:-}" ]; then
+        cat "$COPPERINSTALLER_INDEX"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- "$repo_url/iso/copper/pkg/index.json"
+    elif command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$repo_url/iso/copper/pkg/index.json"
+    else
+        echo "copperinstaller: no wget or curl; set COPPERINSTALLER_INDEX for an offline list" >&2
+        return 1
+    fi
+}
+
+print_packages() {
+    printf '  %-4s %-24s %s\n' CHOSEN PACKAGE CATEGORY
+    fetch_index \
+      | sed -n 's/.*"\([^"]*\)"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1|\2/p' \
+      | sort \
+      | while IFS='|' read -r pp_name pp_cat; do
+            if has_package "$pp_name"; then pp_mark='[X]'; else pp_mark='[ ]'; fi
+            printf '  %-4s %-24s %s\n' "$pp_mark" "$pp_name" "$pp_cat"
+        done
+}
+
+interactive_packages() {
+    INDEX_TMP=$(tmp_for index) || return 1
+    if ! fetch_index \
+        | sed -n 's/.*"\([^"]*\)"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1|\2/p' \
+        | sort > "$INDEX_TMP"; then
+        rm -f "$INDEX_TMP"; INDEX_TMP=
+        return 1
+    fi
+    ip_total=$(awk 'END { print NR+0 }' "$INDEX_TMP")
+    [ "$ip_total" -gt 0 ] || { echo "No Ingot packages found." >&2; rm -f "$INDEX_TMP"; INDEX_TMP=; return 1; }
+    ip_pages=$(( (ip_total + 9) / 10 ))
+    ip_page=0
+
+    while :; do
+        ip_start=$(( ip_page * 10 + 1 ))
+        ip_end=$(( ip_start + 9 ))
+        printf '\nIngot packages (page %s/%s)\n' "$((ip_page + 1))" "$ip_pages"
+        sed -n "${ip_start},${ip_end}p" "$INDEX_TMP" \
+          | while IFS='|' read -r ip_name ip_cat; do
+                ip_no=$(awk -F'|' -v want="$ip_name" \
+                    '$1 == want { print NR; exit }' "$INDEX_TMP")
+                if has_package "$ip_name"; then ip_mark='[X]'; else ip_mark='[ ]'; fi
+                printf '  %3s) %-4s %-22s %s\n' "$ip_no" "$ip_mark" "$ip_name" "$ip_cat"
+            done
+        printf 'n) next  p) previous  a) select page  c) clear  d) done\n'
+        printf 'Choice: '
+        IFS= read -r ip_choice || break
+        case "$ip_choice" in
+            d|D|'') break ;;
+            n|N) ip_page=$((ip_page + 1)); [ "$ip_page" -ge "$ip_pages" ] && ip_page=0 ;;
+            p|P) ip_page=$((ip_page - 1)); [ "$ip_page" -lt 0 ] && ip_page=$((ip_pages - 1)) ;;
+            c|C) clear_package_settings; printf 'Cleared the package selection.\n' ;;
+            a|A)
+                sed -n "${ip_start},${ip_end}p" "$INDEX_TMP" \
+                  | while IFS='|' read -r ipa_name ipa_cat; do
+                        has_package "$ipa_name" || printf 'package|%s\n' "$ipa_name" >> "$WORK_SETTINGS"
+                    done
+                persist_settings
+                printf 'Selected this page.\n'
+                ;;
+            *)
+                case "$ip_choice" in
+                    ''|*[!0-9]*) printf 'Enter a number, n, p, a, c or d.\n' ;;
+                    *)
+                        ip_pick=$(awk -v n="$ip_choice" -F'|' 'NR == n { print $1; exit }' "$INDEX_TMP")
+                        if [ -n "$ip_pick" ]; then
+                            toggle_package_setting "$ip_pick"
+                        else
+                            printf 'No package numbered %s.\n' "$ip_choice"
+                        fi
+                        ;;
+                esac
+                ;;
+        esac
+    done
+    rm -f "$INDEX_TMP"; INDEX_TMP=
+}
+
+# ---- network: iwctl is the default Wi-Fi path ------------------------------
+#
+# Network actions connect immediately so setup can continue online, and they
+# are saved in the settings file so Start can show and reapply them. Copper's
+# image keeps iwd as NetworkManager's radio/auth backend and keeps NM in charge
+# of Wi-Fi IP/DNS, so the hotspot fallback uses nmcli for a working DHCP lease.
+
+ensure_iwd() {
+    command -v "$IWCTL_BIN" >/dev/null 2>&1 || {
+        echo "iwctl is not installed in this image." >&2
+        return 1
+    }
+    if command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1; then
+        if ! "$SYSTEMCTL_BIN" is-active --quiet iwd >/dev/null 2>&1; then
+            printf 'Starting iwd...\n'
+            "$SYSTEMCTL_BIN" start iwd >/dev/null 2>&1 || \
+                echo "Could not start iwd; check: systemctl status iwd" >&2
+        fi
+    fi
+    return 0
+}
+
+wifi_device() {
+    "$IWCTL_BIN" device list 2>/dev/null \
+        | awk '$1 ~ /^(wlan|wlp|wi)/ { print $1; exit }'
+}
+
+scan_connect_wifi() {
+    ensure_iwd || return 1
+    nw_dev=$(wifi_device)
+    if [ -z "$nw_dev" ]; then
+        echo "No Wi-Fi adapter was reported by iwctl." >&2
+        return 1
+    fi
+
+    NET_TMP=$(tmp_for net) || return 1
+    printf 'Scanning with iwctl on %s...\n' "$nw_dev"
+    if ! "$IWCTL_BIN" station "$nw_dev" scan >/dev/null 2>&1; then
+        echo "iwctl could not start a scan. Check the adapter, firmware and radio switch." >&2
+        rm -f "$NET_TMP"; NET_TMP=
+        return 1
+    fi
+    if ! "$IWCTL_BIN" station "$nw_dev" get-networks > "$NET_TMP" 2>&1; then
+        echo "iwctl could not list networks. Check: systemctl status iwd" >&2
+        rm -f "$NET_TMP"; NET_TMP=
+        return 1
+    fi
+
+    cat "$NET_TMP"
+    awk '
+        /^[[:space:]]*[0-9]+[[:space:]]/ {
+            n = $1
+            sec = $(NF-1)
+            name = ""
+            for (i = 2; i <= NF-2; i++) name = (name == "" ? $i : name " " $i)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+            if (name != "") print n "|" name "|" sec
+        }
+    ' "$NET_TMP" > "$NET_TMP.map"
+    if [ ! -s "$NET_TMP.map" ]; then
+        echo "No networks appeared in the scan. Try again closer to the router."
+        rm -f "$NET_TMP" "$NET_TMP.map"; NET_TMP=
+        return 1
+    fi
+
+    printf '\nNetwork number (blank cancels): '
+    IFS= read -r nw_choice || nw_choice=
+    case "$nw_choice" in
+        ''|*[!0-9]*)
+            rm -f "$NET_TMP" "$NET_TMP.map"; NET_TMP=
+            printf 'Scan cancelled.\n'
+            return 0
+            ;;
+    esac
+    nw_ssid=$(awk -F'|' -v n="$nw_choice" '$1 == n { print $2; exit }' "$NET_TMP.map")
+    nw_sec=$(awk -F'|' -v n="$nw_choice" '$1 == n { print $3; exit }' "$NET_TMP.map")
+    rm -f "$NET_TMP" "$NET_TMP.map"; NET_TMP=
+    if [ -z "$nw_ssid" ]; then
+        echo "No network numbered $nw_choice."
+        return 1
+    fi
+
+    nw_pw=
+    case "$nw_sec" in
+        open|Open|--|'') ;;
+        *)
+            nw_pw=$(read_secret "Passphrase for $nw_ssid: ") || return 1
+            [ -n "$nw_pw" ] || { echo "A passphrase cannot be blank." >&2; return 1; }
+            ;;
+    esac
+
+    if [ -n "$nw_pw" ]; then
+        "$IWCTL_BIN" --passphrase="$nw_pw" station "$nw_dev" connect "$nw_ssid" || {
+            echo "iwctl could not join $nw_ssid." >&2
+            return 1
+        }
+    else
+        "$IWCTL_BIN" station "$nw_dev" connect "$nw_ssid" || {
+            echo "iwctl could not join $nw_ssid." >&2
+            return 1
+        }
+    fi
+    set_network_setting wifi "$nw_ssid" "$nw_pw"
+    printf 'Connected to %s with iwctl (saved for Start).\n' "$nw_ssid"
+}
+
+iwctl_hotspot() {
+    ensure_iwd || return 1
+    ih_dev=$(wifi_device)
+    [ -n "$ih_dev" ] || { echo "No Wi-Fi adapter was reported by iwctl." >&2; return 1; }
+    printf 'Hotspot name (SSID): '
+    IFS= read -r ih_ssid || return 1
+    [ -n "$ih_ssid" ] || return 1
+    ih_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || return 1
+    [ "${#ih_pw}" -ge 8 ] || { echo "Password must contain at least 8 characters." >&2; return 1; }
+    ih_again=$(read_secret 'Type it once more: ') || return 1
+    [ "$ih_pw" = "$ih_again" ] || { echo "Those didn't match." >&2; return 1; }
+
+    if "$IWCTL_BIN" device "$ih_dev" set-property Mode ap \
+       && "$IWCTL_BIN" ap "$ih_dev" start "$ih_ssid" "$ih_pw"; then
+        remove_network_setting hotspot-nmcli
+        set_network_setting hotspot-iwctl "$ih_ssid" "$ih_pw"
+        printf 'Started hotspot %s with iwctl.\n' "$ih_ssid"
+        printf 'If clients get no address, use the NetworkManager hotspot option.\n'
+        return 0
+    fi
+    echo "iwctl could not start AP mode on $ih_dev." >&2
+    return 1
+}
+
+nmcli_hotspot() {
+    if ! command -v "$NMCLI_BIN" >/dev/null 2>&1; then
+        echo "nmcli is not installed in this image." >&2
+        return 1
+    fi
+    nh_dev=$("$NMCLI_BIN" -t -f DEVICE,TYPE device status 2>/dev/null \
+        | awk -F: '$2 == "wifi" { print $1; exit }')
+    [ -n "$nh_dev" ] || { echo "No Wi-Fi adapter was reported by NetworkManager." >&2; return 1; }
+    printf 'Hotspot name (SSID): '
+    IFS= read -r nh_ssid || return 1
+    [ -n "$nh_ssid" ] || return 1
+    nh_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || return 1
+    [ "${#nh_pw}" -ge 8 ] || { echo "Password must contain at least 8 characters." >&2; return 1; }
+
+    if "$NMCLI_BIN" device wifi hotspot ifname "$nh_dev" con-name Copper-Hotspot \
+            ssid "$nh_ssid" password "$nh_pw"; then
+        remove_network_setting hotspot-iwctl
+        set_network_setting hotspot-nmcli "$nh_ssid" "$nh_pw"
+        printf 'Started hotspot %s with NetworkManager (DHCP/DNS included).\n' "$nh_ssid"
+        return 0
+    fi
+    echo "NetworkManager could not start the hotspot." >&2
+    return 1
+}
+
+wired_ethernet() {
+    printf 'Wired interface [auto]: '
+    IFS= read -r we_iface || we_iface=
+    [ -n "$we_iface" ] || we_iface=auto
+    if command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1; then
+        "$SYSTEMCTL_BIN" restart copper-network.service >/dev/null 2>&1 || \
+            "$SYSTEMCTL_BIN" start copper-network.service >/dev/null 2>&1 || \
+            echo "Could not start copper-network.service." >&2
+    fi
+    set_network_setting ethernet "$we_iface"
+    printf 'Wired DHCP selected on %s.\n' "$we_iface"
+}
+
+open_iwctl() {
+    ensure_iwd || return 1
+    "$IWCTL_BIN"
+}
+
+show_connections() {
+    ensure_iwd || return 1
+    sc_dev=$(wifi_device)
+    if [ -n "$sc_dev" ]; then
+        "$IWCTL_BIN" station "$sc_dev" show
+    else
+        echo "No Wi-Fi station was reported by iwctl."
+    fi
+    if command -v "$NMCLI_BIN" >/dev/null 2>&1; then
+        "$NMCLI_BIN" -t -f DEVICE,TYPE,STATE device status 2>/dev/null || :
+    fi
+}
+
+interactive_network() {
+    while :; do
+        printf '\nNetwork (iwctl is the default Wi-Fi tool)\n'
+        printf '  [1] Scan Wi-Fi with iwctl, choose, and connect\n'
+        printf '  [2] Start a hotspot with iwctl\n'
+        printf '  [3] Start a hotspot with NetworkManager (DHCP/DNS)\n'
+        printf '  [4] Use wired Ethernet\n'
+        printf '  [5] Open the iwctl prompt\n'
+        printf '  [6] Show current connections\n'
+        printf '  c) Clear saved network choices\n'
+        printf '  x) Back\n'
+        printf 'Choice [1]: '
+        IFS= read -r nin_choice || nin_choice=1
+        case "$nin_choice" in
+            ''|1|s|S) scan_connect_wifi || : ;;
+            2) iwctl_hotspot || : ;;
+            3) nmcli_hotspot || : ;;
+            4) wired_ethernet || : ;;
+            5) open_iwctl || : ;;
+            6) show_connections || : ;;
+            c|C) clear_network_settings; printf 'Cleared network choices.\n' ;;
+            x|X|q|Q) return 0 ;;
+            *) printf 'Choose 1, 2, 3, 4, 5, 6, c or x.\n' ;;
+        esac
+    done
+}
+
+apply_network_settings() {
+    an_wifi=$(network_target wifi)
+    if [ -n "$an_wifi" ] && ensure_iwd; then
+        an_dev=$(wifi_device)
+        if [ -n "$an_dev" ]; then
+            an_pw=$(network_secret wifi)
+            printf 'Reconnecting Wi-Fi with iwctl: %s\n' "$an_wifi"
+            if [ -n "$an_pw" ]; then
+                "$IWCTL_BIN" --passphrase="$an_pw" station "$an_dev" connect "$an_wifi" \
+                    || echo "copperinstaller: could not rejoin $an_wifi" >&2
+            else
+                "$IWCTL_BIN" station "$an_dev" connect "$an_wifi" \
+                    || echo "copperinstaller: could not rejoin $an_wifi" >&2
+            fi
+        fi
+    fi
+
+    an_hotspot=$(network_target hotspot-iwctl)
+    if [ -n "$an_hotspot" ] && ensure_iwd; then
+        an_dev=$(wifi_device)
+        if [ -n "$an_dev" ]; then
+            an_pw=$(network_secret hotspot-iwctl)
+            printf 'Restarting iwctl hotspot: %s\n' "$an_hotspot"
+            "$IWCTL_BIN" device "$an_dev" set-property Mode ap >/dev/null 2>&1 || :
+            "$IWCTL_BIN" ap "$an_dev" start "$an_hotspot" "$an_pw" >/dev/null 2>&1 \
+                || echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+        fi
+    fi
+
+    an_hotspot=$(network_target hotspot-nmcli)
+    if [ -n "$an_hotspot" ] && command -v "$NMCLI_BIN" >/dev/null 2>&1; then
+        an_dev=$("$NMCLI_BIN" -t -f DEVICE,TYPE device status 2>/dev/null \
+            | awk -F: '$2 == "wifi" { print $1; exit }')
+        an_pw=$(network_secret hotspot-nmcli)
+        printf 'Restarting NetworkManager hotspot: %s\n' "$an_hotspot"
+        "$NMCLI_BIN" device wifi hotspot ifname "$an_dev" con-name Copper-Hotspot \
+            ssid "$an_hotspot" password "$an_pw" >/dev/null 2>&1 \
+            || echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+    fi
+
+    an_eth=$(network_target ethernet)
+    if [ -n "$an_eth" ] && command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1; then
+        printf 'Restarting wired DHCP (%s).\n' "$an_eth"
+        "$SYSTEMCTL_BIN" restart copper-network.service >/dev/null 2>&1 || :
+    fi
+}
+
+usage() {
+    cat <<'EOF'
+usage: copperinstaller [command]
+
+  (no command)         interactive staged setup
+  users/settings       print the staged settings table
+  add-user NAME [--admin]
+                       stage NAME with a password prompt
+  passwd NAME          stage a new password for NAME
+  admin NAME           stage a promote/demote for NAME
+  delete-user NAME     remove NAME from the staged settings
+  keyboard             choose a keyboard layout (default only, for now)
+  network              interactive iwctl Wi-Fi / hotspot / Ethernet section
+  select-packages      interactive Ingot package picker
+  install NAME...      stage Ingot package names
+  packages             list Ingot packages with [X] markers
+  save                 save changes for later
+  start                confirm the settings, then apply them
+  --help               show this text
+
+User, keyboard and package choices apply when `start` is confirmed with
+"yes". Network actions connect as you use that section, then are saved in the
+settings file so Start can show and reapply them. There is no location menu
+and no Arch package manager here.
+EOF
+}
+
+interactive() {
+    while :; do
+        printf '\n==========================================\n'
+        printf ' copperinstaller - Copper account and package setup\n'
+        printf '==========================================\n'
+        printf 'Ingot repo: %s\n' "$repo_url"
+        show_settings
+        printf '\nStaged actions\n'
+        printf '  a) Add a user\n'
+        printf '  p) Change a staged password\n'
+        printf '  t) Toggle administrator\n'
+        printf '  d) Delete a staged user\n'
+        printf '  k) Keyboard layout\n'
+        printf '  n) Network: iwctl Wi-Fi, hotspot, Ethernet\n'
+        printf '  i) Choose Ingot packages\n'
+        printf '\nFinish\n'
+        printf '  w) Save changes for later\n'
+        printf '  s) Start\n'
+        printf '  x) Exit\n'
+        printf '\nChoice: '
+        IFS= read -r ui_choice || return 0
+        case "$ui_choice" in
+            a|A) interactive_add_user || : ;;
+            p|P) interactive_passwd || : ;;
+            t|T)
+                printf 'Staged username: ' >&2
+                IFS= read -r ui_user || continue
+                toggle_admin_setting "$ui_user" || :
+                ;;
+            d|D)
+                printf 'Staged username: ' >&2
+                IFS= read -r ui_user || continue
+                remove_user_setting "$ui_user"
+                ;;
+            k|K) select_keyboard || : ;;
+            n|N) interactive_network || : ;;
+            i|I) interactive_packages || : ;;
+            w|W) save_settings || : ;;
+            s|S) confirm_start || : ;;
+            x|X|q|Q) return 0 ;;
+            *) printf 'Unknown choice: %s\n' "$ui_choice" ;;
+        esac
+    done
+}
+
+init_files
+load_settings
+
+case "${1:-}" in
+    ''|-i|--interactive) interactive ;;
+    users|settings)      show_settings ;;
+    add-user)
+        shift
+        au_name=${1:-}
+        shift || :
+        au_admin=no
+        for au_arg in "$@"; do
+            case "$au_arg" in
+                --admin) au_admin=yes ;;
+                *) die "unknown add-user option: $au_arg" ;;
+            esac
+        done
+        valid_user_input "$au_name" || exit 1
+        au_pw=$(read_secret "Password for $au_name: ") || exit 1
+        [ -n "$au_pw" ] || { echo "A password cannot be blank." >&2; exit 1; }
+        au_again=$(read_secret "Type it once more: ") || exit 1
+        [ "$au_pw" = "$au_again" ] || { echo "Those didn't match." >&2; exit 1; }
+        add_user_setting "$au_name" "$au_admin" "$au_pw" || exit 1
+        ;;
+    passwd|password)
+        shift
+        cp_name=${1:-}
+        user_staged "$cp_name" || { echo "$cp_name is not staged yet." >&2; exit 1; }
+        cp_pw=$(read_secret "New password for $cp_name: ") || exit 1
+        [ -n "$cp_pw" ] || { echo "A password cannot be blank." >&2; exit 1; }
+        cp_again=$(read_secret "Type it once more: ") || exit 1
+        [ "$cp_pw" = "$cp_again" ] || { echo "Those didn't match." >&2; exit 1; }
+        set_user_pw_setting "$cp_name" "$cp_pw" || exit 1
+        ;;
+    admin)
+        shift
+        toggle_admin_setting "${1:-}" || exit 1
+        ;;
+    delete-user|del-user)
+        shift
+        remove_user_setting "${1:-}" || exit 1
+        ;;
+    keyboard)            select_keyboard || exit 1 ;;
+    network|wifi)        interactive_network || exit 1 ;;
+    packages|list-packages) print_packages || exit 1 ;;
+    select-packages)     interactive_packages || exit 1 ;;
+    install)
+        shift
+        if [ "$#" -eq 0 ]; then
+            interactive_packages || exit 1
+        else
+            for in_pkg in "$@"; do
+                has_package "$in_pkg" || printf 'package|%s\n' "$in_pkg" >> "$WORK_SETTINGS"
+            done
+            persist_settings
+            printf 'Staged %s Ingot package(s) for Start.\n' "$#"
+        fi
+        ;;
+    save)                save_settings || exit 1 ;;
+    start)               confirm_start || exit 1 ;;
+    --help|-h|help)      usage ;;
+    *)                   usage >&2; exit 1 ;;
+esac

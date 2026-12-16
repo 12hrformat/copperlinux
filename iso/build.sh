@@ -106,11 +106,12 @@ lint_scripts() {
            "$ROOT/rootfs-overlay/usr/bin/copper-audio" \
            "$ROOT/rootfs-overlay/usr/bin/mimetype" \
            "$ROOT/rootfs-overlay/usr/bin/edex-ui-launch" \
+           "$ROOT/copperinstaller/copperinstaller" \
            "$ROOT/startxfce.sh" "$ROOT/startniri.sh" "$ROOT/starthyprland.sh" \
            "$ROOT/bootloaders/grub/provider.sh"; do
     sh -n "$s" || { echo "build.sh: syntax error in $s"; exit 1; }
   done
-  echo "scripts: live/init, the udhcpc lease script, ingot, copper-audio, mimetype, edex-ui-launch, startxfce, startniri, starthyprland and the GRUB provider parse clean"
+  echo "scripts: live/init, the udhcpc lease script, ingot, copper-audio, mimetype, edex-ui-launch, copperinstaller, startxfce, startniri, starthyprland and the GRUB provider parse clean"
 }
 lint_scripts
 
@@ -1023,6 +1024,18 @@ build_rootfs() {
   [ -x "$TGT/usr/bin/ingot" ] || {
     echo "rootfs: ingot is not executable"; exit 1; }
 
+  # copperinstaller is the interactive user/package setup utility; it is a
+  # POSIX sh script the live user runs from a shell, so it must ship executable
+  # with no CR that would break busybox ash line-by-line.
+  install -m 0755 "$ROOT/copperinstaller/copperinstaller" "$TGT/usr/bin/copperinstaller"
+  chmod 0755 "$TGT/usr/bin/copperinstaller"
+  [ -x "$TGT/usr/bin/copperinstaller" ] || {
+    echo "rootfs: copperinstaller is not executable"; exit 1; }
+  if LC_ALL=C grep -q $'\r' "$TGT/usr/bin/copperinstaller"; then
+    echo "rootfs: copperinstaller has CRLF line endings" >&2
+    exit 1
+  fi
+
   # copper-audio is what the launchers call after starting the server, and what
   # a user types when the machine is quiet. Same caveat again.
   chmod 0755 "$TGT/usr/bin/copper-audio"
@@ -1290,6 +1303,7 @@ assert_shell_scripts_parse() {
     posix_files="iso/copper.sh
              iso/rootfs-overlay/usr/bin/ingot
              iso/rootfs-overlay/usr/bin/copper-audio
+             iso/copperinstaller/copperinstaller
              iso/systemd/copper-tty-clear iso/systemd/copper-dhcp
              iso/systemd/copper-zram iso/systemd/copper-zram-stop
              iso/systemd/copper-splash-show iso/systemd/copper-splash-quit"
@@ -3447,6 +3461,13 @@ build_iso() {
     exit 1
   fi
 
+  # copperinstaller is the shipped user/package setup utility; a rootfs cache
+  # or packaging change that drops it must fail here, not on the live image.
+  if [ ! -x "$TGT/usr/bin/copperinstaller" ]; then
+    echo "iso: copperinstaller is not staged executable at /usr/bin/copperinstaller" >&2
+    exit 1
+  fi
+
   # Fold this script, the shared entry list and the selected provider into the
   # stamp as well as the tree. Without them a change to any of the three
   # against an unchanged tree would skip the rebuild and ship the previous ISO.
@@ -3607,6 +3628,22 @@ build_iso() {
     exit 1
   fi
   echo "  iso: gschemas.compiled, the default cursor and GTK fallback are on the disc"
+
+  # copperinstaller, read back off the disc: the staged tree is not the
+  # witness, extraction is. Missing or a non-sh first line means the live
+  # image has no setup utility or busybox ash cannot run it.
+  xorriso -osirrox on -indev "$OUT/copper.iso" \
+      -extract /usr/bin/copperinstaller "$ex/copperinstaller" \
+      >/dev/null 2>&1 || true
+  if [ ! -s "$ex/copperinstaller" ]; then
+    echo "iso: the ISO has no /usr/bin/copperinstaller" >&2
+    exit 1
+  fi
+  if [ "$(head -n1 "$ex/copperinstaller")" != '#!/bin/sh' ]; then
+    echo "iso: /usr/bin/copperinstaller on the disc is not a #!/bin/sh script" >&2
+    exit 1
+  fi
+  echo "  iso: copperinstaller is on the disc"
 
 # Read power links off the disc: /usr/sbin is searched first, so a leftover ../bin/systemctl there beats
 # /sbin's busybox link and `sudo reboot` answers "System has not been booted with systemd" (bug 29).
