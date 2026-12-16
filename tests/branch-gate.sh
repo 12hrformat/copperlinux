@@ -229,6 +229,18 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/iwd-gate.sh: the iwd stack can start and hand Wi-Fi to NM ---"
+# Rootless and buildless: reads the build wiring, the launcher and the config.
+if out=$(sh tests/iwd-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    record iwd-gate.sh ok "$n checks"
+else
+    record iwd-gate.sh bad "an iwd runtime check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL|^        ' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "--- tests/systemd-gate.sh: the systemd PID-1 swap, structurally ---"
 # Root: chroots into the staged tree so ExecStart resolves as at boot. Runs the
 # real build_systemd with apt/dpkg stubbed; structural, not a boot claim.

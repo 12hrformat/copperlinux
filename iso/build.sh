@@ -1116,8 +1116,9 @@ build_rootfs() {
   fi
   mv -f "$new" "$old"
 
-# Delete removed wifi binaries and firmware every run: a build cache only adds, and build_iso refuses
-# to write a disc that still carries them.
+# Delete removed wifi binaries and stale adapter firmware every run: a build cache only adds.
+# Keep the regulatory database: cfg80211 needs it at runtime, and deleting it here made Wi-Fi
+# fail even though build_iso's payload check still saw a /lib/firmware directory.
   local stale
   for stale in \
       usr/sbin/wpa_supplicant usr/sbin/wpa_cli usr/sbin/wpa_passphrase \
@@ -1140,7 +1141,7 @@ build_rootfs() {
         rt2561.bin* rt2561s.bin* rt2661.bin* rt2860.bin* rt2870.bin* \
         rt3070.bin* rt3071.bin* rt3090.bin* rt3290.bin* rt73.bin* \
         mt7601u.bin* ar5523.bin* carl9170-1.fw* atmel_at76c50*.bin* \
-        regulatory.db regulatory.db.p7s ) 2>/dev/null || true
+        ) 2>/dev/null || true
   done
   # The man pages and the old front end's completion if a package brought one.
   rm -rf "$TGT/usr/share/man/man8/wpa_supplicant.8.gz" \
@@ -1633,6 +1634,13 @@ unmanaged-devices=type:ethernet
 
 [device]
 wifi.backend=iwd
+EOF
+  # NetworkManager owns addressing and DNS for Wi-Fi. Keep iwd as its radio/
+  # authentication backend and prevent a second DHCP/configuration manager.
+  mkdir -p "$TGT/etc/iwd"
+  cat > "$TGT/etc/iwd/main.conf" <<'EOF'
+[General]
+EnableNetworkConfiguration=false
 EOF
 
 # zsh's postinst makes /usr/bin/zsh -> /bin/zsh; no maintainer script runs here and Copper is not
@@ -2735,14 +2743,30 @@ build_systemd() {
     mkdir -p "$TGT/etc/systemd/system/NetworkManager.service.d"
     cat > "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" <<'EOF'
 [Unit]
-Requires=iwd.service
-After=iwd.service
+Wants=dbus.service iwd.service
+After=dbus.service iwd.service copper-firstboot.service
 EOF
   fi
   if [ -e "$TGT/lib/systemd/system/iwd.service" ] ||
      [ -e "$TGT/usr/lib/systemd/system/iwd.service" ]; then
     ln -sf /lib/systemd/system/iwd.service \
            "$TGT/etc/systemd/system/copper.target.wants/iwd.service"
+    mkdir -p "$TGT/etc/systemd/system/iwd.service.d"
+    cat > "$TGT/etc/systemd/system/iwd.service.d/10-copper-firstboot.conf" <<'EOF'
+[Unit]
+Wants=dbus.service
+After=dbus.service copper-firstboot.service
+EOF
+    # iwd carries ReadWritePaths=/var/lib/iwd. If that path is missing,
+    # systemd refuses to set up the mount namespace and the daemon exits 1
+    # before it ever reaches a Wi-Fi device. StateDirectory lets systemd
+    # create it at start even if tmpfiles failed on this boot.
+    cat > "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" <<'EOF'
+[Service]
+StateDirectory=iwd
+StateDirectory=ead
+StateDirectoryMode=0700
+EOF
   fi
   ln -sf /etc/systemd/system/systemd-udevd.service \
          "$TGT/etc/systemd/system/sysinit.target.wants/systemd-udevd.service"
@@ -2779,11 +2803,63 @@ EOF
   # from it.
   ln -sf /lib/systemd/systemd "$TGT/sbin/init"
 
-  # Healthy D-Bus and udev state at first boot. systemd normally gets these
-  # from the packages' tmpfiles data at install time; nothing here unpacks a
-  # package's postinst, so make the directories the machine assumes exist.
+  # Healthy D-Bus, udev, journal and daemon state at first boot. Package
+  # postinst scripts never run here, so tmpfiles would otherwise fail on
+  # missing users/directories and iwd would exit 1 on its ReadWritePaths.
+  # The users live in the rootfs overlay and the directories are in
+  # /etc/tmpfiles.d/99-copper.conf; create them in the image too, so a failed
+  # tmpfiles unit cannot take the network down on the first boot.
   mkdir -p "$TGT/run/dbus" "$TGT/run/systemd/system" "$TGT/run/systemd/ask-password" \
-           "$TGT/var/lib/systemd" "$TGT/etc/systemd/system/getty.target.wants"
+           "$TGT/run/systemd/journal" "$TGT/run/log/journal" \
+           "$TGT/run/systemd/netif/links" "$TGT/run/systemd/netif/leases" \
+           "$TGT/run/systemd/netif/lldp" \
+           "$TGT/var/lib/systemd" "$TGT/var/lib/systemd/linger" \
+           "$TGT/var/lib/systemd/coredump" "$TGT/var/lib/dbus" \
+           "$TGT/var/log/journal" "$TGT/var/lib/iwd" "$TGT/var/lib/ead" \
+           "$TGT/var/lib/NetworkManager" \
+           "$TGT/etc/systemd/system/getty.target.wants"
+
+  # tmpfiles resolves owners with getpwnam(); a config naming a user that was
+  # never created makes the whole unit fail, which is what took down all three
+  # systemd-tmpfiles-setup* units on the reported image.
+  for acct in systemd-network systemd-resolve systemd-timesync \
+              systemd-journal systemd-coredump pulse; do
+    if ! grep -q "^$acct:" "$TGT/etc/passwd" || ! grep -q "^$acct:" "$TGT/etc/group"; then
+      echo "systemd: $acct is missing from /etc/passwd or /etc/group;" >&2
+      echo "          packaged tmpfiles rules would fail on an unknown owner" >&2
+      exit 1
+    fi
+  done
+  for d in etc/tmpfiles.d/99-copper.conf etc/sysctl.d/99-copper-ping.conf; do
+    if [ ! -s "$TGT/$d" ]; then
+      echo "systemd: $d is missing; runtime state or unprivileged ping would fail" >&2
+      exit 1
+    fi
+  done
+
+  # Debian's wireless-regdb payload can land in either firmware root. The
+  # kernel firmware loader and several userspace tools search both, so ship
+  # the database in both rather than betting on which one the package chose.
+  mkdir -p "$TGT/lib/firmware" "$TGT/usr/lib/firmware"
+  for f in regulatory.db regulatory.db.p7s; do
+    for fw in "$TGT/lib/firmware/$f" "$TGT/usr/lib/firmware/$f"; do
+      if [ -s "$fw" ]; then
+        case "$fw" in
+          "$TGT/lib/firmware/$f")
+            cp -f "$fw" "$TGT/usr/lib/firmware/$f" ;;
+          *)
+            cp -f "$fw" "$TGT/lib/firmware/$f" ;;
+        esac
+        break
+      fi
+    done
+  done
+  if [ ! -s "$TGT/lib/firmware/regulatory.db" ] \
+     && [ ! -s "$TGT/usr/lib/firmware/regulatory.db" ]; then
+    echo "systemd: no regulatory.db landed in either firmware root;" >&2
+    echo "          cfg80211 cannot load the regulatory domain without it" >&2
+    exit 1
+  fi
 
 # power_links reads the tree's PID 1, which is systemd after the swap, so desktop stages re-run over a
 # cached tree cannot silently undo this. /usr/sbin is searched before /sbin, and /usr/sbin/shutdown is
@@ -3456,16 +3532,50 @@ build_iso() {
   # Fail at image build time if a cache or packaging change drops any part of
   # the Wi-Fi userland, regulatory database, or firmware payload.
   for wrelic in usr/bin/nmcli usr/sbin/NetworkManager usr/bin/iwctl usr/sbin/iw \
+                usr/libexec/iwd usr/lib/systemd/system/iwd.service \
+                usr/share/dbus-1/system-services/net.connman.iwd.service \
+                usr/share/dbus-1/system.d/iwd-dbus.conf \
                 usr/sbin/dnsmasq usr/sbin/nft \
                 usr/bin/copper-wifi usr/sbin/wpa_supplicant \
                 etc/NetworkManager/conf.d/10-copper.conf \
-                lib/firmware usr/share/doc/linux-firmware \
+                etc/iwd/main.conf usr/bin/systemctl usr/bin/ping \
+                etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \
+                etc/systemd/system/iwd.service.d/10-copper-firstboot.conf \
+                etc/systemd/system/iwd.service.d/20-copper-state.conf \
+                etc/sysctl.d/99-copper-ping.conf \
+                etc/tmpfiles.d/99-copper.conf \
+                var/lib/iwd var/lib/ead \
+                lib/firmware usr/lib/firmware \
+                lib/firmware/regulatory.db lib/firmware/regulatory.db.p7s \
+                usr/lib/firmware/regulatory.db \
+                usr/share/doc/linux-firmware \
                 usr/share/doc/wireless-regdb ; do
     if [ ! -e "$TGT/$wrelic" ]; then
       echo "iso: Wi-Fi support is incomplete; missing $wrelic" >&2
       exit 1
     fi
   done
+  if ! grep -qx 'EnableNetworkConfiguration=false' "$TGT/etc/iwd/main.conf" ||
+     ! grep -qx 'wifi.backend=iwd' "$TGT/etc/NetworkManager/conf.d/10-copper.conf"; then
+    echo "iso: NetworkManager/iwd ownership is not configured consistently" >&2
+    exit 1
+  fi
+  if ! grep -qx 'Wants=dbus.service iwd.service' \
+          "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" ||
+     grep -qx 'Requires=iwd.service' \
+          "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" ||
+     ! grep -qx 'StateDirectory=iwd' \
+          "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" ||
+     ! grep -qx 'StateDirectory=ead' \
+          "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf"; then
+    echo "iso: iwd/NetworkManager unit wiring cannot survive a failed or absent state dir" >&2
+    exit 1
+  fi
+  if ! grep -qx 'net.ipv4.ping_group_range = 0 2147483647' \
+          "$TGT/etc/sysctl.d/99-copper-ping.conf"; then
+    echo "iso: unprivileged ping is not enabled; ping would ask for root" >&2
+    exit 1
+  fi
   if ! find "$TGT/lib/firmware" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null | grep -q .; then
     echo "iso: no Intel Wi-Fi firmware landed in /lib/firmware" >&2
     exit 1

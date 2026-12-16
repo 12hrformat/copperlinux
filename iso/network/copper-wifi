@@ -11,6 +11,25 @@ if ! command -v nmcli >/dev/null 2>&1; then
     exit 1
 fi
 
+wait_for_service() {
+    unit=$1
+    i=0
+    while [ "$i" -lt 15 ]; do
+        systemctl is-active --quiet "$unit" && return 0
+        sleep 1
+        i=$((i + 1))
+    done
+    echo "$unit did not become active. Check: sudo systemctl status $unit" >&2
+    return 1
+}
+
+if ! systemctl is-active --quiet NetworkManager; then
+    echo "Starting NetworkManager..."
+    if ! systemctl start NetworkManager || ! wait_for_service NetworkManager; then
+        exit 1
+    fi
+fi
+
 wifi_device() {
     nmcli -t -f DEVICE,TYPE device status | awk -F: '$2 == "wifi" { print $1; exit }'
 }
@@ -34,10 +53,16 @@ while :; do
     IFS= read -r choice || exit 0
     case "$choice" in
         1)
-            nmcli device wifi rescan ifname "$dev" 2>/dev/null || true
+            if ! nmcli device wifi rescan ifname "$dev"; then
+                echo "Wi-Fi scan could not start. Check the adapter's driver, firmware, and radio switch."
+                continue
+            fi
             printf '\n  #  IN-USE  SSID                                      SECURITY       SIGNAL\n'
             nmcli --colors no --fields IN-USE,SSID,SECURITY,SIGNAL \
-                device wifi list ifname "$dev" || true
+                device wifi list ifname "$dev" || {
+                    echo "NetworkManager could not list networks. Check: sudo systemctl status NetworkManager iwd"
+                    continue
+                }
             printf '\nNetwork name (SSID): '
             IFS= read -r ssid || exit 0
             [ -n "$ssid" ] || continue
@@ -73,8 +98,18 @@ while :; do
             nmcli connection down id Copper-Hotspot || echo "No active Copper hotspot."
             ;;
         4)
+            if ! command -v iwctl >/dev/null 2>&1; then
+                echo "iwctl is not installed in this image."
+                continue
+            fi
+            if ! systemctl is-active --quiet iwd; then
+                echo "Starting iwd..."
+                if ! systemctl start iwd || ! wait_for_service iwd; then
+                    continue
+                fi
+            fi
             echo "iwctl commands: device list; station $dev scan; station $dev get-networks; station $dev connect SSID"
-            iwctl || true
+            iwctl
             ;;
         5) exit 0 ;;
         *) echo "Choose 1, 2, 3, 4, or 5." ;;

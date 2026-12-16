@@ -1,0 +1,225 @@
+#!/bin/sh
+# iwd-gate.sh -- prove the shipped iwd stack can start and hand Wi-Fi to NetworkManager.
+# Rootless and buildless by default: it reads the build wiring, the launcher and
+# the shipped config. With --root DIR it also checks a staged or built tree.
+# Run: sh tests/iwd-gate.sh [--root DIR]
+
+set -u
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+BUILD="$REPO/iso/build.sh"
+WIFI="$REPO/iso/network/copper-wifi"
+FIRSTBOOT="$REPO/iso/systemd/copper-firstboot.service"
+PASSWD="$REPO/iso/rootfs-overlay/etc/passwd"
+GROUP="$REPO/iso/rootfs-overlay/etc/group"
+SHADOW="$REPO/iso/rootfs-overlay/etc/shadow"
+TMPFILES="$REPO/iso/rootfs-overlay/etc/tmpfiles.d/99-copper.conf"
+
+fails=0
+ok()  { printf '  ok    %s\n' "$1"; }
+bad() { printf '  FAIL  %s\n        %s\n' "$1" "${2:-}"; fails=$((fails + 1)); }
+
+line() { # line <file> <exact-line> <description>
+    if grep -qx "$2" "$1" 2>/dev/null; then
+        ok "$3"
+    else
+        bad "$3" "missing exact line '$2' in $1"
+    fi
+}
+
+has() { # has <file> <literal> <description>
+    if grep -qF -- "$2" "$1" 2>/dev/null; then
+        ok "$3"
+    else
+        bad "$3" "missing '$2' in $1"
+    fi
+}
+
+hasnt() { # hasnt <file> <literal> <description>
+    if grep -qF -- "$2" "$1" 2>/dev/null; then
+        bad "$3" "'$2' is still in $1"
+    else
+        ok "$3"
+    fi
+}
+
+heredoc() { # heredoc <marker> -- print the generated block that names marker
+    awk -v marker="$1" '
+        index($0, marker) { inside = 1; next }
+        inside && /^EOF$/   { exit }
+        inside               { print }
+    ' "$BUILD"
+}
+
+block_line() { # block_line <block> <exact-line> <description>
+    if printf '%s\n' "$1" | grep -qx "$2"; then
+        ok "$3"
+    else
+        bad "$3" "generated block is missing exact line '$2'"
+    fi
+}
+
+block_hasnt() { # block_hasnt <block> <exact-line> <description>
+    if printf '%s\n' "$1" | grep -qx "$2"; then
+        bad "$3" "generated block still has '$2'"
+    else
+        ok "$3"
+    fi
+}
+
+for f in "$BUILD" "$WIFI" "$FIRSTBOOT" "$PASSWD" "$GROUP" "$SHADOW" "$TMPFILES"; do
+    [ -f "$f" ] || { echo "  FAIL  $f is missing"; exit 1; }
+done
+
+echo "iwd: the build stages and gates the real daemon"
+
+has "$BUILD" 'network-manager wpasupplicant iwd iw dnsmasq-base nftables' \
+    "the GUI package set stages iwd"
+has "$BUILD" 'usr/libexec/iwd' \
+    "the ISO asserts the iwd daemon, not only iwctl"
+has "$BUILD" 'usr/lib/systemd/system/iwd.service' \
+    "the ISO asserts iwd's service file"
+has "$BUILD" 'usr/share/dbus-1/system-services/net.connman.iwd.service' \
+    "the ISO asserts iwd's D-Bus activation file"
+has "$BUILD" 'usr/share/dbus-1/system.d/iwd-dbus.conf' \
+    "the ISO asserts iwd's D-Bus policy"
+
+echo "iwd: iwd does the radio work and NetworkManager does IP/DNS"
+
+line "$BUILD" 'wifi.backend=iwd' \
+    "NetworkManager uses iwd as its Wi-Fi backend"
+line "$BUILD" 'EnableNetworkConfiguration=false' \
+    "iwd does not run a second DHCP/DNS manager"
+has "$WIFI" 'device wifi list ifname' \
+    "the Wi-Fi menu scans through NetworkManager"
+has "$WIFI" 'device wifi connect' \
+    "the Wi-Fi menu connects through NetworkManager"
+has "$WIFI" 'iwctl' \
+    "the Wi-Fi menu still offers iwd directly"
+has "$WIFI" 'systemctl start iwd' \
+    "the menu can start iwd before opening iwctl"
+
+echo "iwd: the unit graph survives a failed daemon"
+
+# Read the generated drop-ins, not the whole build script: build_iso asserts
+# these exact lines too, and a grep over the whole file would pass on the
+# assertion even if the build stopped writing the unit.
+nm_dropin=$(heredoc 'NetworkManager.service.d/10-copper-iwd.conf')
+iwd_dropin=$(heredoc 'iwd.service.d/10-copper-firstboot.conf')
+state_dropin=$(heredoc 'iwd.service.d/20-copper-state.conf')
+
+block_line "$nm_dropin" 'Wants=dbus.service iwd.service' \
+    "NetworkManager wants iwd, so a failed iwd cannot fail NM"
+block_hasnt "$nm_dropin" 'Requires=iwd.service' \
+    "NetworkManager no longer requires iwd.service"
+block_line "$nm_dropin" 'After=dbus.service iwd.service copper-firstboot.service' \
+    "NetworkManager starts after the bus, iwd and account creation"
+block_line "$iwd_dropin" 'Wants=dbus.service' \
+    "iwd wants the system bus"
+block_line "$iwd_dropin" 'After=dbus.service copper-firstboot.service' \
+    "iwd starts after the bus and account creation"
+has "$BUILD" 'ln -sf /lib/systemd/system/iwd.service' \
+    "iwd is enabled with copper.target"
+has "$FIRSTBOOT" \
+    'Before=copper-console.service copper-network.service iwd.service NetworkManager.service' \
+    "the wizard runs before iwd and NetworkManager"
+has "$BUILD" 'sockets.target.wants/$u' \
+    "the D-Bus socket is activated for iwd and NetworkManager"
+
+echo "iwd: missing state cannot kill the service again"
+
+block_line "$state_dropin" 'StateDirectory=iwd' \
+    "systemd recreates /var/lib/iwd even if tmpfiles did not run"
+block_line "$state_dropin" 'StateDirectory=ead' \
+    "systemd recreates /var/lib/ead for iwd's EAD state"
+block_line "$state_dropin" 'StateDirectoryMode=0700' \
+    "iwd's state directories stay private"
+line "$TMPFILES" 'd /var/lib/iwd 0700 root root -' \
+    "tmpfiles declares /var/lib/iwd with iwd's expected mode and owner"
+line "$TMPFILES" 'd /var/lib/ead 0700 root root -' \
+    "tmpfiles declares /var/lib/ead"
+has "$BUILD" '$TGT/var/lib/iwd' \
+    "the systemd stage creates /var/lib/iwd in the image"
+has "$BUILD" '$TGT/var/lib/ead' \
+    "the systemd stage creates /var/lib/ead in the image"
+if grep -q '^messagebus:' "$PASSWD" \
+   && grep -q '^messagebus:' "$GROUP" \
+   && grep -q '^messagebus:' "$SHADOW"; then
+    ok "messagebus exists in passwd, group and shadow for iwd's D-Bus"
+else
+    bad "messagebus exists in passwd, group and shadow for iwd's D-Bus"
+fi
+
+echo "iwd: the regulatory database reaches the firmware loader"
+
+hasnt "$BUILD" 'regulatory.db regulatory.db.p7s )' \
+    "the stale-firmware sweep keeps regulatory.db"
+has "$BUILD" 'lib/firmware/regulatory.db' \
+    "the ISO asserts regulatory.db in /lib/firmware"
+has "$BUILD" 'usr/lib/firmware/regulatory.db' \
+    "the ISO asserts regulatory.db in /usr/lib/firmware"
+has "$BUILD" 'no regulatory.db landed in either firmware root' \
+    "the build fails when regulatory.db did not land"
+
+root=
+if [ $# -gt 0 ]; then
+    if [ "$1" != --root ] || [ $# -ne 2 ]; then
+        echo "usage: $0 [--root DIR]" >&2
+        exit 2
+    fi
+    root=$2
+    [ -d "$root" ] || { echo "  FAIL  $root is not a directory"; exit 1; }
+
+    echo "iwd: checking the staged tree at $root"
+    for rel in usr/libexec/iwd \
+               usr/lib/systemd/system/iwd.service \
+               usr/share/dbus-1/system-services/net.connman.iwd.service \
+               usr/share/dbus-1/system.d/iwd-dbus.conf \
+               etc/iwd/main.conf \
+               etc/NetworkManager/conf.d/10-copper.conf \
+               etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \
+               etc/systemd/system/iwd.service.d/10-copper-firstboot.conf \
+               etc/systemd/system/iwd.service.d/20-copper-state.conf \
+               etc/tmpfiles.d/99-copper.conf; do
+        if [ -s "$root/$rel" ]; then
+            ok "$rel is present in the staged tree"
+        else
+            bad "$rel is present in the staged tree" "$root/$rel is missing or empty"
+        fi
+    done
+    if [ -x "$root/usr/libexec/iwd" ]; then
+        ok "the staged iwd daemon is executable"
+    else
+        bad "the staged iwd daemon is executable" "$root/usr/libexec/iwd is not executable"
+    fi
+    line "$root/etc/iwd/main.conf" 'EnableNetworkConfiguration=false' \
+        "the staged iwd does not manage IP/DNS"
+    line "$root/etc/NetworkManager/conf.d/10-copper.conf" 'wifi.backend=iwd' \
+        "the staged NetworkManager uses iwd"
+    line "$root/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+        'Wants=dbus.service iwd.service' \
+        "the staged NetworkManager drop-in still wants, not requires, iwd"
+    line "$root/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
+        'StateDirectory=iwd' \
+        "the staged iwd drop-in recreates /var/lib/iwd"
+    line "$root/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
+        'StateDirectory=ead' \
+        "the staged iwd drop-in recreates /var/lib/ead"
+    if [ -d "$root/var/lib/iwd" ] && [ -d "$root/var/lib/ead" ]; then
+        ok "the staged image has iwd and EAD state directories"
+    else
+        bad "the staged image has iwd and EAD state directories"
+    fi
+    if [ -s "$root/lib/firmware/regulatory.db" ] \
+       || [ -s "$root/usr/lib/firmware/regulatory.db" ]; then
+        ok "the staged image has a non-empty regulatory.db"
+    else
+        bad "the staged image has a non-empty regulatory.db"
+    fi
+fi
+
+if [ "$fails" -ne 0 ]; then
+    echo "iwd-gate: $fails check(s) FAILED"
+    exit 1
+fi
+echo "iwd-gate: all checks passed"

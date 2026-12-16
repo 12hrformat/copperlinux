@@ -14,7 +14,7 @@ ConditionPathExists=!/etc/copper-firstboot.done
 # no account, no persistence offered, and a console with nobody to log in as.
 Wants=copper-seatd.service iwd.service NetworkManager.service
 After=copper-seatd.service copper-network.service iwd.service NetworkManager.service
-Before=copper-console.service
+Before=copper-console.service copper-network.service iwd.service NetworkManager.service
 # The wizard draws its whole form on tty1, and getty@tty1.service wants the same
 # tty (getty.target wants it, multi-user.target wants both branches) with nothing
 # ordering them: the login banner lands across the form.
