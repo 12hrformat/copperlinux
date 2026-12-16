@@ -105,24 +105,24 @@ echo "iwd: the unit graph survives a failed daemon"
 # these exact lines too, and a grep over the whole file would pass on the
 # assertion even if the build stopped writing the unit.
 nm_dropin=$(heredoc 'NetworkManager.service.d/10-copper-iwd.conf')
-iwd_dropin=$(heredoc 'iwd.service.d/10-copper-firstboot.conf')
+iwd_dropin=$(heredoc 'iwd.service.d/10-copper-dbus.conf')
 state_dropin=$(heredoc 'iwd.service.d/20-copper-state.conf')
 
 block_line "$nm_dropin" 'Wants=dbus.service iwd.service' \
     "NetworkManager wants iwd, so a failed iwd cannot fail NM"
 block_hasnt "$nm_dropin" 'Requires=iwd.service' \
     "NetworkManager no longer requires iwd.service"
-block_line "$nm_dropin" 'After=dbus.service iwd.service copper-firstboot.service' \
-    "NetworkManager starts after the bus, iwd and account creation"
+block_line "$nm_dropin" 'After=dbus.service iwd.service' \
+    "NetworkManager starts after the bus and iwd"
 block_line "$iwd_dropin" 'Wants=dbus.service' \
     "iwd wants the system bus"
-block_line "$iwd_dropin" 'After=dbus.service copper-firstboot.service' \
-    "iwd starts after the bus and account creation"
+block_line "$iwd_dropin" 'After=dbus.service' \
+    "iwd starts after the bus"
 has "$BUILD" 'ln -sf /lib/systemd/system/iwd.service' \
     "iwd is enabled with copper.target"
 has "$FIRSTBOOT" \
-    'Before=copper-console.service copper-network.service iwd.service NetworkManager.service' \
-    "the wizard runs before iwd and NetworkManager"
+    'After=copper-seatd.service copper-network.service iwd.service NetworkManager.service' \
+    "the wizard waits for iwd and NetworkManager"
 has "$BUILD" 'sockets.target.wants/$u' \
     "the D-Bus socket is activated for iwd and NetworkManager"
 
@@ -178,7 +178,7 @@ if [ $# -gt 0 ]; then
                etc/iwd/main.conf \
                etc/NetworkManager/conf.d/10-copper.conf \
                etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \
-               etc/systemd/system/iwd.service.d/10-copper-firstboot.conf \
+               etc/systemd/system/iwd.service.d/10-copper-dbus.conf \
                etc/systemd/system/iwd.service.d/20-copper-state.conf \
                etc/tmpfiles.d/99-copper.conf; do
         if [ -s "$root/$rel" ]; then

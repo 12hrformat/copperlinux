@@ -2744,7 +2744,7 @@ build_systemd() {
     cat > "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" <<'EOF'
 [Unit]
 Wants=dbus.service iwd.service
-After=dbus.service iwd.service copper-firstboot.service
+After=dbus.service iwd.service
 EOF
   fi
   if [ -e "$TGT/lib/systemd/system/iwd.service" ] ||
@@ -2752,10 +2752,10 @@ EOF
     ln -sf /lib/systemd/system/iwd.service \
            "$TGT/etc/systemd/system/copper.target.wants/iwd.service"
     mkdir -p "$TGT/etc/systemd/system/iwd.service.d"
-    cat > "$TGT/etc/systemd/system/iwd.service.d/10-copper-firstboot.conf" <<'EOF'
+    cat > "$TGT/etc/systemd/system/iwd.service.d/10-copper-dbus.conf" <<'EOF'
 [Unit]
 Wants=dbus.service
-After=dbus.service copper-firstboot.service
+After=dbus.service
 EOF
     # iwd carries ReadWritePaths=/var/lib/iwd. If that path is missing,
     # systemd refuses to set up the mount namespace and the daemon exits 1
@@ -3540,7 +3540,7 @@ build_iso() {
                 etc/NetworkManager/conf.d/10-copper.conf \
                 etc/iwd/main.conf usr/bin/systemctl usr/bin/ping \
                 etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \
-                etc/systemd/system/iwd.service.d/10-copper-firstboot.conf \
+                etc/systemd/system/iwd.service.d/10-copper-dbus.conf \
                 etc/systemd/system/iwd.service.d/20-copper-state.conf \
                 etc/sysctl.d/99-copper-ping.conf \
                 etc/tmpfiles.d/99-copper.conf \
