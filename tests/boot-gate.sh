@@ -199,9 +199,15 @@ grub)
         exit 2
     }
     mkdir -p "$WORK/persist-root/upper/etc" \
-             "$WORK/persist-root/upper/var/run/dbus"
+             "$WORK/persist-root/upper/var/run/dbus" \
+             "$WORK/persist-root/upper/etc/systemd/system/iwd.service.d"
     printf 'gate-user\nBoot Gate\n' > "$WORK/persist-root/upper/etc/copper-firstboot.done"
     : > "$WORK/persist-root/upper/var/run/dbus/stale-runtime-marker"
+    cat > "$WORK/persist-root/upper/etc/systemd/system/iwd.service.d/99-boot-gate.conf" <<'EOF'
+[Service]
+ExecStartPost=/bin/sh -c 'echo copper: boot-gate iwd active > /dev/ttyS0'
+ExecStopPost=/bin/sh -c 'echo copper: boot-gate iwd failed > /dev/ttyS0'
+EOF
     truncate -s 128M "$WORK/boot-gate-persist.img"
     mkfs.ext4 -F -q -L COPPER -d "$WORK/persist-root" \
         "$WORK/boot-gate-persist.img" || {
@@ -222,9 +228,14 @@ grub)
     report "$rc" "the persistent overlay cannot mask iwd's system bus socket"
     [ "$rc" -eq 0 ] || failed=1
 
-    wait_for 'Started iwd\.service' "iwd starting on the live system"; rc=$?
-    report "$rc" "iwd started successfully under systemd"
-    [ "$rc" -eq 0 ] || failed=1
+    wait_for 'copper: boot-gate iwd (active|failed)' \
+        "the iwd startup result"; rc=$?
+    if [ "$rc" -eq 0 ] && grep -q 'copper: boot-gate iwd active' "$LOG"; then
+        note_ok "iwd started successfully under systemd"
+    else
+        note_bad "iwd started successfully under systemd"
+        failed=1
+    fi
 
 # Without the handover, waiting another deadline only delays the report.
     if [ "$failed" -eq 0 ]; then

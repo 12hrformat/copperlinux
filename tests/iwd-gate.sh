@@ -106,6 +106,10 @@ has "$LIVE_INIT" 'rm -rf /mnt/merged/var/run' \
     "every boot clears stale persisted /var/run runtime state"
 has "$LIVE_INIT" 'system bus path is /var/run -> /run' \
     "the initramfs reports the runtime D-Bus path it established"
+has "$REPO/tests/boot-gate.sh" 'ExecStartPost=/bin/sh -c' \
+    "the QEMU boot test checks iwd's actual start result"
+has "$REPO/tests/boot-gate.sh" 'ExecStopPost=/bin/sh -c' \
+    "the QEMU boot test reports iwd startup failure instead of a status-line timeout"
 
 # Read the generated drop-ins, not the whole build script: build_iso asserts
 # these exact lines too, and a grep over the whole file would pass on the
