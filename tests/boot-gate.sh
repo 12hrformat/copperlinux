@@ -198,8 +198,10 @@ grub)
         echo "boot-gate: the default systemd service check needs mkfs.ext4" >&2
         exit 2
     }
-    mkdir -p "$WORK/persist-root/upper/etc"
+    mkdir -p "$WORK/persist-root/upper/etc" \
+             "$WORK/persist-root/upper/var/run/dbus"
     printf 'gate-user\nBoot Gate\n' > "$WORK/persist-root/upper/etc/copper-firstboot.done"
+    : > "$WORK/persist-root/upper/var/run/dbus/stale-runtime-marker"
     truncate -s 128M "$WORK/boot-gate-persist.img"
     mkfs.ext4 -F -q -L COPPER -d "$WORK/persist-root" \
         "$WORK/boot-gate-persist.img" || {
@@ -213,6 +215,15 @@ grub)
 # The handover is stricter than any prompt: /init must find the medium.
     wait_for 'copper: handing over to systemd \(PID 1\)' "the initramfs handover"; rc=$?
     report "$rc" "GRUB, the kernel, the initramfs and the overlay reached PID 1"
+    [ "$rc" -eq 0 ] || failed=1
+
+    wait_for 'copper: system bus path is /var/run -> /run' \
+        "the live overlay fixing the legacy D-Bus socket path"; rc=$?
+    report "$rc" "the persistent overlay cannot mask iwd's system bus socket"
+    [ "$rc" -eq 0 ] || failed=1
+
+    wait_for 'Started iwd\.service' "iwd starting on the live system"; rc=$?
+    report "$rc" "iwd started successfully under systemd"
     [ "$rc" -eq 0 ] || failed=1
 
 # Without the handover, waiting another deadline only delays the report.

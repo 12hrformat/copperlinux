@@ -10,6 +10,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 BUILD="$REPO/iso/build.sh"
 WIFI="$REPO/iso/network/copper-wifi"
 FIRSTBOOT="$REPO/iso/systemd/copper-firstboot.service"
+LIVE_INIT="$REPO/iso/live/init"
 PASSWD="$REPO/iso/rootfs-overlay/etc/passwd"
 GROUP="$REPO/iso/rootfs-overlay/etc/group"
 SHADOW="$REPO/iso/rootfs-overlay/etc/shadow"
@@ -67,7 +68,7 @@ block_hasnt() { # block_hasnt <block> <exact-line> <description>
     fi
 }
 
-for f in "$BUILD" "$WIFI" "$FIRSTBOOT" "$PASSWD" "$GROUP" "$SHADOW" "$TMPFILES"; do
+for f in "$BUILD" "$WIFI" "$FIRSTBOOT" "$LIVE_INIT" "$PASSWD" "$GROUP" "$SHADOW" "$TMPFILES"; do
     [ -f "$f" ] || { echo "  FAIL  $f is missing"; exit 1; }
 done
 
@@ -100,6 +101,11 @@ has "$WIFI" 'systemctl start iwd' \
     "the menu can start iwd before opening iwctl"
 
 echo "iwd: the unit graph survives a failed daemon"
+
+has "$LIVE_INIT" 'rm -rf /mnt/merged/var/run' \
+    "every boot clears stale persisted /var/run runtime state"
+has "$LIVE_INIT" 'system bus path is /var/run -> /run' \
+    "the initramfs reports the runtime D-Bus path it established"
 
 # Read the generated drop-ins, not the whole build script: build_iso asserts
 # these exact lines too, and a grep over the whole file would pass on the
