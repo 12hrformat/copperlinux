@@ -116,11 +116,10 @@ done
 
 # Driver symbols are discovered from the pinned kernel Kconfig tree, rather
 # than a manually maintained list of chipset names.
-if grep -Fq 'find "$KD/drivers/net/wireless"' "$BUILD" \
-   && grep -Fq 'tristate([[:space:]]|$)' "$BUILD"; then
-    ok "wireless driver symbols are discovered from Kconfig"
+if grep -Fq 'find "$KD/drivers/net/wireless"' "$BUILD" && grep -Fq '(menuconfig|config)' "$BUILD" && grep -Fq 'config[[:space:]]+WLAN_VENDOR_' "$BUILD"; then
+    ok "wireless driver groups and symbols are discovered from Kconfig"
 else
-    bad "wireless driver symbols are discovered from Kconfig"
+    bad "wireless driver groups and symbols are discovered from Kconfig"
 fi
 
 echo

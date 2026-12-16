@@ -592,13 +592,14 @@ build_kernel() {
       scripts/config --enable "$wireless_sym"
     done < <(find "$KD/drivers/net/wireless" -type f -name 'Kconfig*' -print0 \
       | xargs -0 awk '
-          /^[[:space:]]*config[[:space:]]+/ { symbol=$2 }
+          /^[[:space:]]*(menuconfig|config)[[:space:]]+/ { symbol=$2 }
           /^[[:space:]]*tristate([[:space:]]|$)/ && symbol != "" { print symbol }
         ' | sort -u)
     while IFS= read -r wireless_sym; do
       scripts/config --enable "$wireless_sym"
-    done < <(awk '/^config[[:space:]]+WLAN_VENDOR_/ { print $2 }' \
-      "$KD/drivers/net/wireless/Kconfig" | sort -u)
+    done < <(find "$KD/drivers/net/wireless" -type f -name 'Kconfig*' -print0 \
+      | xargs -0 awk '/^[[:space:]]*config[[:space:]]+WLAN_VENDOR_/ { print $2 }' \
+      | sort -u)
     # vmxnet3 was renamed at some point around 6.12; asking for both names
     # costs nothing, since kconfig drops whichever one doesn't exist.
     #
