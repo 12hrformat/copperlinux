@@ -88,6 +88,15 @@ mkdir -p "$TGT/bin" "$TGT/sbin" "$TGT/usr/bin" "$TGT/usr/sbin" "$TGT/lib" \
          "$TGT/usr/lib/x86_64-linux-gnu" "$TGT/usr/share" "$TGT/etc" \
          "$TGT/run" "$TGT/tmp" "$TGT/home" "$TGT/root" "$TGT/var/log" \
          "$TGT/mnt" "$TGT/boot" "$TGT/dev"
+# The GUI closure leaves NetworkManager and iwd units in usr/lib/systemd/system;
+# the stage's drop-ins and enables only run when those unit names are present.
+mkdir -p "$TGT/usr/lib/systemd/system"
+printf '[Unit]\nDescription=NetworkManager test unit\n[Service]\nExecStart=/bin/sh\n' \
+    > "$TGT/usr/lib/systemd/system/NetworkManager.service"
+printf '[Unit]\nDescription=iwd test unit\n[Service]\nExecStart=/bin/sh\n' \
+    > "$TGT/usr/lib/systemd/system/iwd.service"
+printf '#!/bin/sh\nexit 0\n' > "$TGT/usr/sbin/NetworkManager"
+chmod 0755 "$TGT/usr/sbin/NetworkManager"
 mkdir -p "$WORK" "$DL"
 mknod -m 666 "$TGT/dev/null" c 1 3 2>/dev/null \
     || cp -a /dev/null "$TGT/dev/null" 2>/dev/null || true
@@ -122,8 +131,17 @@ printf '[Unit]\nDescription=placeholder\n' > "$TGT/usr/lib/systemd/user/dconf.se
 
 # build_rootfs overwrites /etc/group and the appending stage skips, so the fixture must carry _seatd or the good run fails; sabotage deletes it.
 # The sabotage suite deletes the line to prove the assertion fires.
-printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\n_seatd:x:999:\n' \
+printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\n_seatd:x:999:\nsystemd-network:x:990:\nsystemd-resolve:x:991:\nsystemd-timesync:x:992:\nsystemd-journal:x:993:\nsystemd-coredump:x:994:\npulse:x:995:\n' \
     > "$TGT/etc/group"
+printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n_seatd:x:998:998:seatd:/nonexistent:/bin/false\nsystemd-network:x:990:990:systemd Network Management:/nonexistent:/bin/false\nsystemd-resolve:x:991:991:systemd Resolver:/nonexistent:/bin/false\nsystemd-timesync:x:992:992:systemd Time Synchronization:/nonexistent:/bin/false\nsystemd-journal:x:993:993:systemd Journal:/nonexistent:/bin/false\nsystemd-coredump:x:994:994:systemd Coredump:/nonexistent:/bin/false\npulse:x:995:995:PulseAudio:/nonexistent:/bin/false\n' \
+    > "$TGT/etc/passwd"
+# build_rootfs would have copied these; this gate runs build_systemd directly.
+mkdir -p "$TGT/etc/tmpfiles.d" "$TGT/etc/sysctl.d" \
+         "$TGT/lib/firmware" "$TGT/usr/lib/firmware"
+cp -a "$ROOT/rootfs-overlay/etc/tmpfiles.d/99-copper.conf" "$TGT/etc/tmpfiles.d/"
+cp -a "$ROOT/rootfs-overlay/etc/sysctl.d/99-copper-ping.conf" "$TGT/etc/sysctl.d/"
+printf 'regulatory database\n' > "$TGT/lib/firmware/regulatory.db"
+printf 'signature\n' > "$TGT/lib/firmware/regulatory.db.p7s"
 
 STUB="$TMP/bin"; mkdir -p "$STUB"
 cat > "$STUB/apt-get" <<'STUBEOF'
@@ -348,7 +366,9 @@ for want in \
     getty.target.wants/getty@tty3.service \
     getty.target.wants/getty@tty4.service \
     getty.target.wants/getty@tty5.service \
-    getty.target.wants/getty@tty6.service
+    getty.target.wants/getty@tty6.service \
+    copper.target.wants/NetworkManager.service \
+    copper.target.wants/iwd.service
 do
     if [ -L "$TGT/etc/systemd/system/$want" ]; then
         ok "wired $want"
@@ -356,6 +376,72 @@ do
         bad "wired $want" "not a symlink"
     fi
 done
+
+# ---- iwd and NetworkManager runtime state --------------------------------
+# NetworkManager only wants iwd (never Requires=): a failed iwd must not cancel
+# NM, and iwd's drop-ins declare its D-Bus ordering and state directories.
+if grep -qx 'Wants=dbus.service iwd.service' \
+        "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+   && grep -qx 'After=dbus.service iwd.service' \
+        "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+   && ! grep -q '^Requires=' \
+        "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+   && grep -qx 'Wants=dbus.service' \
+        "$TGT/etc/systemd/system/iwd.service.d/10-copper-dbus.conf" \
+   && grep -qx 'After=dbus.service' \
+        "$TGT/etc/systemd/system/iwd.service.d/10-copper-dbus.conf"; then
+    ok "NetworkManager wants iwd and both order after dbus; iwd failure cannot fail NM"
+else
+    bad "NetworkManager wants iwd and both order after dbus; iwd failure cannot fail NM" \
+        "$(cat "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+               "$TGT/etc/systemd/system/iwd.service.d/10-copper-dbus.conf" 2>&1 \
+           | tr '\n' '|')"
+fi
+if [ -d "$TGT/var/lib/iwd" ] && [ -d "$TGT/var/lib/ead" ] \
+   && [ -s "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" ] \
+   && grep -qx 'StateDirectory=iwd' \
+        "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
+   && grep -qx 'StateDirectory=ead' \
+        "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
+   && grep -qx 'StateDirectoryMode=0700' \
+        "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf"; then
+    ok "iwd declares its state dirs and /var/lib/iwd + /var/lib/ead exist in the image"
+else
+    bad "iwd declares its state dirs and /var/lib/iwd + /var/lib/ead exist in the image" \
+        "$(ls -ld "$TGT/var/lib/iwd" "$TGT/var/lib/ead" 2>&1 | tr '\n' '|')"
+fi
+for acct in systemd-network systemd-resolve systemd-timesync \
+            systemd-journal systemd-coredump pulse; do
+    if grep -q "^$acct:" "$TGT/etc/passwd" \
+       && grep -q "^$acct:" "$TGT/etc/group"; then
+        ok "$acct is present in passwd and group for the packaged tmpfiles owners"
+    else
+        bad "$acct is present in passwd and group for the packaged tmpfiles owners" \
+            "$(grep -E "^$acct:" "$TGT/etc/passwd" "$TGT/etc/group" 2>&1 | tr '\n' '|')"
+    fi
+done
+if [ -s "$TGT/etc/tmpfiles.d/99-copper.conf" ] \
+   && [ -s "$TGT/etc/sysctl.d/99-copper-ping.conf" ] \
+   && grep -qx 'net.ipv4.ping_group_range = 0 2147483647' \
+        "$TGT/etc/sysctl.d/99-copper-ping.conf"; then
+    ok "tmpfiles and ping sysctl configs are staged in the image"
+else
+    bad "tmpfiles and ping sysctl configs are staged in the image" \
+        "$(ls -l "$TGT/etc/tmpfiles.d/99-copper.conf" \
+                  "$TGT/etc/sysctl.d/99-copper-ping.conf" 2>&1 | tr '\n' '|')"
+fi
+if [ -s "$TGT/lib/firmware/regulatory.db" ] \
+   && [ -s "$TGT/usr/lib/firmware/regulatory.db" ] \
+   && [ -s "$TGT/lib/firmware/regulatory.db.p7s" ] \
+   && [ -s "$TGT/usr/lib/firmware/regulatory.db.p7s" ]; then
+    ok "regulatory.db and its signature are present in both firmware roots"
+else
+    bad "regulatory.db and its signature are present in both firmware roots" \
+        "$(ls -l "$TGT/lib/firmware/regulatory.db" \
+                  "$TGT/usr/lib/firmware/regulatory.db" \
+                  "$TGT/lib/firmware/regulatory.db.p7s" \
+                  "$TGT/usr/lib/firmware/regulatory.db.p7s" 2>&1 | tr '\n' '|')"
+fi
 
 # The splash needs an owner at sysinit and a quit ordered before wizard/console, so the hand-off direction is checked too.
 # The daemon runs during sysinit so the first status line cannot scroll the splash away.
