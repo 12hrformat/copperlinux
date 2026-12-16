@@ -357,7 +357,7 @@ has iso/live/init '/bin/busybox readlink -f "$cand"' \
     "live init resolves a COPPER by-label link before protecting the boot disk"
 has tests/persist.sh 'a sibling partition on the USB boot stick can be a persistence upper' \
     "persistence tests cover a same-stick COPPER data partition"
-has iso/firstboot/copper-firstboot.c 'use a separate ext4 partition labeled COPPER' \
+has iso/firstboot/copper-firstboot.c 'on the boot USB' \
     "the first-boot message explains same-stick persistence setup"
 has iso/firstboot/copper-firstboot.c '#define PERSIST_UPPER_SUBDIR "upper"' \
     "the wizard carries the answers into that same upper/ directory"

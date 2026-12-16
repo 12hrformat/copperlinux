@@ -1,63 +1,55 @@
-# Copper Linux handoff
+# Copper Linux agent handoff
 
-Updated: 2026-12-14 (Asia/Calcutta)
+Updated: 2026-12-17 (Asia/Calcutta)
 
-## Current state
+## Current branch and guardrails
 
 - Branch: `fix/wifi`, tracking `origin/fix/wifi`.
 - PR: [#12 — fix/wifi](https://github.com/12hrformat/copperlinux/pull/12), open against `main`.
-- Latest commit: `dbe2e59` (`Update systemd sabotage for serial console`).
-- Git operations must be done from PowerShell. This working tree contains unrelated untracked scratch/build files; never stage them with `git add .`.
-- Do not cherry-pick Farcrowx's commits from `main`. The SCSI QEMU fix on this branch independently adds a WWN to its emulated SAS disk.
+- Latest pushed commit: `4294437` — `Check firmware payload instead of stripped documentation`.
+- Use PowerShell for every Git commit and push. Stage named files only.
+- Do not cherry-pick Farcrowx's `main` commits; the current SCSI QEMU fix independently adds a WWN to the emulated SAS disk.
+- The tree contains unrelated untracked scratch/build outputs. Do not stage them.
+- **Uncommitted local diff to inspect before any build/commit:** `git diff -- iso/build.sh` currently adds `usr/share/doc/linux-firmware` and `usr/share/doc/wireless-regdb` back to the required ISO payload list. `4294437` intentionally removed those documentation requirements because the rootfs strips package docs. Do not commit the local diff as-is; check its origin and preserve it only if intentionally wanted.
 
-## User requirements
+## User priorities and requirements
 
-1. Remove Copper-init completely; systemd must be PID 1.
-2. Fix physical USB live boot and same-stick persistence without weakening boot-disk protection.
-3. Provide a usable Wi-Fi menu with scan/connect/hotspot and `iwctl`; broad chipset support is desired, but cannot be guaranteed for every adapter.
-4. Start network services after first-user setup, show a usable login/TTY, and start the GUI after login.
-5. Investigate the reported PulseAudio startup failure.
+1. Make live USB boot and persistence reliable without allowing the boot device to be erased accidentally.
+2. Make persistence work on SCSI, SATA, IDE, and USB storage, including the user's same-boot-USB use case.
+3. Make broad Wi-Fi support usable with a scan/connect/hotspot menu and `iwctl`; chipsets still depend on kernel drivers and firmware.
+4. Investigate the earlier PulseAudio startup report after storage and Wi-Fi.
+5. Keep systemd as PID 1, start services after first-user setup, provide visible TTYs, and start the GUI after login.
 
 ## Implemented on `fix/wifi`
 
-- `iso/src-init/copper-init.c` and `/etc/copper-init` were removed. Live init switches root directly to systemd; build/readback checks require systemd at `/sbin/init` and reject stale Copper-init files.
-- Systemd owns first boot, network, login, and power operations. The wizard uses `/dev/console` so serial boot tests can see it; the first-boot unit conflicts with tty1 and serial gettys. User login on tty1 starts XFCE; tty2–tty6 stay available.
-- Wi-Fi packages, firmware, regulatory database, and broad built-in kernel driver options are requested. NetworkManager is configured to use iwd. `copper-wifi` starts inactive managers with systemctl and reports failures; desktop entry exposes scan/connect/hotspot/iwctl.
-- The boot gate's mptsas SAS1068 disk now has a nonzero WWN, allowing QEMU's controller to enumerate the disk. This is a QEMU test-device fix, not a change to physical storage discovery.
-- USB live-media retry, persistence protection/discovery, rescue commands, audio launchers, and other adjacent systemd migration updates are present in the PR.
+- Copper-init was removed. The live init switches root directly to systemd; build and readback checks enforce systemd as PID 1.
+- The firstboot user is added to `netdev`, and the image defines `netdev`, for iwd's D-Bus policy.
+- NetworkManager uses iwd. The Wi-Fi launcher scans/connects and offers hotspot and `iwctl` controls. The build retains broad `linux-firmware` payloads and the regulatory database; it no longer strips vendor firmware directories.
+- Live persistence lookup is label-based (`COPPER`), probes `/sys/class/block`, refreshes mdev and retries for up to 30 seconds. It is intended to be bus-independent when the kernel exposes the disk.
+- Firstboot enumerates common disk naming families (`sd`, `hd`, `vd`, `xvd`, `nvme`, `mmcblk`, `pmem`, `ubd`, `dasd`) for blank whole-disk persistence. Existing/partitioned storage requires an explicit pick and `ERASE`.
+- Firstboot can offer an unused sibling partition on the boot USB. It excludes the ISO partition and entire boot device; formatting that sibling requires an explicit `ERASE`.
+- The systemd test fixture now includes `netdev`; the sabotage suite checks that removing it is detected.
+- The ISO gate no longer requires `wpa_supplicant`, which the build intentionally removes while configuring the iwd backend. It still requires iwd, firmware directories, and regulatory database files.
 
-## Verification
+## Verification and current CI
 
-- CI run [#322](https://github.com/12hrformat/copperlinux/actions/runs/49351363205) succeeded: image build, ISO readback, default boot, USB mass-storage boot, SCSI persistence discovery, first-boot wizard visibility, and systemd PID 1 boot all passed. The checks job also passed after the systemd sabotage test was updated for the new serial-getty conflict.
-- Earlier CI failures exposed and led to fixes: the SCSI emulated disk lacked a WWN; the serial wizard gate could not see a wizard pinned to tty1; then a sabotage fixture expected the old `Conflicts=` line. Do not report those earlier failures as unresolved on the latest commit.
-- Rootless/structural local checks passed: config gate, kernel config gate (201 assertions), systemd gate, network, console/font, bootloader, Plymouth, polkit, and shutdown gates. Systemd sabotage gate passed after its fixture update.
-- No physical USB/Wi-Fi/audio device validation has been done. CI QEMU USB success proves the tested virtual xHCI path, not every physical USB controller.
+- Local `tests/persist.sh` passed under WSL root, including same-USB sibling partition safety and upper discovery.
+- Local `tests/iwd-gate.sh`, `tests/systemd-gate.sh`, and `tests/systemd-gate-sabotage.sh` passed.
+- `tests/kernel-gate.sh` passed with 219 checks (157 asserted kernel symbols); shell syntax and `git diff --check` passed.
+- CI run [49875117415](https://github.com/12hrformat/copperlinux/actions/runs/49875117415) failed because the ISO check required removed `wpa_supplicant`; its checks job was canceled after the systemd fixture lacked `netdev`. Fixed by `e260abc`.
+- CI run [49879120902](https://github.com/12hrformat/copperlinux/actions/runs/49879120902) failed because the ISO check required package documentation stripped by the image; fixed by `4294437`.
+- CI run [49881360498](https://github.com/12hrformat/copperlinux/actions/runs/49881360498): the build job completed successfully, including ISO creation/upload, default boot, USB mass-storage boot, SCSI persistence, wizard boot, and systemd PID 1 boot. The checks job failed on two stale tests: `persist-sabotage.sh` had exact-text edits for the old blank-disk condition, and `config-gate.sh` expected the old USB persistence wording. Local fixes are in the uncommitted tree: sabotage matches now include `is_partition_device()`, and config gate checks the current "on the boot USB" message. `config-gate.sh` passed locally; rerun `persist-sabotage.sh` and push both fixes before expecting green CI.
+- CI's current `--usb` test uses a second USB mass-storage disk as the `COPPER` persistence disk. User preference is persistence on the same boot USB stick; sibling-partition behavior currently has structural persistence tests, not a full QEMU reboot/persistence test.
+- There is currently no dedicated QEMU persistence scenario for SATA or IDE. The latest SCSI QEMU scenario passed, but broader bus coverage is still required before claiming all four requested transports are verified.
+- No physical USB or Wi-Fi hardware test has been performed. The user confirmed Wi-Fi troubleshooting is in a VM; the VM does not expose the host's radio by default, so a missing WLAN interface there is expected unless a USB/PCI Wi-Fi adapter is passed through. VM virtual Ethernet can still provide internet.
+- User reports `iwctl station list` in the VM still shows no device. This does not establish a Copper driver failure: current QEMU/VM configurations provide an emulated Ethernet adapter, not a WLAN radio, so iwd has no station device to list. To test station mode, pass through a USB Wi-Fi adapter or supported PCI WLAN device; otherwise test wired internet over the VM's virtual Ethernet. Do not claim Wi-Fi station mode works in the VM based only on iwd starting.
+- A local full ISO build was attempted in WSL but stopped while it was rebuilding the toolchain from scratch. CI is the current actual ISO build/readback evidence.
 
-## Newly reported runtime problems — unresolved
+## Next actions
 
-User-provided VMware screenshots show the fresh image still has failed units:
-
-- `iwd.service` repeatedly exits with status 1 from `/usr/libexec/iwd`. `NetworkManager.service` then fails its dependency on iwd. The screenshots do not show iwd's stderr or the journal's first failure reason, so the precise cause is not established. Obtain `systemctl status iwd -l` and `journalctl -b -u iwd --no-pager` from the VM before deciding on a fix.
-- `systemd-tmpfiles-setup-dev-early.service`, `systemd-tmpfiles-setup-dev.service`, and `systemd-tmpfiles-setup.service` are listed failed. Their logs were not included; inspect `systemctl status` and `journalctl -b -u 'systemd-tmpfiles-setup*'` next. These failures may affect device nodes and services; investigate before claiming runtime health.
-- Kernel log reports `regulatory.db` missing and cfg80211 fails to load it. The build currently asserts firmware presence but runtime screenshot shows the regulatory database is absent/unavailable. Verify actual ISO paths/package payload and fix readback assertions.
-- Screenshot shows `copper-network.service` started successfully. Do not conflate that wired DHCP service with failed iwd/NetworkManager Wi-Fi units.
-- Audio hardware is detected in the screenshot (Ensoniq AudioPCI ENS1371), but working PulseAudio playback is not proven.
-
-## Runtime fixes in the working tree (boot validation still required)
-
-These address the screenshots above; none has been proven in a rebuilt ISO yet:
-
-- tty1 keeps `agetty --noclear`, so boot/systemd messages stay visible. After the wizard writes `/etc/copper-firstboot.done`, `copper-console` autologins that account; before the marker (or if the wizard failed) it falls back to a plain login prompt.
-- `/etc/skel/.bash_profile` no longer execs `startxfce`: autologin lands in a shell, and the desktop is opt-in.
-- `ping` now comes from `iputils-ping`, with `net.ipv4.ping_group_range = 0 2147483647`, so ordinary users can open ping sockets without sudo.
-- iwd gets `/var/lib/iwd` in the image, an `/etc/tmpfiles.d` rule, and a `StateDirectory=iwd` drop-in. NetworkManager no longer `Requires=iwd.service`, so a failed iwd cannot fail NM as well.
-- The rootfs stage no longer deletes `regulatory.db`/`regulatory.db.p7s`; the systemd stage installs the database into both firmware roots and the ISO stage asserts it.
-- The system accounts the packaged tmpfiles rules expect (systemd-network, systemd-journal, etc.) are now in the overlay's passwd/group/shadow, and the runtime directories are created at build time.
-- `tests/iwd-gate.sh` is the standalone iwd gate: rootless source checks by default, optional `--root DIR` tree checks, and it runs from `tests/branch-gate.sh` and the build workflow.
-
-Next actions
-
-1. Fix/verify runtime iwd, NetworkManager, tmpfiles, and regulatory database failures using the missing journal details; add image-build assertions for required installed files/units.
-2. Boot a rebuilt ISO in VMware/QEMU and inspect `systemctl --failed`, iwd/NM logs, tmpfiles logs, `rfkill`, Wi-Fi device detection, and audio playback.
-3. Keep CI run #322 as a pass for its listed QEMU and gate coverage only; do not claim the screenshot's runtime failures are resolved.
-4. Continue to use PowerShell for all Git commits/pushes and stage only named intended files.
+1. Run `tests/persist-sabotage.sh` after its fixture fix; then commit/push the two stale-gate fixes and inspect the next CI run.
+2. Add QEMU `boot-gate.sh` persistence scenarios for SATA and IDE. Add a same-boot-USB sibling-partition persistence/reboot scenario; retain the existing second-USB-disk test, SCSI persistence test, and CD-ROM boot tests.
+3. Prove persistence through the normal systemd handover and across reboot for each requested bus; do not infer runtime persistence from disk enumeration alone.
+4. Keep the `COPPER` label, boot-device protection, and explicit `ERASE` safeguards. Never auto-format the boot device or an existing partition.
+5. Inspect the unstaged `iso/build.sh` diff before modifying or committing; do not stage unrelated artifacts.
+6. Use PowerShell for Git operations and push only intended files to `fix/wifi`.
