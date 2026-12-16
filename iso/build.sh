@@ -962,6 +962,13 @@ build_copper() {
 build_rootfs() {
   echo "==> rootfs config"
   cp -a "$ROOT/rootfs-overlay/." "$TGT/"
+  # The cached work tree may contain the final /var/run -> /run compatibility
+  # link from a previous image stage. Keep /var/run a directory while later
+  # package roots (notably gui-root) are merged into this staged root.
+  if [ -L "$TGT/var/run" ]; then
+    rm -f "$TGT/var/run"
+  fi
+  mkdir -p "$TGT/var/run"
   # A cached work tree may predate systemd-only boot. Do not let its init
   # selector or executable survive in the image.
   rm -f "$TGT/etc/copper-init" "$TGT/usr/bin/copper-init"

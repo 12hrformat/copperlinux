@@ -128,12 +128,24 @@ has "$BUILD" 'sockets.target.wants/$u' \
 
 echo "iwd: missing state cannot kill the service again"
 
+has "$BUILD" 'rm -f "$TGT/var/run"' \
+    "the rootfs stage clears a cached compatibility link before package layers merge"
+rootfs_stage_line=$(grep -n '^build_rootfs()' "$BUILD" | cut -d: -f1)
+reset_link_line=$(grep -n 'rm -f "$TGT/var/run"' "$BUILD" | cut -d: -f1)
+systemd_stage_line=$(grep -n '^build_systemd()' "$BUILD" | cut -d: -f1)
+compat_link_line=$(grep -n 'ln -sfn /run "$TGT/var/run"' "$BUILD" | cut -d: -f1)
+if [ -n "$rootfs_stage_line" ] && [ -n "$reset_link_line" ] &&
+   [ -n "$systemd_stage_line" ] && [ -n "$compat_link_line" ] &&
+   [ "$reset_link_line" -gt "$rootfs_stage_line" ] &&
+   [ "$reset_link_line" -lt "$systemd_stage_line" ]; then
+    ok "the cached compatibility link is reset before layers merge"
+else
+    bad "the cached compatibility link is reset before layers merge"
+fi
 has "$BUILD" 'ln -sfn /run "$TGT/var/run"' \
     "the image maps iwd's legacy /var/run socket path to /run"
 has "$BUILD" 'cp -a "$TGT/var/run/." "$TGT/run/"' \
     "the image preserves staged runtime files when fixing /var/run"
-systemd_stage_line=$(grep -n '^build_systemd()' "$BUILD" | cut -d: -f1)
-compat_link_line=$(grep -n 'ln -sfn /run "$TGT/var/run"' "$BUILD" | cut -d: -f1)
 if [ -n "$systemd_stage_line" ] && [ -n "$compat_link_line" ] &&
    [ "$compat_link_line" -gt "$systemd_stage_line" ]; then
     ok "the /var/run compatibility link is applied after package layers are staged"
