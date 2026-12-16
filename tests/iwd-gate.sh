@@ -128,6 +128,11 @@ has "$BUILD" 'sockets.target.wants/$u' \
 
 echo "iwd: missing state cannot kill the service again"
 
+has "$BUILD" 'ln -sfn /run "$TGT/var/run"' \
+    "the image maps iwd's legacy /var/run socket path to /run"
+has "$BUILD" 'cp -a "$TGT/var/run/." "$TGT/run/"' \
+    "the image preserves staged runtime files when fixing /var/run"
+
 block_line "$state_dropin" 'StateDirectory=iwd' \
     "systemd recreates /var/lib/iwd even if tmpfiles did not run"
 block_line "$state_dropin" 'StateDirectory=ead' \
@@ -188,6 +193,11 @@ if [ $# -gt 0 ]; then
     [ -d "$root" ] || { echo "  FAIL  $root is not a directory"; exit 1; }
 
     echo "iwd: checking the staged tree at $root"
+    if [ -L "$root/var/run" ] && [ "$(readlink "$root/var/run")" = /run ]; then
+        ok "the staged image maps /var/run to /run for iwd's system bus"
+    else
+        bad "the staged image maps /var/run to /run for iwd's system bus"
+    fi
     for rel in usr/libexec/iwd \
                usr/lib/systemd/system/iwd.service \
                usr/share/dbus-1/system-services/net.connman.iwd.service \

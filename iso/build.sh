@@ -962,6 +962,16 @@ build_copper() {
 build_rootfs() {
   echo "==> rootfs config"
   cp -a "$ROOT/rootfs-overlay/." "$TGT/"
+  # ELL (used by iwd) opens the system bus at /var/run/dbus when no address is
+  # configured. Keep the traditional path pointed at /run, where systemd and
+  # dbus.socket create the live socket. Some staged roots have /var/run as a
+  # real directory; preserve any staged contents before replacing it.
+  mkdir -p "$TGT/run" "$TGT/var"
+  if [ -d "$TGT/var/run" ] && [ ! -L "$TGT/var/run" ]; then
+    cp -a "$TGT/var/run/." "$TGT/run/"
+    rm -rf "$TGT/var/run"
+  fi
+  ln -sfn /run "$TGT/var/run"
   # A cached work tree may predate systemd-only boot. Do not let its init
   # selector or executable survive in the image.
   rm -f "$TGT/etc/copper-init" "$TGT/usr/bin/copper-init"
