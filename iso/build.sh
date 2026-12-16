@@ -161,16 +161,35 @@ tree_hash() {      # tree_hash <dir>
 }
 
 fetch() {                   # fetch url -> prints tarball path (stdout only)
-  local url="$1"
-  local f="$DL/${1##*/}"
-  [ -s "$f" ] && { echo "$f"; return; }
-  echo "  < $url" >&2
-  # Download to the side and rename: an interrupted wget leaves a partial
-  # file, and the existence test above would trust that file forever after.
-  wget -t 3 -O "$f.part" "$url"
-  [ -s "$f.part" ] || { echo "fetch failed: $url" >&2; exit 1; }
-  mv "$f.part" "$f"
-  echo "$f"
+  local first="$1" f="$DL/${1##*/}" url expected="${FETCH_SHA256:-}" timeout="${FETCH_TIMEOUT:-}"
+  shift
+  if [ -s "$f" ]; then
+    if [ -z "$expected" ] || [ "$(sha256sum "$f" | awk '{print $1}')" = "$expected" ]; then
+      echo "$f"; return
+    fi
+    echo "fetch: cached $f failed SHA-256; downloading again" >&2
+    rm -f "$f"
+  fi
+  set -- "$first" "$@"
+  for url do
+    echo "  < $url" >&2
+    # Download to the side and rename only after size/hash validation; a failed
+    # mirror cannot leave a partial archive that the cache trusts on next run.
+    if [ -n "$timeout" ]; then
+      wget -t 2 -T "$timeout" -O "$f.part" "$url" || :
+    else
+      wget -t 3 -O "$f.part" "$url" || :
+    fi
+    if [ -s "$f.part" ] && { [ -z "$expected" ] || [ "$(sha256sum "$f.part" | awk '{print $1}')" = "$expected" ]; }; then
+      mv -f "$f.part" "$f"
+      echo "$f"
+      return
+    fi
+    rm -f "$f.part"
+    echo "fetch: source failed or returned an invalid archive; trying next source" >&2
+  done
+  echo "fetch failed: all sources exhausted for ${1##*/}" >&2
+  exit 1
 }
 
 unpack() {                  # unpack tarball -> prints its dir
@@ -562,7 +581,10 @@ build_musl() {
   if [ "$musl_ok" != 1 ]; then
     echo "==> musl"
     local MT MD
-    MT=$(fetch "https://musl.libc.org/releases/musl-1.2.5.tar.gz")
+    MT=$(FETCH_SHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 FETCH_TIMEOUT=20 \
+      fetch "https://musl.libc.org/releases/musl-1.2.5.tar.gz" \
+            "https://sources.voidlinux.org/musl-1.2.5/musl-1.2.5.tar.gz" \
+            "https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz")
     MD=$(unpack "$MT")
     pushd "$MD" >/dev/null
       # The tools stage is linked statically via CFLAGS/LDFLAGS below, but a

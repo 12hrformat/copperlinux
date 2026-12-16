@@ -55,6 +55,12 @@ has iso/build.sh 'network-manager wpasupplicant iwd iw dnsmasq-base nftables' \
     "the image stages Wi-Fi managers and hotspot DHCP/firewall support"
 has iso/build.sh 'iputils-ping curl rfkill linux-firmware wireless-regdb' \
     "the image stages curl, rfkill, ping and the regulatory database"
+has iso/build.sh 'sources.voidlinux.org/musl-1.2.5/musl-1.2.5.tar.gz' \
+    "musl has an independent source mirror fallback"
+has iso/build.sh 'FETCH_SHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4' \
+    "musl downloads are verified against the pinned source checksum"
+has iso/build.sh 'FETCH_TIMEOUT=20' \
+    "an unreachable musl source does not stall all fallback attempts"
 has iso/rootfs-overlay/etc/sysctl.d/99-copper-ping.conf \
     'net.ipv4.ping_group_range = 0 2147483647' \
     "unprivileged ping is enabled without a setuid helper"
