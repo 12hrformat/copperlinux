@@ -193,6 +193,18 @@ fi
 
 echo "iwd: the regulatory database reaches the firmware loader"
 
+has "$BUILD" 'iputils-ping linux-firmware wireless-regdb' \
+    "the ISO stages the broad Linux firmware and regulatory packages"
+hasnt "$BUILD" 'rm -rf "$fw/ath9k_htc"' \
+    "the build does not strip Qualcomm/Atheros USB firmware"
+hasnt "$BUILD" '"$fw/rtwlwifi" "$fw/rtw88" "$fw/rtw89"' \
+    "the build does not strip Realtek firmware"
+hasnt "$BUILD" '"$fw/brcm"' \
+    "the build does not strip Broadcom firmware"
+hasnt "$BUILD" '"$fw/mediatek" "$fw/mrvl"' \
+    "the build does not strip MediaTek or Marvell firmware"
+hasnt "$BUILD" 'iwlwifi-*.ucode.zst' \
+    "the build retains compressed Intel firmware variants"
 hasnt "$BUILD" 'regulatory.db regulatory.db.p7s )' \
     "the stale-firmware sweep keeps regulatory.db"
 has "$BUILD" 'lib/firmware/regulatory.db' \

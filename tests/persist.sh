@@ -471,6 +471,41 @@ fi
 rm -rf "$ROOT/sys/block/xvda" "$ROOT/sys/block/pmem0" \
        "$ROOT/sys/block/dasda" "$ROOT/sys/block/zram0"
 
+# 12b. A second partition on the boot USB can hold persistence. The ISO
+# partition itself remains excluded and choosing the sibling still requires
+# typing ERASE because it is an existing partition.
+mkdir -p "$ROOT/sys/block/sdz/sdz1" "$ROOT/sys/block/sdz/sdz2" \
+         "$ROOT/sys/class/block/sdz1" "$ROOT/sys/class/block/sdz2"
+echo 1 > "$ROOT/sys/block/sdz/sdz1/partition"
+echo 2 > "$ROOT/sys/block/sdz/sdz2/partition"
+echo 1 > "$ROOT/sys/class/block/sdz1/partition"
+echo 2 > "$ROOT/sys/class/block/sdz2/partition"
+echo 1048576 > "$ROOT/sys/class/block/sdz1/size"
+echo 20971520 > "$ROOT/sys/class/block/sdz2/size"
+run_wizard "Disk to keep files on|sdz2" \
+           "Type ERASE (capital letters) to go ahead|ERASE" \
+           "Press Enter to continue|"
+if printf '%s' "$out" | grep -q 'sdz2'; then
+    ok "the unused sibling partition on the boot USB was offered"
+else
+    bad "the unused sibling partition on the boot USB was not offered"
+    show
+fi
+if grep -q -- '-q -F -L COPPER /dev/sdz2' "$ROOT/calls/mkfs"; then
+    ok "USB persistence formatted only the selected sibling partition"
+else
+    bad "USB persistence did not format the selected sibling partition"
+    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
+fi
+if grep -q -- '-q -F -L COPPER /dev/sdz1' "$ROOT/calls/mkfs" || \
+   grep -q -- '-q -F -L COPPER /dev/sdz ' "$ROOT/calls/mkfs"; then
+    bad "USB persistence touched the boot partition or whole boot device"
+else
+    ok "USB persistence left the boot partition and whole device untouched"
+fi
+rm -rf "$ROOT/sys/block/sdz/sdz1" "$ROOT/sys/block/sdz/sdz2" \
+       "$ROOT/sys/class/block/sdz1" "$ROOT/sys/class/block/sdz2"
+
 # 13. the answers must be carried into the disk's upper/ directory, which is the
 # overlay upperdir /init points at on the next boot. The disk root is never read
 # by any boot, so a copy there looks like success and is thrown away -- that was

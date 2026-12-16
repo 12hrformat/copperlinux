@@ -1089,9 +1089,10 @@ build_rootfs() {
   fi
   mv -f "$new" "$old"
 
-# Delete removed wifi binaries and stale adapter firmware every run: a build cache only adds.
-# Keep the regulatory database: cfg80211 needs it at runtime, and deleting it here made Wi-Fi
-# fail even though build_iso's payload check still saw a /lib/firmware directory.
+# Delete removed wpa_supplicant binaries every run: a build cache only adds.
+# Keep linux-firmware intact. The kernel has no modules, so broad built-in Wi-Fi
+# drivers depend on their firmware being shipped in the image; pruning vendor
+# firmware here leaves a driver present but unable to initialize its radio.
   local stale
   for stale in \
       usr/sbin/wpa_supplicant usr/sbin/wpa_cli usr/sbin/wpa_passphrase \
@@ -1103,18 +1104,6 @@ build_rootfs() {
       lib/systemd/system/wpa_supplicant.service \
       lib/systemd/system/wpa_supplicant@.service ; do
     rm -rf "$TGT/$stale"
-  done
-  local fw
-  for fw in "$TGT/lib/firmware" "$TGT/usr/lib/firmware"; do
-    [ -d "$fw" ] || continue
-    rm -rf "$fw/ath9k_htc" "$fw/ath10k" "$fw/ath11k" "$fw/ath12k" \
-           "$fw/rtlwifi" "$fw/rtw88" "$fw/rtw89" "$fw/brcm" \
-           "$fw/mediatek" "$fw/mrvl" "$fw/zd1211" "$fw/intel/iwlwifi"
-    ( cd "$fw" && rm -f iwlwifi-*.ucode.zst iwlwifi-*.pnvm.zst \
-        rt2561.bin* rt2561s.bin* rt2661.bin* rt2860.bin* rt2870.bin* \
-        rt3070.bin* rt3071.bin* rt3090.bin* rt3290.bin* rt73.bin* \
-        mt7601u.bin* ar5523.bin* carl9170-1.fw* atmel_at76c50*.bin* \
-        ) 2>/dev/null || true
   done
   # The man pages and the old front end's completion if a package brought one.
   rm -rf "$TGT/usr/share/man/man8/wpa_supplicant.8.gz" \

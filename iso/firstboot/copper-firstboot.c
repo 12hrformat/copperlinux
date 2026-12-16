@@ -744,6 +744,12 @@ static int is_boot_medium(const char *disk) {
     return boot_media_disk[0] && dev_is_part_of(boot_media_disk, disk);
 }
 
+static int is_partition_device(const char *dev) {
+    char path[160];
+    snprintf(path, sizeof path, "/sys/class/block/%s/partition", dev);
+    return access(path, F_OK) == 0;
+}
+
 /* Never wipe the marker's upper disk, even if /proc/mounts disagrees. */
 static int is_upper_disk(const char *disk) {
     return boot_upper_disk[0] && dev_is_part_of(boot_upper_disk, disk);
@@ -863,13 +869,53 @@ static int list_spare_disks(char disks[][PERSIST_NAME]) {
         n++;
     }
     closedir(d);
+
+/* The live ISO itself is read-only and must never be formatted. If it was
+   booted from a partition on USB, offer only the other unmounted partitions
+   on that same device. This lets users keep persistence on the boot stick
+   without treating its whole partition table as disposable. The selection
+   path always requires an explicit ERASE confirmation. */
+    if (boot_media_disk[0]) {
+        DIR *blocks = opendir("/sys/block");
+        if (!blocks) return n;
+        while ((de = readdir(blocks)) != NULL && n < PERSIST_MAX_DISKS) {
+            if (de->d_name[0] == '.' || !is_disk_name(de->d_name)) continue;
+            if (strcmp(de->d_name, boot_media_disk) == 0 ||
+                !is_boot_medium(de->d_name)) continue;
+
+            char disk_path[272];
+            snprintf(disk_path, sizeof disk_path, "/sys/block/%s", de->d_name);
+            DIR *parts = opendir(disk_path);
+            if (!parts) continue;
+            struct dirent *part;
+            while ((part = readdir(parts)) != NULL && n < PERSIST_MAX_DISKS) {
+                if (part->d_name[0] == '.') continue;
+                char marker[544];
+                snprintf(marker, sizeof marker, "%s/%s/partition",
+                         disk_path, part->d_name);
+                if (access(marker, F_OK) != 0) continue;
+                if (strcmp(part->d_name, boot_media_disk) == 0 ||
+                    is_upper_disk(part->d_name) || disk_in_use(part->d_name))
+                    continue;
+                snprintf(disks[n], PERSIST_NAME, "%.*s",
+                         PERSIST_NAME - 1, part->d_name);
+                n++;
+            }
+            closedir(parts);
+        }
+        closedir(blocks);
+    }
     return n;
 }
 
 static unsigned long long disk_bytes(const char *disk) {
     char path[128];
-    snprintf(path, sizeof path, "/sys/block/%s/size", disk);
+    snprintf(path, sizeof path, "/sys/class/block/%s/size", disk);
     FILE *f = fopen(path, "r");
+    if (!f) {
+        snprintf(path, sizeof path, "/sys/block/%s/size", disk);
+        f = fopen(path, "r");
+    }
     if (!f) return 0;
     unsigned long long sectors = 0;
     if (fscanf(f, "%llu", &sectors) != 1) sectors = 0;
@@ -1047,10 +1093,10 @@ static int offer_persistence(const char *user) {
 
     if (n == 0) {
         printf("  Copper is running live, so nothing is saved when you reboot, and\n");
-        printf("  no spare disk is attached that could change that. Add one (on\n");
-        printf("  VMware: the VM's settings) and the next fresh boot will offer it.\n");
-        printf("  On the boot USB, use a separate ext4 partition labeled COPPER;\n");
-        printf("  Copper will keep the live boot partition untouched.\n");
+        printf("  no unused storage is attached that could change that. Add a spare\n");
+        printf("  disk (in VMware: the VM settings), or make a separate partition\n");
+        printf("  on the boot USB. Copper can label that partition COPPER while\n");
+        printf("  keeping the live boot partition and whole device untouched.\n");
         return 1;
     }
 
@@ -1059,7 +1105,8 @@ static int offer_persistence(const char *user) {
    Two candidates, a disk with files, or a disk with a partition table still go
    to the explicit prompt. */
     if (n == 1 && (disk_is_copper(disks[0]) ||
-                   (!disk_has_fs(disks[0]) && !disk_has_partitions(disks[0])))) {
+                   (!is_partition_device(disks[0]) && !disk_has_fs(disks[0]) &&
+                    !disk_has_partitions(disks[0])))) {
         int already = disk_is_copper(disks[0]);
         char sz[32];
         disk_size_str(disks[0], sz, sizeof sz);

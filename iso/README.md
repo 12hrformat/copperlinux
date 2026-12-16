@@ -34,8 +34,10 @@ The overlay is why the session is writable even though the ISO is
 read-only. With no `COPPER` disk attached the upper layer is tmpfs
 (session-only); the first-boot wizard can format a spare whole disk
 (SATA/IDE/SCSI/USB, virtio, Xen, NVMe, SD/eMMC, NVDIMM, DASD) with the
-`COPPER` label, and `/init` claims it as the writable layer on every
-later boot.
+`COPPER` label, or an unused partition beside the live image on the boot USB.
+Existing partitions require selecting the partition and typing `ERASE`; the
+live boot partition and whole boot device are never offered. `/init` claims a
+labeled `COPPER` filesystem as the writable layer on every later boot.
 
 ## Getting online
 
@@ -129,7 +131,8 @@ Two things in the build exist purely to catch trouble early:
 3. Guest OS: **Linux → Other Linux 6.x kernel 64-bit** (a generic x86_64 baseline).
 4. Memory 2 GB, disk 20 GB. The wizard can prepare a separate persistence
    disk; the live init scans supported SATA, IDE, SCSI, USB, virtio, NVMe and
-   MMC block devices for its `COPPER` label.
+   MMC block devices for its `COPPER` label. A boot USB can also use a separate
+   unused partition; choose it and confirm `ERASE`.
 5. VM Settings → Network Adapter: leave it on **NAT** (that has a DHCP server
    behind it). Bridged works too if your network hands out leases.
 6. VM Settings → CD/DVD → *Use ISO image* → `copper.iso`. Set to boot
