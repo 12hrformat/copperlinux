@@ -167,21 +167,31 @@ fetch() {                   # fetch url -> prints tarball path (stdout only)
   local url="$1"
   local f="$DL/${1##*/}"
   [ -s "$f" ] && { echo "$f"; return; }
+  # GNU tarballs are on several mirrors. mirrors.kernel.org can be reachable
+  # from IPv4 one minute and time out the next; ftpmirror.gnu.org redirects
+  # to a nearby GNU mirror and carries the same files.
+  local urls=("$url")
+  case "$url" in
+    https://mirrors.kernel.org/gnu/*)
+      urls+=("https://ftpmirror.gnu.org/${url#https://mirrors.kernel.org/gnu/}") ;;
+  esac
   echo "  < $url" >&2
   # Download to the side and rename: an interrupted wget leaves a partial
   # file, and the existence test above would trust that file forever after.
   # A mirror can time out for a minute and take the whole build with it, so
-  # try three separate connections before giving up.
-  local try
+  # try three rounds over the URL and its fallback before giving up.
+  local try cand
   for try in 1 2 3; do
-    rm -f "$f.part"
-    if wget -t 3 -T 60 -O "$f.part" "$url" && [ -s "$f.part" ]; then
-      mv "$f.part" "$f"
-      echo "$f"
-      return
-    fi
-    rm -f "$f.part"
-    echo "fetch attempt $try failed: $url" >&2
+    for cand in "${urls[@]}"; do
+      rm -f "$f.part"
+      if wget -t 2 -T 60 -O "$f.part" "$cand" && [ -s "$f.part" ]; then
+        mv "$f.part" "$f"
+        echo "$f"
+        return
+      fi
+      rm -f "$f.part"
+      echo "fetch attempt $try failed: $cand" >&2
+    done
     [ "$try" -eq 3 ] || sleep $((try * 10))
   done
   echo "fetch failed: $url" >&2
