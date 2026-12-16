@@ -132,6 +132,14 @@ has "$BUILD" 'ln -sfn /run "$TGT/var/run"' \
     "the image maps iwd's legacy /var/run socket path to /run"
 has "$BUILD" 'cp -a "$TGT/var/run/." "$TGT/run/"' \
     "the image preserves staged runtime files when fixing /var/run"
+systemd_stage_line=$(grep -n '^build_systemd()' "$BUILD" | cut -d: -f1)
+compat_link_line=$(grep -n 'ln -sfn /run "$TGT/var/run"' "$BUILD" | cut -d: -f1)
+if [ -n "$systemd_stage_line" ] && [ -n "$compat_link_line" ] &&
+   [ "$compat_link_line" -gt "$systemd_stage_line" ]; then
+    ok "the /var/run compatibility link is applied after package layers are staged"
+else
+    bad "the /var/run compatibility link is applied after package layers are staged"
+fi
 
 block_line "$state_dropin" 'StateDirectory=iwd' \
     "systemd recreates /var/lib/iwd even if tmpfiles did not run"
