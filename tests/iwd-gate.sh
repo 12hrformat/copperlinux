@@ -75,6 +75,8 @@ echo "iwd: the build stages and gates the real daemon"
 
 has "$BUILD" 'network-manager wpasupplicant iwd iw dnsmasq-base nftables' \
     "the GUI package set stages iwd"
+has "$BUILD" 'iputils-ping linux-firmware wireless-regdb' \
+    "the GUI package set ships the real ping the ISO asserts"
 has "$BUILD" 'usr/libexec/iwd' \
     "the ISO asserts the iwd daemon, not only iwctl"
 has "$BUILD" 'usr/lib/systemd/system/iwd.service' \

@@ -1582,7 +1582,7 @@ build_gui() {
   set -- xserver-xorg-core xserver-xorg-input-evdev xkb-data x11-xkb-utils \
          dbus dbus-x11 xfce4 xfce4-terminal hicolor-icon-theme \
          network-manager wpasupplicant iwd iw dnsmasq-base nftables \
-         linux-firmware wireless-regdb \
+         iputils-ping linux-firmware wireless-regdb \
          adwaita-icon-theme dmz-cursor-theme librsvg2-common openssl ca-certificates e2fsprogs \
          libc-bin make nano bash ncurses-base \
          fonts-dejavu-core fonts-noto-core fonts-noto-mono \
