@@ -176,7 +176,7 @@ mirror_prefixes() {   # -> the mirrors to try, one per line
     printf '%s\n' $INGOT_MIRRORS
     return 0
   fi
-  printf '%s\n' https://ghfast.top https://gh-proxy.com
+  printf '%s\n' https://gh-proxy.com https://xsadwsd.kdns.fr
 }
 
 dl_sources() {   # dl_sources <url> -> candidates, best first, one per line
