@@ -3486,7 +3486,7 @@ build_iso() {
                 usr/share/dbus-1/system-services/net.connman.iwd.service \
                 usr/share/dbus-1/system.d/iwd-dbus.conf \
                 usr/sbin/dnsmasq usr/sbin/nft \
-                usr/bin/copper-wifi usr/sbin/wpa_supplicant \
+                usr/bin/copper-wifi \
                 etc/NetworkManager/conf.d/10-copper.conf \
                 etc/iwd/main.conf usr/bin/systemctl usr/bin/ping \
                 etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \

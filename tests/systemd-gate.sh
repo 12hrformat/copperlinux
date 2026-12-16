@@ -127,9 +127,8 @@ ln -sf /sbin/shutdown "$TGT/usr/sbin/shutdown"
 mkdir -p "$TGT/usr/lib/systemd/user" "$TGT/lib/systemd"
 printf '[Unit]\nDescription=placeholder\n' > "$TGT/usr/lib/systemd/user/dconf.service"
 
-# build_rootfs overwrites /etc/group and the appending stage skips, so the fixture must carry _seatd or the good run fails; sabotage deletes it.
-# The sabotage suite deletes the line to prove the assertion fires.
-printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\n_seatd:x:999:\nsystemd-network:x:990:\nsystemd-resolve:x:991:\nsystemd-timesync:x:992:\nsystemd-journal:x:993:\nsystemd-coredump:x:994:\npulse:x:995:\n' \
+# build_rootfs overwrites /etc/group and the appending stage skips, so the fixture must carry _seatd and netdev or the good run fails; sabotage deletes each to prove the guards fire.
+printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\nnetdev:x:110:\n_seatd:x:999:\nsystemd-network:x:990:\nsystemd-resolve:x:991:\nsystemd-timesync:x:992:\nsystemd-journal:x:993:\nsystemd-coredump:x:994:\npulse:x:995:\n' \
     > "$TGT/etc/group"
 printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n_seatd:x:998:998:seatd:/nonexistent:/bin/false\nsystemd-network:x:990:990:systemd Network Management:/nonexistent:/bin/false\nsystemd-resolve:x:991:991:systemd Resolver:/nonexistent:/bin/false\nsystemd-timesync:x:992:992:systemd Time Synchronization:/nonexistent:/bin/false\nsystemd-journal:x:993:993:systemd Journal:/nonexistent:/bin/false\nsystemd-coredump:x:994:994:systemd Coredump:/nonexistent:/bin/false\npulse:x:995:995:PulseAudio:/nonexistent:/bin/false\n' \
     > "$TGT/etc/passwd"
@@ -513,6 +512,12 @@ if grep -q '^_seatd:' "$TGT/etc/group"; then
     ok "/etc/group carries the _seatd group"
 else
     bad "/etc/group carries the _seatd group" "$(cat "$TGT/etc/group" 2>&1 | tr '\n' '|')"
+fi
+if grep -q '^netdev:[^:]*:[0-9][0-9]*:' "$TGT/etc/group"; then
+    ok "/etc/group carries the netdev group required by iwd"
+else
+    bad "/etc/group carries the netdev group required by iwd" \
+        "$(cat "$TGT/etc/group" 2>&1 | tr '\n' '|')"
 fi
 # The installed unit searches both paths because package layouts differ.
 # Reading the installed unit is the only way to see it.

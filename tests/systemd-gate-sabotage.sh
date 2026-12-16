@@ -228,6 +228,11 @@ run_case "_seatd group lost from /etc/group" "tests/systemd-gate.sh" \
     "systemd-network:x:990:" \
     "no _seatd group"
 
+run_case "netdev group lost from /etc/group" "tests/systemd-gate.sh" \
+    "netdev:x:110:\\n_seatd:x:999:" \
+    "_seatd:x:999:" \
+    "netdev is missing from /etc/group"
+
 # Plant the hard-coded path after install by sabotaging the stage; the gate reads the installed unit.
 # The gate reads the INSTALLED unit, not the source template.
 # Sabotage the stage to write a hard-coded version after install.
