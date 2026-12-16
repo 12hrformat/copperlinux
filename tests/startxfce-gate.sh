@@ -779,7 +779,7 @@ has "  says the display never opened" "never opened" "$out"
 
 # sudo startxfce must drop to the wizard's account from /etc/copper-firstboot.done, or the desktop writes to /root while the account sits unused.
 # COPPER_USER_MARKER and a sudo stub keep the decision under test without depending on the host.
-# The account comes from /etc/copper-firstboot.done, read the way copper-init reads it.
+# The account comes from /etc/copper-firstboot.done, written by the wizard.
 reset
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/sudo" <<EOF

@@ -8,6 +8,7 @@ audio:x:29:
 video:x:44:
 render:x:107:
 input:x:108:
+netdev:x:110:
 messagebus:x:101:
 polkitd:x:997:
 shadow:x:42:

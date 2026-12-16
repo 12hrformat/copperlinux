@@ -3,7 +3,7 @@
 # build.sh â€” assemble Copper Linux, a from-source Linux distro, into a
 # bootable live ISO. The base system is built from upstream source in this
 # script (kernel, musl, busybox, coreutils and friends) plus Copper's own
-# pieces (copper-init, first-boot wizard). The display stack is
+# pieces (the first-boot wizard and Copper tools). The display stack is
 # the one exception: Xorg and XFCE are real distributions' packages,
 # downloaded and unpacked into the rootfs by the gui stage, because
 # building a desktop and the glibc toolchain behind it here would be a
@@ -17,9 +17,7 @@
 # Stages: kernel | base | tools | copper | rootfs | gui | niri |
 #         plymouth | sudo | systemd | unified | initramfs | iso
 #
-# The image is the unified one: systemd is PID 1 by default, copper-init ships
-# as the copper-init boot-menu fallback and as copper-console.service's session
-# helper. build_systemd stages the systemd payload; build_unified packages both.
+# systemd is Copper's only init and is included in every bootable image.
 #
 # Stages share iso/work/, so CI can run them one step at a time and each
 # step skips straight past whatever is already built.
@@ -106,12 +104,11 @@ lint_scripts() {
            "$ROOT/rootfs-overlay/usr/bin/copper-audio" \
            "$ROOT/rootfs-overlay/usr/bin/mimetype" \
            "$ROOT/rootfs-overlay/usr/bin/edex-ui-launch" \
-           "$ROOT/copperinstaller/copperinstaller" \
            "$ROOT/startxfce.sh" "$ROOT/startniri.sh" "$ROOT/starthyprland.sh" \
            "$ROOT/bootloaders/grub/provider.sh"; do
     sh -n "$s" || { echo "build.sh: syntax error in $s"; exit 1; }
   done
-  echo "scripts: live/init, the udhcpc lease script, ingot, copper-audio, mimetype, edex-ui-launch, copperinstaller, startxfce, startniri, starthyprland and the GRUB provider parse clean"
+  echo "scripts: live/init, the udhcpc lease script, ingot, copper-audio, mimetype, edex-ui-launch, startxfce, startniri, starthyprland and the GRUB provider parse clean"
 }
 lint_scripts
 
@@ -167,35 +164,13 @@ fetch() {                   # fetch url -> prints tarball path (stdout only)
   local url="$1"
   local f="$DL/${1##*/}"
   [ -s "$f" ] && { echo "$f"; return; }
-  # GNU tarballs are on several mirrors. mirrors.kernel.org can be reachable
-  # from IPv4 one minute and time out the next; ftpmirror.gnu.org redirects
-  # to a nearby GNU mirror and carries the same files.
-  local urls=("$url")
-  case "$url" in
-    https://mirrors.kernel.org/gnu/*)
-      urls+=("https://ftpmirror.gnu.org/${url#https://mirrors.kernel.org/gnu/}") ;;
-  esac
   echo "  < $url" >&2
   # Download to the side and rename: an interrupted wget leaves a partial
   # file, and the existence test above would trust that file forever after.
-  # A mirror can time out for a minute and take the whole build with it, so
-  # try three rounds over the URL and its fallback before giving up.
-  local try cand
-  for try in 1 2 3; do
-    for cand in "${urls[@]}"; do
-      rm -f "$f.part"
-      if wget -t 2 -T 60 -O "$f.part" "$cand" && [ -s "$f.part" ]; then
-        mv "$f.part" "$f"
-        echo "$f"
-        return
-      fi
-      rm -f "$f.part"
-      echo "fetch attempt $try failed: $cand" >&2
-    done
-    [ "$try" -eq 3 ] || sleep $((try * 10))
-  done
-  echo "fetch failed: $url" >&2
-  exit 1
+  wget -t 3 -O "$f.part" "$url"
+  [ -s "$f.part" ] || { echo "fetch failed: $url" >&2; exit 1; }
+  mv "$f.part" "$f"
+  echo "$f"
 }
 
 unpack() {                  # unpack tarball -> prints its dir
@@ -308,29 +283,33 @@ require_kernel_config() {
     exit 1
   fi
 
-  # This image has no modules: mainstream laptop and USB Wi-Fi drivers must
-  # survive olddefconfig as built-ins, along with cfg80211/mac80211 and RFKILL.
-  for sym in WLAN CFG80211 MAC80211 RFKILL RTW88 RTW89 MMC \
-      IWLWIFI IWLMVM IWLDVM \
-      ATH5K ATH9K ATH9K_HTC ATH10K ATH10K_PCI ATH10K_USB \
-      ATH11K ATH11K_PCI ATH12K \
-      BRCMFMAC BRCMSMAC B43 B43LEGACY \
-      RTL8XXXU RTLWIFI RTLWIFI_PCI RTLWIFI_USB RTL8180 RTL8187 RTL8188EE \
-      RTL8192CE RTL8192CU RTL8192DE RTL8192DU RTL8192EE RTL8192SE \
-      RTL8723AE RTL8723BE RTL8821AE \
-      RTW88_8822BE RTW88_8822BU RTW88_8822CE RTW88_8821CE \
-      RTW88_8821CU RTW88_8723DE RTW88_8723DU \
-      RTW89_8851BE RTW89_8852AE RTW89_8852BE RTW89_8852CE RTW89_8922AE \
-      MT76_CORE MT76_USB MT7601U \
-      MT7615E MT7915E MT7921E MT7921U MT7925E MT7925U MT7996E \
-      MWIFIEX MWIFIEX_PCIE MWIFIEX_USB \
-      ZD1211RW AR5523 CARL9170 RSI_91X RSI_USB ; do
+  # This image has no modules. Keep the wireless core built in and discover
+  # every wireless driver symbol from this kernel tree's Kconfig files. This
+  # avoids a stale chipset allowlist silently omitting newer PCI/USB adapters.
+  for sym in WLAN CFG80211 MAC80211 RFKILL; do
     grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
   done
   if [ -n "$missing" ]; then
     echo "kernel: wireless support did not survive olddefconfig:$missing" >&2
-    echo "        Wireless needs built-in cfg80211/mac80211 and device drivers;" >&2
-    echo "        this image has no modules to load later." >&2
+    echo "        Wireless needs built-in cfg80211/mac80211 and RFKILL." >&2
+    exit 1
+  fi
+
+  # iwd (the Wi-Fi backend) uses the kernel crypto userspace API (af_alg) for
+  # SAE/WPA2/EAP primitives. Without these, iwd exits at startup with
+  # "No HMAC/SHA256/AES/... support found" and Wi-Fi is dead. They must survive
+  # olddefconfig as built-ins on this module-free image.
+  for sym in CRYPTO_USER_API CRYPTO_USER_API_HASH CRYPTO_USER_API_SKCIPHER \
+      CRYPTO_USER_API_AEAD KEY_DH_OPERATIONS \
+      CRYPTO_ECB CRYPTO_CBC CRYPTO_CTR CRYPTO_CCM CRYPTO_GCM \
+      CRYPTO_MD5 CRYPTO_SHA1 CRYPTO_SHA256 CRYPTO_SHA512 \
+      CRYPTO_AES CRYPTO_DES CRYPTO_CMAC CRYPTO_HMAC ; do
+    grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
+  done
+  if [ -n "$missing" ]; then
+    echo "kernel: crypto needed by iwd did not survive olddefconfig:$missing" >&2
+    echo "        iwd uses the kernel af_alg crypto userspace API; without these" >&2
+    echo "        it exits at startup and Wi-Fi cannot work." >&2
     exit 1
   fi
 
@@ -454,33 +433,29 @@ build_kernel() {
       --enable SND_INTEL_DSP_CONFIG --enable SND_HDA_INTEL_HDMI_SILENT_STREAM \
       --enable SND_ENS1370 --enable SND_ENS1371 --enable SND_AC97_CODEC \
       --enable SND_USB_AUDIO --enable SND_USB_AUDIO_MIDI_V2 \
-      --enable SND_VIRTIO
+      --enable SND_VIRTIO \
+      --enable CRYPTO_USER_API --enable CRYPTO_USER_API_HASH --enable CRYPTO_USER_API_SKCIPHER \
+      --enable CRYPTO_USER_API_AEAD --enable KEY_DH_OPERATIONS \
+      --enable CRYPTO_ECB --enable CRYPTO_CBC --enable CRYPTO_CTR --enable CRYPTO_CCM --enable CRYPTO_GCM \
+      --enable CRYPTO_MD5 --enable CRYPTO_SHA1 --enable CRYPTO_SHA256 --enable CRYPTO_SHA512 \
+      --enable CRYPTO_AES --enable CRYPTO_DES --enable CRYPTO_CMAC --enable CRYPTO_HMAC \
+      --enable CRYPTO_AES_NI_INTEL --enable CRYPTO_SHA1_SSSE3 --enable CRYPTO_SHA256_SSSE3 \
+      --enable CRYPTO_SHA512_SSSE3
+    # Discover driver tristates from the pinned kernel itself. With MODULES
+    # disabled, eligible wireless drivers resolve to built-ins, and PCI/USB
+    # IDs are matched by the kernel at probe time without a chipset allowlist.
     local wireless_sym
-    for wireless_sym in \
-        WLAN RFKILL CFG80211 CFG80211_WEXT MAC80211 MMC \
-        WLAN_VENDOR_ATH WLAN_VENDOR_BROADCOM WLAN_VENDOR_INTEL \
-        WLAN_VENDOR_MARVELL WLAN_VENDOR_MEDIATEK WLAN_VENDOR_RALINK \
-        WLAN_VENDOR_REALTEK WLAN_VENDOR_RSI WLAN_VENDOR_ZYDAS \
-        IWLWIFI IWLMVM IWLDVM \
-        ATH5K ATH9K ATH9K_HTC ATH10K ATH10K_PCI ATH10K_USB ATH10K_SDIO \
-        ATH11K ATH11K_PCI ATH12K \
-        BRCMFMAC BRCMSMAC B43 B43LEGACY \
-        RTL8XXXU RTLWIFI RTLWIFI_PCI RTLWIFI_USB RTL8180 RTL8187 RTL8188EE \
-        RTL8192CE RTL8192CU RTL8192DE RTL8192DU RTL8192EE RTL8192SE \
-        RTL8723AE RTL8723BE RTL8821AE \
-        RTW88 RTW89 RTW88_CORE RTW88_PCI RTW88_USB RTW88_8822BE RTW88_8822BU \
-        RTW88_8822CE RTW88_8821CE RTW88_8821CU RTW88_8723DE RTW88_8723DU \
-        RTW89_CORE RTW89_PCI RTW89_8851BE RTW89_8852AE RTW89_8852BE \
-        RTW89_8852CE RTW89_8922AE \
-        MT76_CORE MT76_USB MT7601U MT76x0E MT76x0U MT76x2E MT76x2U \
-        MT7615E MT7915E MT7921E MT7921U MT7925E MT7925U MT7996E \
-        RT2X00_LIB RT2X00_LIB_PCI RT2X00_LIB_USB RT2400PCI RT2500PCI \
-        RT2500USB RT2800PCI RT2800USB RT61PCI RT73USB \
-        MWIFIEX MWIFIEX_PCIE MWIFIEX_SDIO MWIFIEX_USB \
-        ZD1211RW AR5523 CARL9170 P54_USB RSI_91X RSI_USB RSI_SDIO \
-        FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ FW_LOADER_COMPRESS_ZSTD; do
+    while IFS= read -r wireless_sym; do
       scripts/config --enable "$wireless_sym"
-    done
+    done < <(find "$KD/drivers/net/wireless" -type f -name 'Kconfig*' -print0 \
+      | xargs -0 awk '
+          /^[[:space:]]*config[[:space:]]+/ { symbol=$2 }
+          /^[[:space:]]*tristate([[:space:]]|$)/ && symbol != "" { print symbol }
+        ' | sort -u)
+    while IFS= read -r wireless_sym; do
+      scripts/config --enable "$wireless_sym"
+    done < <(awk '/^config[[:space:]]+WLAN_VENDOR_/ { print $2 }' \
+      "$KD/drivers/net/wireless/Kconfig" | sort -u)
     # vmxnet3 was renamed at some point around 6.12; asking for both names
     # costs nothing, since kconfig drops whichever one doesn't exist.
     #
@@ -502,8 +477,8 @@ build_kernel() {
     #     copper: no /dev/fb0, starting the shell
     #
     # Under VMware the guest gets a different display device entirely, nothing
-    # in the kernel binds to it, /dev/fb0 never appears, and copper-init does
-    # the correct thing with the situation it was given and starts a shell. The
+    # in the kernel binds to it, /dev/fb0 never appears, and the desktop falls
+    # back to a usable text login. The
     # fallback worked exactly as designed. That is what made it so easy to miss:
     # the failure was indistinguishable from a machine with no graphics at all,
     # and nothing in the log said "no driver for your display".
@@ -712,8 +687,8 @@ build_busybox() {
     set_bb_config FEATURE_ADDUSER_TO_GROUP
     set_bb_config FEATURE_SHADOWPASSWDS
     set_bb_config FEATURE_INSTALLER
-    # setfont: copper-init loads the console font with this applet before it
-    # spawns the shell. The kernel console has no font fallback, so the default
+    # setfont: copper-tty-clear loads the console font with this applet before
+    # the wizard and login prompt. The kernel console has no font fallback, so the default
     # VGA face is the difference between fastfetch's box drawing and a screen
     # of question marks on tty1.
     set_bb_config SETFONT
@@ -818,9 +793,8 @@ power_links() {          # power_links <staged-root>
 # because the absolute target does not exist on the build host and -e would call a good tree broken.
 init_flavour() {         # init_flavour <staged-root> -> busybox|systemd|unknown
   case "$(readlink "$1/sbin/init" 2>/dev/null)" in
-    /usr/bin/copper-init)  echo busybox ;;
-    /lib/systemd/systemd)  echo systemd ;;
-    *)                     echo unknown ;;
+    /lib/systemd/systemd) echo systemd ;;
+    *)                    echo unknown ;;
   esac
 }
 
@@ -869,23 +843,16 @@ copy_stage_in() {        # copy_stage_in <stage> <target>
   fi
 }
 
-# Return a cached tree to the default flavour (copper-init, busybox power tools, no bridge); idempotent,
-# and only the DEFAULT flavour's chains call it, never `iso` or `systemd`.
+# Normalize a cached rootfs to systemd, the only supported init.
 default_flavour() {
-  if [ "$(init_flavour "$TGT")" = systemd ]; then
-    ln -sf /usr/bin/copper-init "$TGT/sbin/init"
-# Replace a stale systemctl link with the real shutdown wrapper before power_links: busybox ships no
-# shutdown applet, and the ISO read-back gate checks that what is left is a regular file.
-    rm -f "$TGT/sbin/shutdown"
-    install -m 0755 "$ROOT/shutdown.sh" "$TGT/sbin/shutdown"
-    echo "  sbin/init: systemd -> copper-init (the tree came in systemd-flavoured)"
+  if [ -x "$TGT/usr/lib/systemd/systemd" ]; then
+    ln -sf /lib/systemd/systemd "$TGT/sbin/init"
   fi
-  power_links "$TGT"
   drop_merged_usr_bridge "$TGT"
 }
 
 # ---------------------------------------------------------------
-# 5. Copper's own pieces: shell, init (PID 1), first-boot wizard
+# 5. Copper's own tools and first-boot wizard
 # ---------------------------------------------------------------
 
 # build_copper needs $CC/$CFLAGS from build_musl; a stage that skips it dies on an unbound variable that
@@ -905,11 +872,10 @@ build_copper() {
   # must name the same files in the same order: the stamp is a hash of their
   # concatenation, so one file out of place makes it never match and the
   # stage rebuild on every run.
-  if [ -x "$TGT/usr/bin/copper-init" ] \
-     && [ -x "$TGT/usr/bin/copper-firstboot" ] \
+  if [ -x "$TGT/usr/bin/copper-firstboot" ] \
      && [ -x "$TGT/usr/bin/xprobe" ] && [ -x "$TGT/sbin/shutdown" ] \
      && stamped_skip "$WORK/copper.stamp" "$SELF" \
-        "$ROOT/src-init/copper-init.c" "$ROOT/firstboot/copper-firstboot.c" \
+        "$ROOT/firstboot/copper-firstboot.c" \
         "$ROOT/startxfce.sh" "$ROOT/startniri.sh" \
         "$ROOT/x11/probe/xprobe.c" "$ROOT/shutdown.sh" \
         "$ROOT/copper.sh"
@@ -917,15 +883,12 @@ build_copper() {
     echo "copper: already built, skipping"; return
   fi
   echo "==> copper built-ins"
-  $CC $CFLAGS -std=c11 -o "$TGT/usr/bin/copper-init" \
-     "$ROOT/src-init/copper-init.c"
   $CC $CFLAGS -std=c11 -o "$TGT/usr/bin/copper-firstboot" \
      "$ROOT/firstboot/copper-firstboot.c"
 # xprobe checks X liveness before startxfce trusts a socket; without it a stale :0 from the persistence
 # disk survives the server that made it and the next boot reuses a dead display.
   $CC $CFLAGS -std=c11 -o "$TGT/usr/bin/xprobe" \
      "$ROOT/x11/probe/xprobe.c"
-  ln -sf /usr/bin/copper-init "$TGT/sbin/init"   # the fallback init at this stage
 
   install -m 0755 "$ROOT/copper.sh" "$TGT/usr/bin/copper"
 
@@ -942,16 +905,10 @@ build_copper() {
   # build_rootfs, and the compositor, config tree and runtime libraries all
   # arrive with `ingot install hyprland`.
 
-  # shutdown: busybox has no such applet, so `sudo shutdown now` had nothing
-  # to run. The wrapper maps its flags onto the busybox halt/poweroff/reboot
-  # applets, which signal PID 1; see on_power_signal() in copper-init.c.
+  # shutdown: route user requests to the systemd PID 1.
   install -m 0755 "$ROOT/shutdown.sh" "$TGT/sbin/shutdown"
 
-  # reboot/poweroff/halt: the glibc packages ship systemd-flavoured versions
-  # that try to talk to PID 1 over D-Bus. PID 1 here is busybox init, so they
-  # fail with "System has not been booted with systemd". Point them at the
-  # busybox applets instead, which signal PID 1 the way copper-init expects.
-  # Both sbin/ and usr/sbin/: PATH searches usr/sbin first (bug 29).
+  # reboot/poweroff/halt use systemctl wrappers from systemd-sysv.
   power_links "$TGT"
 
   # switch_root is going to need all of these, and a staged tree missing one
@@ -959,7 +916,7 @@ build_copper() {
   # Say it here, where it costs a second. (The udhcpc lease script is checked
   # in build_rootfs instead â€” this stage runs before the overlay is copied.)
   local f
-  for f in usr/bin/copper-init usr/bin/copper-firstboot \
+  for f in usr/bin/copper-firstboot \
            usr/bin/startxfce usr/bin/startniri \
            usr/bin/xprobe sbin/shutdown \
            usr/bin/copper; do
@@ -968,15 +925,8 @@ build_copper() {
       exit 1
     fi
   done
-# Test sbin/init with readlink, not -e: its absolute target is absent on the build host, so -e reports
-# a perfectly good staged tree as broken.
-  if [ "$(readlink "$TGT/sbin/init")" != "/usr/bin/copper-init" ]; then
-    echo "copper: sbin/init should be a symlink to /usr/bin/copper-init" >&2
-    exit 1
-  fi
-
   stamp_set "$WORK/copper.stamp" "$SELF" \
-    "$ROOT/src-init/copper-init.c" "$ROOT/firstboot/copper-firstboot.c" \
+    "$ROOT/firstboot/copper-firstboot.c" \
     "$ROOT/startxfce.sh" "$ROOT/startniri.sh" "$ROOT/x11/probe/xprobe.c" "$ROOT/shutdown.sh" \
     "$ROOT/copper.sh"
 }
@@ -987,6 +937,16 @@ build_copper() {
 build_rootfs() {
   echo "==> rootfs config"
   cp -a "$ROOT/rootfs-overlay/." "$TGT/"
+  # The cached work tree may contain the final /var/run -> /run compatibility
+  # link from a previous image stage. Keep /var/run a directory while later
+  # package roots (notably gui-root) are merged into this staged root.
+  if [ -L "$TGT/var/run" ]; then
+    rm -f "$TGT/var/run"
+  fi
+  mkdir -p "$TGT/var/run"
+  # A cached work tree may predate systemd-only boot. Do not let its init
+  # selector or executable survive in the image.
+  rm -f "$TGT/etc/copper-init" "$TGT/usr/bin/copper-init"
   mkdir -p "$TGT/usr/share/zoneinfo" "$TGT/etc/skel" \
            "$TGT/usr/local/bin" "$TGT/usr/local/sbin"
 
@@ -1033,18 +993,6 @@ build_rootfs() {
   chmod 0755 "$TGT/usr/bin/ingot"
   [ -x "$TGT/usr/bin/ingot" ] || {
     echo "rootfs: ingot is not executable"; exit 1; }
-
-  # copperinstaller is the interactive user/package setup utility; it is a
-  # POSIX sh script the live user runs from a shell, so it must ship executable
-  # with no CR that would break busybox ash line-by-line.
-  install -m 0755 "$ROOT/copperinstaller/copperinstaller" "$TGT/usr/bin/copperinstaller"
-  chmod 0755 "$TGT/usr/bin/copperinstaller"
-  [ -x "$TGT/usr/bin/copperinstaller" ] || {
-    echo "rootfs: copperinstaller is not executable"; exit 1; }
-  if LC_ALL=C grep -q $'\r' "$TGT/usr/bin/copperinstaller"; then
-    echo "rootfs: copperinstaller has CRLF line endings" >&2
-    exit 1
-  fi
 
   # copper-audio is what the launchers call after starting the server, and what
   # a user types when the machine is quiet. Same caveat again.
@@ -1116,9 +1064,10 @@ build_rootfs() {
   fi
   mv -f "$new" "$old"
 
-# Delete removed wifi binaries and stale adapter firmware every run: a build cache only adds.
-# Keep the regulatory database: cfg80211 needs it at runtime, and deleting it here made Wi-Fi
-# fail even though build_iso's payload check still saw a /lib/firmware directory.
+# Delete removed wpa_supplicant binaries every run: a build cache only adds.
+# Keep linux-firmware intact. The kernel has no modules, so broad built-in Wi-Fi
+# drivers depend on their firmware being shipped in the image; pruning vendor
+# firmware here leaves a driver present but unable to initialize its radio.
   local stale
   for stale in \
       usr/sbin/wpa_supplicant usr/sbin/wpa_cli usr/sbin/wpa_passphrase \
@@ -1130,18 +1079,6 @@ build_rootfs() {
       lib/systemd/system/wpa_supplicant.service \
       lib/systemd/system/wpa_supplicant@.service ; do
     rm -rf "$TGT/$stale"
-  done
-  local fw
-  for fw in "$TGT/lib/firmware" "$TGT/usr/lib/firmware"; do
-    [ -d "$fw" ] || continue
-    rm -rf "$fw/ath9k_htc" "$fw/ath10k" "$fw/ath11k" "$fw/ath12k" \
-           "$fw/rtlwifi" "$fw/rtw88" "$fw/rtw89" "$fw/brcm" \
-           "$fw/mediatek" "$fw/mrvl" "$fw/zd1211" "$fw/intel/iwlwifi"
-    ( cd "$fw" && rm -f iwlwifi-*.ucode.zst iwlwifi-*.pnvm.zst \
-        rt2561.bin* rt2561s.bin* rt2661.bin* rt2860.bin* rt2870.bin* \
-        rt3070.bin* rt3071.bin* rt3090.bin* rt3290.bin* rt73.bin* \
-        mt7601u.bin* ar5523.bin* carl9170-1.fw* atmel_at76c50*.bin* \
-        ) 2>/dev/null || true
   done
   # The man pages and the old front end's completion if a package brought one.
   rm -rf "$TGT/usr/share/man/man8/wpa_supplicant.8.gz" \
@@ -1206,13 +1143,10 @@ assert_no_empty_files() {
   exit 1
 }
 
-# The old failure was not a missing file: ip/ifconfig were in busybox but sbin was not on PID 1's PATH,
-# so execvp never found them. Resolve each name through copper-init's PATH, in order, and keep the list
-# in step with its setenv().
+# Verify that commands used by the shell and Copper helpers are reachable on
+# the systemd login PATH, including BusyBox applet links.
 assert_commands_reachable() {
-  # Must match setenv("PATH", ...) in copper-init.c. Keeping the two in step
-  # by hand is exactly the kind of thing that drifts, so if this fires, check
-  # that line first.
+  # Keep this aligned with copper-network.service and the user's shell PATH.
   local copper_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
   local applet d found target cand missing=""
@@ -1269,8 +1203,7 @@ assert_commands_reachable() {
       for a in $missing; do echo "          $a" >&2; done
       echo
       echo "        Either the applet is genuinely missing from the image, or"
-      echo "        copper-init's setenv("PATH", ...) no longer matches the list"
-      echo "        checked here. Those two must stay identical."
+      echo "        the staged command set no longer matches this list."
     } >&2
     exit 1
   fi
@@ -1314,9 +1247,9 @@ assert_shell_scripts_parse() {
     posix_files="iso/copper.sh
              iso/rootfs-overlay/usr/bin/ingot
              iso/rootfs-overlay/usr/bin/copper-audio
-             iso/copperinstaller/copperinstaller
-             iso/systemd/copper-tty-clear iso/systemd/copper-dhcp
-             iso/systemd/copper-zram iso/systemd/copper-zram-stop
+             iso/systemd/copper-tty-clear iso/systemd/copper-console
+             iso/systemd/copper-dhcp iso/systemd/copper-zram
+             iso/systemd/copper-zram-stop
              iso/systemd/copper-splash-show iso/systemd/copper-splash-quit"
     posix_want=$(printf '%s\n' $posix_files | wc -w)
     for f in $posix_files; do
@@ -1582,7 +1515,7 @@ build_gui() {
   set -- xserver-xorg-core xserver-xorg-input-evdev xkb-data x11-xkb-utils \
          dbus dbus-x11 xfce4 xfce4-terminal hicolor-icon-theme \
          network-manager wpasupplicant iwd iw dnsmasq-base nftables \
-         iputils-ping linux-firmware wireless-regdb \
+         iputils-ping curl rfkill linux-firmware wireless-regdb \
          adwaita-icon-theme dmz-cursor-theme librsvg2-common openssl ca-certificates e2fsprogs \
          libc-bin make nano bash ncurses-base \
          fonts-dejavu-core fonts-noto-core fonts-noto-mono \
@@ -2203,8 +2136,8 @@ build_niri() {
 
   # ---- the seat / device-access groups ----------------------------------
   # seatd's package postinst would create _seatd, and no postinst runs here.
-  # copper-init starts seatd -g _seatd and the first-boot wizard puts the user
-  # in it; without the group, seatd cannot start and there is no seat, which is
+  # copper-seatd.service starts seatd -g _seatd and the first-boot wizard puts
+  # the user in it; without the group, seatd cannot start and there is no seat, which is
   # no compositor.
   if ! grep -q '^_seatd:' "$TGT/etc/group"; then
     local gid=999
@@ -2215,7 +2148,7 @@ build_niri() {
   # render/video/input are conventional DRM/input access groups. logind/udev ACLs
   # normally handle active-session access, but Copper may run without them;
   # having the groups present lets firstboot assign a safe fallback.
-  for _g in render video input; do
+  for _g in render video input netdev; do
     if ! grep -q "^$_g:" "$TGT/etc/group"; then
       local gid=999
       while grep -q ":$gid:" "$TGT/etc/group"; do gid=$((gid - 1)); done
@@ -2424,7 +2357,7 @@ CONF
            usr/share/plymouth/themes/copper/copper.plymouth \
            usr/share/plymouth/themes/copper/copper.script \
            usr/share/plymouth/themes/copper/frames/1.png \
-           usr/share/plymouth/themes/copper/frames/150.png \
+           usr/share/plymouth/themes/copper/frames/300.png \
            etc/plymouth/plymouthd.conf; do
     if [ ! -e "$TGT/$f" ]; then
       echo "plymouth: $f did not arrive from the packages" >&2
@@ -2516,19 +2449,17 @@ build_sudo() {
 }
 
 # ---------------------------------------------------------------
-# 6i. systemd payload and PID 1
+# 6i. systemd as PID 1 -- the only supported init
 # ---------------------------------------------------------------
-# The unified image's default init: build_unified runs this stage and leaves
-# /sbin/init pointing at systemd. copper-init stays for the fallback entry and
-# copper-console.service; seatd stays instead of logind, one change at a time.
-# Swap /sbin/init, not the kernel command line, so /init still builds the overlay.
+# The initramfs builds the live overlay, then execs systemd as PID 1.
 build_systemd() {
 # Unit files and their four helper scripts are this stage's inputs: a helper left out of sdin lets a
 # cached ISO ship the PREVIOUS helper under a matching stamp -- a stale artifact with a green light.
 # Include the drop-in and zram-stop too, since both change how the machine shuts down.
   local sdin=("$SELF" "$ROOT/systemd"/*.service "$ROOT/systemd"/*.target)
   for p in "$ROOT/systemd"/*.conf "$ROOT/systemd"/*.network \
-           "$ROOT/systemd/copper-tty-clear" "$ROOT/systemd/copper-dhcp" \
+           "$ROOT/systemd/copper-tty-clear" "$ROOT/systemd/copper-console" \
+           "$ROOT/systemd/copper-dhcp" \
            "$ROOT/systemd/copper-zram" "$ROOT/systemd/copper-zram-stop" \
            "$ROOT/systemd/system.conf.d"/*.conf \
            "$ROOT/systemd/copper-splash-show" \
@@ -2540,7 +2471,7 @@ build_systemd() {
      && stamped_skip "$WORK/systemd.stamp" "${sdin[@]}"; then
     echo "systemd: already staged, skipping"; return
   fi
-  echo "==> systemd payload and PID 1 (the unified image's default)"
+  echo "==> systemd as PID 1"
   local DS="$DL/systemd" STAGE="$WORK/systemd-root" deb p ndeb
 
   # The gui/niri closures bring their own os-release with them; the
@@ -2553,10 +2484,9 @@ build_systemd() {
 
 # An empty dpkg status fetches systemd's full dependency closure without installing a distro;
 # --no-install-recommends keeps it to what systemd links. systemd-sysv is named explicitly because
-# power_links normally removes its links and this stage wants them back. util-linux is named too:
-# getty@.service execs /sbin/agetty, and the agetty binary is the only piece of util-linux the boot
-# needs. It used to arrive through an older cache's desktop closure, so a fresh tree had no getty
-# binary at all and the gate below caught it on the first clean build.
+# power_links normally removes its links and this stage wants them back. util-linux is named
+# explicitly because getty@.service execs /sbin/agetty (from util-linux); without it the
+# console login restarts forever and the machine has no prompt.
   local status="$WORK/systemd-status"
   : > "$status"
   apt-get \
@@ -2695,11 +2625,14 @@ build_systemd() {
          "$TGT/etc/systemd/system/sysinit.target.wants/copper-plymouth.service"
   # The helpers are SCRIPTS, not units, and they are the files in this
   # directory that have to be executable and to live on PATH (their units run
-  # them as /usr/bin/copper-tty-clear, /usr/bin/copper-dhcp, /usr/bin/copper-zram
-  # and the two splash helpers). 0755 here, not 0644 like the units: a unit
-  # systemd reads is data, a program systemd execs is not.
+  # them as /usr/bin/copper-tty-clear, /usr/bin/copper-console,
+  # /usr/bin/copper-dhcp, /usr/bin/copper-zram and the two splash helpers).
+  # 0755 here, not 0644 like the units: a unit systemd reads is data, a
+  # program systemd execs is not.
   install -D -m 0755 "$ROOT/systemd/copper-tty-clear" \
           "$TGT/usr/bin/copper-tty-clear"
+  install -D -m 0755 "$ROOT/systemd/copper-console" \
+          "$TGT/usr/bin/copper-console"
   install -D -m 0755 "$ROOT/systemd/copper-dhcp" \
           "$TGT/usr/bin/copper-dhcp"
   install -D -m 0755 "$ROOT/systemd/copper-zram" \
@@ -2744,7 +2677,7 @@ build_systemd() {
     cat > "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" <<'EOF'
 [Unit]
 Wants=dbus.service iwd.service
-After=dbus.service iwd.service
+After=dbus.service iwd.service copper-firstboot.service
 EOF
   fi
   if [ -e "$TGT/lib/systemd/system/iwd.service" ] ||
@@ -2752,10 +2685,10 @@ EOF
     ln -sf /lib/systemd/system/iwd.service \
            "$TGT/etc/systemd/system/copper.target.wants/iwd.service"
     mkdir -p "$TGT/etc/systemd/system/iwd.service.d"
-    cat > "$TGT/etc/systemd/system/iwd.service.d/10-copper-dbus.conf" <<'EOF'
+    cat > "$TGT/etc/systemd/system/iwd.service.d/10-copper-firstboot.conf" <<'EOF'
 [Unit]
 Wants=dbus.service
-After=dbus.service
+After=dbus.service copper-firstboot.service
 EOF
     # iwd carries ReadWritePaths=/var/lib/iwd. If that path is missing,
     # systemd refuses to set up the mount namespace and the daemon exits 1
@@ -2809,6 +2742,17 @@ EOF
   # The users live in the rootfs overlay and the directories are in
   # /etc/tmpfiles.d/99-copper.conf; create them in the image too, so a failed
   # tmpfiles unit cannot take the network down on the first boot.
+  # ELL (used by iwd) opens the system bus at /var/run/dbus when no address is
+  # configured. Keep the traditional path pointed at /run, where systemd and
+  # dbus.socket create the live socket. Do this after all package layers have
+  # been staged: a later layer may still contain /var/run as a directory.
+  mkdir -p "$TGT/run" "$TGT/var"
+  if [ -d "$TGT/var/run" ] && [ ! -L "$TGT/var/run" ]; then
+    cp -a "$TGT/var/run/." "$TGT/run/"
+    rm -rf "$TGT/var/run"
+  fi
+  ln -sfn /run "$TGT/var/run"
+
   mkdir -p "$TGT/run/dbus" "$TGT/run/systemd/system" "$TGT/run/systemd/ask-password" \
            "$TGT/run/systemd/journal" "$TGT/run/log/journal" \
            "$TGT/run/systemd/netif/links" "$TGT/run/systemd/netif/leases" \
@@ -2830,6 +2774,11 @@ EOF
       exit 1
     fi
   done
+  if ! grep -q '^netdev:[^:]*:[0-9][0-9]*:' "$TGT/etc/group"; then
+    echo "systemd: netdev is missing from /etc/group; iwd's D-Bus policy" >&2
+    echo "          would reject iwctl for the desktop user" >&2
+    exit 1
+  fi
   for d in etc/tmpfiles.d/99-copper.conf etc/sysctl.d/99-copper-ping.conf; do
     if [ ! -s "$TGT/$d" ]; then
       echo "systemd: $d is missing; runtime state or unprivileged ping would fail" >&2
@@ -2962,7 +2911,7 @@ EOF
   # asserted executable at the exact path the unit names. The two splash
   # helpers get the same treatment: copper-plymouth.service and
   # copper-plymouth-quit.service exec them by absolute path.
-  for h in copper-tty-clear copper-splash-show copper-splash-quit copper-zram-stop; do
+  for h in copper-tty-clear copper-console copper-splash-show copper-splash-quit copper-zram-stop; do
     if [ ! -x "$TGT/usr/bin/$h" ]; then
       echo "systemd: /usr/bin/$h is missing or not executable;" >&2
       echo "          a unit would exec a path that does not exist" >&2
@@ -3046,11 +2995,10 @@ EOF
     exit 1
   fi
 
-  # copper-init still has to exist: the console service runs the --console half
-  # of it. A migration that deleted it here would leave the machine with no
-  # wizard and no shell.
-  if [ ! -x "$TGT/usr/bin/copper-init" ]; then
-    echo "systemd: /usr/bin/copper-init is missing; copper-console.service needs it" >&2
+# systemd's agetty is the console login; Copper's former init binary is not
+# staged or invoked anywhere in this image.
+  if [ -e "$TGT/usr/bin/copper-init" ]; then
+    echo "systemd: stale copper-init binary remains in the image" >&2
     exit 1
   fi
 # Assert every command the Copper units name (copper-dhcp, udhcpc, /bin/sh, zram-stop, plymouth): unit
@@ -3067,9 +3015,8 @@ EOF
   # systemd-analyze is the parser that will read these units on the booted
   # machine, so let it read them. It must run INSIDE a chroot into $TGT: run
   # from the build host it resolves ExecStart against the HOST, which has none
-  # of Copper's binaries, and it reports every unit as "Command /usr/bin/
-  # copper-init is not executable: No such file or directory" -- a failure
-  # that looks exactly like a real one and is not. Chrooted, that same check
+  # of Copper's binaries, and it reports missing commands as non-executable --
+  # a failure that looks exactly like a real one and is not. Chrooted, that same check
   # becomes the real thing: it proves each command the units name is present
   # and executable in the tree that will boot.
   #
@@ -3198,48 +3145,37 @@ EOF
   fi
 
   echo "  systemd staged as PID 1 ($(du -sh "$TGT/lib/systemd" | cut -f1));"
-  echo "  copper-init kept as copper-console.service"
+  echo "  agetty enabled as the tty1 login console"
   stamp_set "$WORK/systemd.stamp" "${sdin[@]}"
 }
 
 # ---------------------------------------------------------------
-# 6j. the unified image: systemd is PID 1, copper-init is the fallback
+# 6j. the unified image: systemd is the sole init
 # ---------------------------------------------------------------
-# One ISO ships both inits; systemd is the default and /sbin/init, and the
-# copper-init entry passes copper.init=busybox. Keep the payload and the /lib
-# bridge (default_flavour would drop it).
+# Keep the systemd payload and the merged-usr bridge in the bootable image.
 build_unified() {
   build_systemd
 
-  # The default boot. /init execs /lib/systemd/systemd directly for systemd and
-  # /usr/bin/copper-init for the busybox answer; /sbin/init is the standard
-  # path for a boot without the initramfs, so it names systemd like any other
-  # systemd distro.
+  # systemd is the only init and is always PID 1.
   if [ "$(readlink "$TGT/sbin/init")" != "/lib/systemd/systemd" ]; then
     ln -sf /lib/systemd/systemd "$TGT/sbin/init"
-    echo "  sbin/init: -> /lib/systemd/systemd (the unified image's default)"
+    echo "  sbin/init: systemd (the only supported init)"
   fi
   make_merged_usr_bridge "$TGT"
-  # Every power name is the runtime wrapper on both inits, so this is the same
-  # link set on every tree; re-run it anyway, because build_systemd just copied
-  # systemd-sysv in and a link it left behind must not survive to the disc.
+  # Every power name is the runtime wrapper; re-run the link set because
+  # build_systemd just copied systemd-sysv in and its links must not survive.
   power_links "$TGT"
 
   # ---- gates --------------------------------------------------------------
   # Both halves have to be present and reachable, or the menu entry is a
   # promise the image cannot keep.
   if [ "$(readlink "$TGT/sbin/init")" != "/lib/systemd/systemd" ]; then
-    echo "unified: sbin/init does not point at systemd (the default boot)" >&2
+    echo "unified: sbin/init does not point at systemd (the only init)" >&2
     exit 1
   fi
   if [ ! -x "$TGT/lib/systemd/systemd" ]; then
-    echo "unified: /lib/systemd/systemd is not reachable; the default boot" >&2
-    echo "         would fail" >&2
-    exit 1
-  fi
-  if [ ! -x "$TGT/usr/bin/copper-init" ]; then
-    echo "unified: /usr/bin/copper-init is missing; the copper-init menu" >&2
-    echo "         entry and copper-console.service would fail" >&2
+    echo "unified: /lib/systemd/systemd is not reachable; the GRUB systemd" >&2
+    echo "         boot would fail before reaching the login console" >&2
     exit 1
   fi
   if ! merged_usr_bridge "$TGT"; then
@@ -3247,37 +3183,26 @@ build_unified() {
     echo "         would not find PID 1 at the path /init execs" >&2
     exit 1
   fi
-  # systemd's boot has to end at the same wizard as the busybox one, or the
-  # "both inits work" claim is only half true.
+  # systemd boot must reach the wizard and a login console.
   if [ ! -f "$TGT/etc/systemd/system/copper-console.service" ]; then
     echo "unified: copper-console.service did not install; systemd would boot" >&2
     echo "         to a machine with no console shell or wizard" >&2
     exit 1
   fi
-  for f in etc/copper.conf etc/copper-init; do
+  for f in etc/copper.conf; do
     if [ ! -s "$TGT/$f" ]; then
       echo "unified: /$f is missing; the boot-time choice has no default" >&2
       exit 1
     fi
   done
-  if [ "$(cat "$TGT/etc/copper-init" 2>/dev/null)" != systemd ]; then
-    echo "unified: /etc/copper-init does not say systemd; a boot that names" >&2
-    echo "         no init would start the fallback on a fresh image" >&2
-    exit 1
-  fi
   # The menu entry is the interface a user sees. Every provider renders it from
   # the shared entry list, so a missing switch here is a missing switch on the
   # disc whatever bootloader packaged it.
-  if ! grep -q 'copper\.init=systemd' "$ROOT/boot/entries"; then
-    echo "unified: the boot entry list has no entry passing copper.init=systemd" >&2
-    echo "         the image would carry systemd but offer no way to boot it" >&2
+  if grep -q 'copper\.init=' "$ROOT/boot/entries"; then
+    echo "unified: obsolete alternate-init boot arguments remain in the entry list" >&2
     exit 1
   fi
-  if ! grep -q 'copper\.init=busybox' "$ROOT/boot/entries"; then
-    echo "unified: the boot entry list has no copper-init fallback entry" >&2
-    exit 1
-  fi
-  echo "  unified: systemd is the default, copper-init is the fallback entry"
+  echo "  unified: systemd is the only init and default PID 1"
 }
 
 # ---------------------------------------------------------------
@@ -3321,7 +3246,7 @@ build_iso() {
   # one particular bootloader's config. A provider that replaces GRUB still
   # gets a disc that mounts.
   printf 'copper live media\n' > "$TGT/boot/copper-media"
-  # The unified tree carries the systemd payload under usr/lib/systemd with
+  # The root tree carries the systemd payload under usr/lib/systemd with
   # /sbin/init pointing at systemd. The /lib bridge is what makes
   # /lib/systemd/systemd reachable inside the merged root, and a stage that
   # ran again between build_unified and here (build_gui re-runs when
@@ -3536,20 +3461,18 @@ build_iso() {
                 usr/share/dbus-1/system-services/net.connman.iwd.service \
                 usr/share/dbus-1/system.d/iwd-dbus.conf \
                 usr/sbin/dnsmasq usr/sbin/nft \
-                usr/bin/copper-wifi usr/sbin/wpa_supplicant \
+                usr/bin/copper-wifi \
                 etc/NetworkManager/conf.d/10-copper.conf \
                 etc/iwd/main.conf usr/bin/systemctl usr/bin/ping \
                 etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \
-                etc/systemd/system/iwd.service.d/10-copper-dbus.conf \
+                etc/systemd/system/iwd.service.d/10-copper-firstboot.conf \
                 etc/systemd/system/iwd.service.d/20-copper-state.conf \
                 etc/sysctl.d/99-copper-ping.conf \
                 etc/tmpfiles.d/99-copper.conf \
                 var/lib/iwd var/lib/ead \
                 lib/firmware usr/lib/firmware \
                 lib/firmware/regulatory.db lib/firmware/regulatory.db.p7s \
-                usr/lib/firmware/regulatory.db \
-                usr/share/doc/linux-firmware \
-                usr/share/doc/wireless-regdb ; do
+                usr/lib/firmware/regulatory.db ; do
     if [ ! -e "$TGT/$wrelic" ]; then
       echo "iso: Wi-Fi support is incomplete; missing $wrelic" >&2
       exit 1
@@ -3578,13 +3501,6 @@ build_iso() {
   fi
   if ! find "$TGT/lib/firmware" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null | grep -q .; then
     echo "iso: no Intel Wi-Fi firmware landed in /lib/firmware" >&2
-    exit 1
-  fi
-
-  # copperinstaller is the shipped user/package setup utility; a rootfs cache
-  # or packaging change that drops it must fail here, not on the live image.
-  if [ ! -x "$TGT/usr/bin/copperinstaller" ]; then
-    echo "iso: copperinstaller is not staged executable at /usr/bin/copperinstaller" >&2
     exit 1
   fi
 
@@ -3749,22 +3665,6 @@ build_iso() {
   fi
   echo "  iso: gschemas.compiled, the default cursor and GTK fallback are on the disc"
 
-  # copperinstaller, read back off the disc: the staged tree is not the
-  # witness, extraction is. Missing or a non-sh first line means the live
-  # image has no setup utility or busybox ash cannot run it.
-  xorriso -osirrox on -indev "$OUT/copper.iso" \
-      -extract /usr/bin/copperinstaller "$ex/copperinstaller" \
-      >/dev/null 2>&1 || true
-  if [ ! -s "$ex/copperinstaller" ]; then
-    echo "iso: the ISO has no /usr/bin/copperinstaller" >&2
-    exit 1
-  fi
-  if [ "$(head -n1 "$ex/copperinstaller")" != '#!/bin/sh' ]; then
-    echo "iso: /usr/bin/copperinstaller on the disc is not a #!/bin/sh script" >&2
-    exit 1
-  fi
-  echo "  iso: copperinstaller is on the disc"
-
 # Read power links off the disc: /usr/sbin is searched first, so a leftover ../bin/systemctl there beats
 # /sbin's busybox link and `sudo reboot` answers "System has not been booted with systemd" (bug 29).
 # Both halves use the wrapper, which reads /proc/1/comm; a blocking systemctl would be SIGTERMed by its
@@ -3773,33 +3673,17 @@ build_iso() {
       -extract /sbin "$ex/sbin" >/dev/null 2>&1 || true
   xorriso -osirrox on -indev "$OUT/copper.iso" \
       -extract /usr/sbin "$ex/usr-sbin" >/dev/null 2>&1 || true
-  local pbad="" pt flavour
-  case "$(readlink "$ex/sbin/init" 2>/dev/null)" in
-    /usr/bin/copper-init) flavour=busybox ;;
-    /lib/systemd/systemd) flavour=systemd ;;
-    *)                    flavour=unknown ;;
-  esac
-  if [ "$flavour" = unknown ]; then
-    echo "iso: /sbin/init in the ISO points nowhere recognisable:" >&2
-    echo "iso: $(readlink "$ex/sbin/init" 2>/dev/null || echo 'not a symlink')" >&2
+  local pbad="" pt
+  if [ "$(readlink "$ex/sbin/init" 2>/dev/null)" != "/lib/systemd/systemd" ]; then
+    echo "iso: /sbin/init is not the systemd PID 1 link" >&2
     exit 1
   fi
-  # The unified disc boots either init, so the wrapper must ask the RUNNING
-  # PID 1, not a build-time link or a directory baked into /run. The branch
-  # checks below only see that both dispatch strings survived; this one sees
-  # that the decision itself is made from the kernel's comm for PID 1.
-  if [ -f "$ex/sbin/shutdown" ] && ! grep -qF '/proc/1/comm' "$ex/sbin/shutdown"; then
-    echo "iso: the power wrapper does not read /proc/1/comm to find the running init" >&2
-    echo "iso: a baked /run/systemd/system would make a busybox boot call systemctl" >&2
-    exit 1
-  fi
-  if [ "$flavour" = systemd ]; then
-    for cmd in reboot poweroff halt; do
-      for d in "$ex/sbin" "$ex/usr-sbin"; do
-        pt=$(readlink "$d/$cmd" 2>/dev/null || echo missing)
-        [ "$pt" = "/sbin/shutdown" ] || pbad="$pbad ${d#"$ex"/}/$cmd -> $pt"
-      done
+  for cmd in reboot poweroff halt; do
+    for d in "$ex/sbin" "$ex/usr-sbin"; do
+      pt=$(readlink "$d/$cmd" 2>/dev/null || echo missing)
+      [ "$pt" = "/sbin/shutdown" ] || pbad="$pbad ${d#"$ex"/}/$cmd -> $pt"
     done
+  done
     # shutdown is Copper's wrapper on the systemd image too, and NOT systemd's
     # compatibility link: a bare `shutdown` there means "power off in one
     # minute", which reads as "the command did nothing". The wrapper is a real
@@ -3827,41 +3711,18 @@ build_iso() {
         [ -f "$ex/sbin/agetty" ] || pbad="$pbad (sbin/agetty target missing)" ;;
       *) pbad="$pbad sbin/agetty -> $pt" ;;
     esac
-    if [ -n "$pbad" ]; then
-      echo "iso: the ISO boots systemd but its power/login commands are wrong:$pbad" >&2
-      echo "iso: expected the Copper shutdown wrapper for reboot/poweroff/halt" >&2
-      echo "iso: (it runs systemctl --no-block), and an agetty the getty units" >&2
-      echo "iso: can exec by name" >&2
-      exit 1
-    fi
-    echo "  iso: systemd is PID 1, power commands are right, and agetty is on the disc"
-  else
-# On the busybox half every power name is still the wrapper in both dirs; a direct /bin/busybox link is
-# the old single-flavour shape and signals a PID 1 convention systemd does not read.
-    for cmd in reboot poweroff halt; do
-      for d in "$ex/sbin" "$ex/usr-sbin"; do
-        pt=$(readlink "$d/$cmd" 2>/dev/null || echo missing)
-        [ "$pt" = "/sbin/shutdown" ] || pbad="$pbad ${d#"$ex"/}/$cmd -> $pt"
-      done
-    done
-    pt=$(readlink "$ex/usr-sbin/shutdown" 2>/dev/null || echo missing)
-    [ "$pt" = "/sbin/shutdown" ] || pbad="$pbad usr-sbin/shutdown -> $pt"
-    if [ ! -f "$ex/sbin/shutdown" ] || [ -L "$ex/sbin/shutdown" ]; then
-      pbad="$pbad sbin/shutdown (not the wrapper file)"
-    elif ! grep -qF 'exec /bin/busybox "$mode"' "$ex/sbin/shutdown"; then
-      # On this flavour the wrapper has to reach the busybox applet: those
-      # applets signal PID 1, and copper-init's on_power_signal() is what
-      # performs the orderly shutdown. A wrapper that only knew systemctl
-      # would leave `sudo reboot` on the console doing nothing.
-      pbad="$pbad sbin/shutdown (does not hand over to the busybox applet)"
-    fi
-    if [ -n "$pbad" ]; then
-      echo "iso: power commands in the ISO are wrong:$pbad" >&2
-      echo "iso: /usr/sbin is searched before /sbin, so 'sudo reboot' would not reboot" >&2
-      exit 1
-    fi
-    echo "  iso: power commands point at the Copper wrapper in sbin and usr/sbin, on the disc"
+  pt=$(readlink "$ex/usr-sbin/shutdown" 2>/dev/null || echo missing)
+  [ "$pt" = "/sbin/shutdown" ] || pbad="$pbad usr-sbin/shutdown -> $pt"
+  if [ ! -f "$ex/sbin/shutdown" ] || [ -L "$ex/sbin/shutdown" ]; then
+    pbad="$pbad sbin/shutdown (not the wrapper file)"
+  elif ! grep -q 'systemctl --no-block' "$ex/sbin/shutdown"; then
+    pbad="$pbad sbin/shutdown (does not use systemctl --no-block)"
   fi
+  if [ -n "$pbad" ]; then
+    echo "iso: the systemd power/login commands are wrong:$pbad" >&2
+    exit 1
+  fi
+  echo "  iso: systemd is PID 1, power commands are right, and agetty is on the disc"
 
   # The provider gets the last word on its own menu, read back off the disc.
   # GRUB checks the splash flags and console order; another provider may check
@@ -3909,14 +3770,13 @@ full() {
   build_niri
   build_plymouth
   build_sudo
+  build_systemd
+  build_unified
   build_initramfs
   build_iso
 }
 
-# Default chains normalise a cached systemd tree back to copper-init; `iso` deliberately does not (the
-# tree's own state says which flavour to package), while `systemd` does so build_copper's init assertion
-# and the swap itself both start from a known default tree. `unified` re-points /sbin/init at systemd
-# after the normalisation.
+# Keep the staged tree normalized to the one supported PID 1.
 case "$STAGE" in
   rootfs|gui|niri|plymouth|sudo|initramfs|copper|systemd|unified|all|"")
     default_flavour ;;
@@ -3932,17 +3792,10 @@ case "$STAGE" in
   niri)       build_rootfs; build_gui; build_niri ;;
   plymouth)   build_rootfs; build_gui; build_niri; build_plymouth ;;
   sudo)       build_rootfs; build_gui; build_niri; build_plymouth; build_sudo ;;
-# build_musl must precede any stage that compiles Copper's own binaries: without it CC was unset and
-# `bash iso/build.sh systemd` died at `line 638: CC: unbound variable`.
   systemd)    build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_copper; build_systemd ;;
-  # One image, both inits. build_systemd stages the systemd payload and makes
-  # it PID 1 (and /sbin/init); build_unified keeps the bridge and verifies the
-  # copper-init fallback entry, so the disc boots systemd by default and
-  # copper.init=busybox still works. Everything the old systemd chain ran is
-  # still needed here.
   unified)    build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_copper; build_systemd; build_unified ;;
-  initramfs)  build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_initramfs ;;
-  iso)        build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_initramfs; build_iso ;;
+  initramfs)  build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_copper; build_systemd; build_unified; build_initramfs ;;
+  iso)        build_musl; build_busybox; build_rootfs; build_gui; build_niri; build_plymouth; build_sudo; build_copper; build_systemd; build_unified; build_initramfs; build_iso ;;
   all|"")     full ;;
   *)          echo "unknown stage: $STAGE (kernel|base|tools|copper|rootfs|gui|niri|plymouth|sudo|systemd|unified|initramfs|iso|all)"; exit 2 ;;
 esac

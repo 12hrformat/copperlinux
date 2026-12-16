@@ -1,7 +1,6 @@
 /*
  * copper-firstboot — first-boot personalization, in the spirit of the OOBE
- * on real distros / Windows. The first-boot service (or copper-init in the
- * fallback boot) runs this once (until the marker
+ * on real distros / Windows. systemd runs this once (until the marker
  * /etc/copper-firstboot.done exists).
  *
  * Draws the boot animation, then a centred table of every question, then
@@ -745,6 +744,12 @@ static int is_boot_medium(const char *disk) {
     return boot_media_disk[0] && dev_is_part_of(boot_media_disk, disk);
 }
 
+static int is_partition_device(const char *dev) {
+    char path[160];
+    snprintf(path, sizeof path, "/sys/class/block/%s/partition", dev);
+    return access(path, F_OK) == 0;
+}
+
 /* Never wipe the marker's upper disk, even if /proc/mounts disagrees. */
 static int is_upper_disk(const char *disk) {
     return boot_upper_disk[0] && dev_is_part_of(boot_upper_disk, disk);
@@ -770,20 +775,8 @@ static int is_disk_name(const char *n) {
         "sd", "hd", "vd", "xvd", "nvme", "mmcblk", "pmem", "ubd", "dasd"
     };
     for (size_t i = 0; i < sizeof classes / sizeof classes[0]; i++) {
-        size_t len = strlen(classes[i]);
-        if (strncmp(n, classes[i], len) != 0) continue;
-        const char *rest = n + len;
-        if (!*rest) return 0;
-/* eMMC exposes its hardware partitions as whole devices too: mmcblk0boot0
-   holds the bootloader area and mmcblk0rpmb is the replay-protected region.
-   Formatting either can leave the board unbootable, and neither is storage a
-   person hands to Copper. A real eMMC/SD disk is mmcblk<digits> only. */
-        if (strcmp(classes[i], "mmcblk") == 0) {
-            for (; *rest; rest++) {
-                if (!isdigit((unsigned char)*rest)) return 0;
-            }
-        }
-        return 1;
+        if (strncmp(n, classes[i], strlen(classes[i])) == 0)
+            return 1;
     }
     return 0;
 }
@@ -817,10 +810,7 @@ static int disk_has_partitions(const char *disk) {
     char dir[160];
     snprintf(dir, sizeof dir, "/sys/block/%s", disk);
     DIR *d = opendir(dir);
-/* A directory we cannot read is not proof the disk is blank: the silent
-   one-spare-disk path would format it. Treat unknown as "has a layout" and
-   send it to the explicit ERASE prompt. */
-    if (!d) return 1;
+    if (!d) return 0;
     int found = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -834,27 +824,17 @@ static int disk_has_partitions(const char *disk) {
 }
 
 /* blkid's exit status is a lie: decide from output, and search the same way
-   mkfs.ext4 is because the wizard's PATH is inherited. A probe that could not
-   run must not answer "no filesystem": the silent one-empty-disk path would
-   then format someone's data. Missing tool or a failed probe means unknown,
-   which takes the explicit ERASE path. */
+   mkfs.ext4 is because the wizard's PATH is inherited. */
 static int disk_has_fs(const char *disk) {
     char dev[PERSIST_NAME + 8];
     snprintf(dev, sizeof dev, "/dev/%s", disk);
     char out[256];
-    int rc = run_capture(out, sizeof out,
+    run_capture(out, sizeof out,
                 "if command -v blkid >/dev/null 2>&1; then blkid %s; "
                 "elif [ -x /sbin/blkid ]; then /sbin/blkid %s; "
                 "elif [ -x /usr/sbin/blkid ]; then /usr/sbin/blkid %s; "
                 "elif [ -x /bin/busybox ]; then /bin/busybox blkid %s; "
-                "else echo 'no blkid in this image'; exit 127; "
                 "fi", dev, dev, dev, dev);
-    if (strstr(out, "no blkid in this image")) return 1;
-/* pclose() hands back a wait status; blkid exits 2 when the device carries no
-   signature, which is a trustworthy "blank". Anything else is a probe that
-   failed or did not run. */
-    int st = rc == -1 ? -1 : (rc >> 8) & 0xff;
-    if (st != 0 && st != 2) return 1;
     return strstr(out, "TYPE=") != NULL || strstr(out, "UUID=") != NULL;
 }
 
@@ -889,13 +869,53 @@ static int list_spare_disks(char disks[][PERSIST_NAME]) {
         n++;
     }
     closedir(d);
+
+/* The live ISO itself is read-only and must never be formatted. If it was
+   booted from a partition on USB, offer only the other unmounted partitions
+   on that same device. This lets users keep persistence on the boot stick
+   without treating its whole partition table as disposable. The selection
+   path always requires an explicit ERASE confirmation. */
+    if (boot_media_disk[0]) {
+        DIR *blocks = opendir("/sys/block");
+        if (!blocks) return n;
+        while ((de = readdir(blocks)) != NULL && n < PERSIST_MAX_DISKS) {
+            if (de->d_name[0] == '.' || !is_disk_name(de->d_name)) continue;
+            if (strcmp(de->d_name, boot_media_disk) == 0 ||
+                !is_boot_medium(de->d_name)) continue;
+
+            char disk_path[272];
+            snprintf(disk_path, sizeof disk_path, "/sys/block/%s", de->d_name);
+            DIR *parts = opendir(disk_path);
+            if (!parts) continue;
+            struct dirent *part;
+            while ((part = readdir(parts)) != NULL && n < PERSIST_MAX_DISKS) {
+                if (part->d_name[0] == '.') continue;
+                char marker[544];
+                snprintf(marker, sizeof marker, "%s/%s/partition",
+                         disk_path, part->d_name);
+                if (access(marker, F_OK) != 0) continue;
+                if (strcmp(part->d_name, boot_media_disk) == 0 ||
+                    is_upper_disk(part->d_name) || disk_in_use(part->d_name))
+                    continue;
+                snprintf(disks[n], PERSIST_NAME, "%.*s",
+                         PERSIST_NAME - 1, part->d_name);
+                n++;
+            }
+            closedir(parts);
+        }
+        closedir(blocks);
+    }
     return n;
 }
 
 static unsigned long long disk_bytes(const char *disk) {
     char path[128];
-    snprintf(path, sizeof path, "/sys/block/%s/size", disk);
+    snprintf(path, sizeof path, "/sys/class/block/%s/size", disk);
     FILE *f = fopen(path, "r");
+    if (!f) {
+        snprintf(path, sizeof path, "/sys/block/%s/size", disk);
+        f = fopen(path, "r");
+    }
     if (!f) return 0;
     unsigned long long sectors = 0;
     if (fscanf(f, "%llu", &sectors) != 1) sectors = 0;
@@ -1002,7 +1022,7 @@ static int carry_firstboot_answers(const char *dev, const char *user) {
     run_quiet("%s cp -a /etc/passwd /etc/shadow /etc/group "
               "/etc/hostname /etc/hosts /etc/localtime /etc/timezone "
               "/etc/copper-firstboot.done /etc/copper-desktop "
-              "/etc/copper.conf /etc/copper-init %s/etc/", bb, upper);
+              "/etc/copper.conf %s/etc/", bb, upper);
     run_quiet("%s cp -a /home/. %s/home/", bb, upper);
     run_quiet("%s sync", bb);
 
@@ -1073,10 +1093,10 @@ static int offer_persistence(const char *user) {
 
     if (n == 0) {
         printf("  Copper is running live, so nothing is saved when you reboot, and\n");
-        printf("  no spare disk is attached that could change that. Add one (on\n");
-        printf("  VMware: the VM's settings) and the next fresh boot will offer it.\n");
-        printf("  On the boot USB, use a separate ext4 partition labeled COPPER;\n");
-        printf("  Copper will keep the live boot partition untouched.\n");
+        printf("  no unused storage is attached that could change that. Add a spare\n");
+        printf("  disk (in VMware: the VM settings), or make a separate partition\n");
+        printf("  on the boot USB. Copper can label that partition COPPER while\n");
+        printf("  keeping the live boot partition and whole device untouched.\n");
         return 1;
     }
 
@@ -1085,7 +1105,8 @@ static int offer_persistence(const char *user) {
    Two candidates, a disk with files, or a disk with a partition table still go
    to the explicit prompt. */
     if (n == 1 && (disk_is_copper(disks[0]) ||
-                   (!disk_has_fs(disks[0]) && !disk_has_partitions(disks[0])))) {
+                   (!is_partition_device(disks[0]) && !disk_has_fs(disks[0]) &&
+                    !disk_has_partitions(disks[0])))) {
         int already = disk_is_copper(disks[0]);
         char sz[32];
         disk_size_str(disks[0], sz, sizeof sz);
@@ -1208,9 +1229,6 @@ int main(void) {
     const char *shell_word = "bash";
     const char *shell_path = "/usr/bin/bash";
     const char *audio_word = "pulseaudio";
-/* The unified image boots systemd by default; copper-init remains the entry
-   on the boot menu, so the saved answer is systemd unless someone changed it. */
-    const char *init_word = "systemd";
 
     if (!ui_fancy) printf("\nSetting things up...\n");
 
@@ -1252,7 +1270,7 @@ int main(void) {
    conventional DRM/input fallback groups when no logind/udev ACL grants access.
    Missing supplementary groups are harmless. */
     const char *supp[] = {"wheel", "users", "audio", "video", "render", "input",
-                          "dialout", "cdrom", "_seatd", NULL};
+                          "dialout", "cdrom", "netdev", "_seatd", NULL};
     for (const char **g = supp; *g; g++) {
 /* Missing supplementary groups are harmless; quiet output avoids "bad record" noise. */
         run_quiet("/bin/busybox addgroup %s %s", user, *g);
@@ -1274,8 +1292,7 @@ int main(void) {
     }
     draw_progress(4);
 
-/* Marker line 1 is the LOGIN NAME: copper-init chdir()s to /home/<line 1>.
-   Line 2 is the display name for greetings. */
+/* Marker line 1 is the login name; line 2 is the display name. */
     {
         FILE *m = fopen("/etc/copper-firstboot.done", "w");
         if (m) {
@@ -1284,8 +1301,7 @@ int main(void) {
         }
     }
 
-/* Default desktop is xfce, the one in the base image; copper-init uses it
-   for its hint. The launchers do not read this file. */
+/* Default desktop is xfce, the one in the base image. */
     {
         FILE *d = fopen("/etc/copper-desktop", "w");
         if (d) {
@@ -1294,35 +1310,18 @@ int main(void) {
         }
     }
 
-/* Settings are defaults an advanced user may edit later. /etc/copper-init
-   only affects the NEXT boot; this boot's init came from GRUB or persistence. */
+/* Settings are defaults an advanced user may edit later. */
     {
         FILE *c = fopen("/etc/copper.conf", "w");
         if (c) {
             fprintf(c, "# Copper Linux settings (written by the first-boot wizard).\n");
             fprintf(c, "# shell=bash|zsh, audio=pulseaudio|pipewire.\n");
-            fprintf(c, "# The init is /etc/copper-init; the GRUB menu can override it.\n");
+            fprintf(c, "# systemd is Copper's only init.\n");
             fprintf(c, "shell=%s\n", shell_word);
             fprintf(c, "audio=%s\n", audio_word);
             fclose(c);
         }
     }
-    {
-        FILE *i = fopen("/etc/copper-init", "w");
-        if (i) {
-            fprintf(i, "%s\n", init_word);
-            fclose(i);
-        }
-    }
-
-/* Let the new user join Wi-Fi or create a shared hotspot before relying on
-   online access. systemd orders this wizard after iwd and NetworkManager. */
-    if (access("/usr/bin/copper-wifi", X_OK) == 0) {
-        printf("\nWi-Fi setup\n");
-        printf("Scan and connect to a network, create a hotspot, or skip.\n");
-        (void)run("/usr/bin/copper-wifi");
-    }
-
 /* Offer persistence only after the done-marker, so an interrupt still leaves
    a finished account. Hold the screen only when a page was actually shown. */
     if (offer_persistence(user) && ui_fancy) {

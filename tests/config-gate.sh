@@ -1,9 +1,7 @@
 #!/bin/sh
 # config-gate.sh -- the image-wide choices are real switches, not prose.
-# One ISO ships both inits, shells and audio servers. What picks one is a string
-# agreed on by two files that are never compiled together.
-# A rename on one side is silent: the image boots but ignores the user's answer,
-# so this gate reads both ends of every switch. Rootless and buildless.
+# Copper ships systemd as its only init, plus shell and audio choices.
+# Rootless and buildless: this gate reads the runtime contracts from source.
 # Run: tests/config-gate.sh
 
 set -u
@@ -55,6 +53,13 @@ has iso/rootfs-overlay/etc/copper.conf 'audio=pulseaudio|pipewire' \
     "/etc/copper.conf names the audio choices where a user reads them"
 has iso/build.sh 'network-manager wpasupplicant iwd iw dnsmasq-base nftables' \
     "the image stages Wi-Fi managers and hotspot DHCP/firewall support"
+has iso/build.sh 'iputils-ping curl rfkill linux-firmware wireless-regdb' \
+    "the image stages curl, rfkill, ping and the regulatory database"
+has iso/rootfs-overlay/etc/sysctl.d/99-copper-ping.conf \
+    'net.ipv4.ping_group_range = 0 2147483647' \
+    "unprivileged ping is enabled without a setuid helper"
+hasnt iso/build.sh 'regulatory.db regulatory.db.p7s )' \
+    "the build does not delete regulatory.db from the firmware payload"
 has iso/network/copper-wifi 'device wifi list ifname' \
     "the first-boot Wi-Fi menu can scan for networks"
 has iso/network/copper-wifi 'device wifi connect' \
@@ -63,41 +68,60 @@ has iso/network/copper-wifi 'nmcli device wifi hotspot' \
     "the first-boot Wi-Fi menu can create a hotspot"
 has iso/network/copper-wifi 'iwctl' \
     "the first-boot Wi-Fi menu also offers iwctl"
-has iso/systemd/copper-firstboot.service 'After=copper-seatd.service copper-network.service iwd.service NetworkManager.service' \
-    "the systemd first-boot wizard waits for iwd and NetworkManager"
-# The copper-init fallback has no service manager: if copper-init does not
-# start the bus and both daemons itself, the Wi-Fi page in the wizard runs
-# nmcli against nothing and reports no adapter on every fallback boot.
-has iso/src-init/copper-init.c 'start_system_bus();' \
-    "the busybox init brings up the system bus before the wizard"
-has iso/src-init/copper-init.c 'start_wifi_services();' \
-    "the busybox init starts iwd and NetworkManager for the Wi-Fi page"
-has iso/src-init/copper-init.c '"/usr/sbin/NetworkManager"' \
-    "the busybox init finds NetworkManager at the path the package installs"
-has iso/src-init/copper-init.c '"/usr/sbin/iwd"' \
-    "the busybox init finds iwd at the path the package installs"
-if [ "$(cat "$REPO/iso/rootfs-overlay/etc/copper-init" 2>/dev/null)" = systemd ]; then
-    ok "/etc/copper-init defaults to systemd"
+has iso/network/copper-wifi 'systemctl start NetworkManager' \
+    "the Wi-Fi tool starts NetworkManager when it is inactive"
+has iso/network/copper-wifi 'systemctl start iwd' \
+    "iwctl starts iwd and waits for its service before opening"
+has iso/build.sh 'EnableNetworkConfiguration=false' \
+    "NetworkManager remains the only Wi-Fi IP and DNS manager"
+has iso/build.sh 'StateDirectory=iwd' \
+    "iwd creates its state directory even if tmpfiles does not run"
+has iso/build.sh 'usr/bin/systemctl' \
+    "the ISO build requires the systemctl client in the installed image"
+has iso/rootfs-overlay/usr/share/applications/copper-wifi.desktop 'sudo /usr/bin/copper-wifi' \
+    "the desktop exposes the Wi-Fi scan/connect/hotspot menu after login"
+hasnt iso/rootfs-overlay/etc/skel/.bash_profile '/usr/bin/startxfce' \
+    "tty1 autologin lands in a shell, not a desktop session"
+has iso/systemd/copper-console.service '/usr/bin/copper-console' \
+    "the console unit uses the autologin helper"
+has iso/systemd/copper-console '/sbin/agetty --noclear --autologin' \
+    "the wizard-created user is autologged in on tty1"
+has iso/systemd/copper-console 'exec /sbin/agetty --noclear tty1 linux' \
+    "the helper falls back to a login prompt before the wizard"
+has iso/systemd/copper-console.service 'TTYVHangup=no' \
+    "boot logs stay visible on tty1"
+has iso/systemd/copper-firstboot.service 'TTYPath=/dev/console' \
+    "the first-boot wizard uses the active console, including serial boot tests"
+has iso/systemd/copper-firstboot.service 'Before=copper-console.service copper-network.service iwd.service NetworkManager.service serial-getty@ttyS0.service' \
+    "network and login services start after first-user setup"
+has iso/systemd/copper-console 'install -d -o "$uid" -g "$gid" -m 0700 "$runtime"' \
+    "autologin prepares the user's private runtime directory for audio and sessions"
+has iso/rootfs-overlay/etc/skel/.bash_profile 'XDG_RUNTIME_DIR=/run/user/$uid' \
+    "login shells export the prepared per-user runtime directory"
+if [ ! -e "$REPO/iso/rootfs-overlay/etc/copper-init" ]; then
+    ok "the obsolete init selector is removed"
 else
-    bad "/etc/copper-init does not say systemd"
+    bad "the obsolete init selector is removed"
 fi
 
 echo
-echo "config: the shared boot list is the init switch"
-has iso/boot/entries 'Copper Linux (systemd init)' \
-    "the boot list offers a systemd-init entry"
-hasre iso/boot/entries 'copper\.init=systemd' \
-    "the boot entry list passes copper.init=systemd"
-has iso/boot/entries 'Copper Linux (copper-init, fallback)' \
-    "the boot list offers the copper-init fallback"
-hasre iso/boot/entries 'copper\.init=busybox' \
-    "the fallback entry passes copper.init=busybox"
-# The default entry names no init: the wizard's saved /etc/copper-init decides,
-# and a fresh image saves systemd. Read by id, not line number.
-if grep '^default|' "$REPO/iso/boot/entries" | grep -qE 'copper\.init='; then
-    bad "the default boot entry names an init (it must leave the choice to /etc/copper-init)"
+echo "config: systemd is the only boot init"
+has iso/boot/entries 'default|Copper Linux|' \
+    "the boot menu has a default Copper entry"
+hasnt iso/boot/entries 'copper.init=' \
+    "the boot menu has no alternate-init switch"
+has iso/build.sh 'ln -sf /lib/systemd/systemd "$TGT/sbin/init"' \
+    "the build links systemd as PID 1"
+has iso/build.sh 'build_systemd' "all bootable build paths stage systemd"
+if [ ! -e "$REPO/iso/src-init/copper-init.c" ]; then
+    ok "the retired init source is removed"
 else
-    ok "the default boot entry names no init"
+    bad "the retired init source is removed"
+fi
+if grep -q 'copper\.init=' "$REPO/iso/boot/entries"; then
+    bad "the default boot entry still selects another init"
+else
+    ok "the default boot entry selects the sole systemd init"
 fi
 
 echo
@@ -114,19 +138,14 @@ has iso/bootloaders/grub/provider.sh 'bootloader_check()' \
     "the GRUB provider reads its own menu back off the disc"
 
 echo
-echo "config: /init agrees with GRUB"
-has iso/live/init 'copper.init=systemd' "/init reads copper.init=systemd"
-has iso/live/init 'copper.init=busybox' "/init reads copper.init=busybox"
-has iso/live/init '/etc/copper-init' "/init falls back to the wizard's saved init"
+echo "config: /init hands off only to systemd"
 has iso/live/init '/lib/systemd/systemd' "/init execs systemd at the merged-usr path"
-has iso/live/init 'switch_root /mnt/merged /usr/bin/copper-init' \
-    "/init execs copper-init directly for the fallback"
+has iso/live/init 'switch_root /mnt/merged /lib/systemd/systemd' "/init execs systemd as PID 1"
+hasnt iso/live/init 'copper.init=' "/init has no alternate-init branch"
 # The initramfs has no cat/grep/sed: a bare external command fails under
 # 2>/dev/null, making the cmdline look empty. Use the read builtin.
 has iso/live/init 'read -r cmdline < /proc/cmdline' \
     "the initramfs reads the command line with the read builtin"
-has iso/live/init 'for arg in $cmdline; do' \
-    "the init choice parses the command line already read"
 hasnt iso/live/init 'cat /proc/cmdline' \
     "the initramfs does not call cat, which is not in it"
 
@@ -136,7 +155,7 @@ echo "config: the wizard asks about the person, not the plumbing"
 for q in 'Which desktop, xfce, niri or hyprland?' 'Desktop [xfce]:' \
          'Which shell, bash or zsh?' 'Shell [bash]:' \
          'Which audio, pulseaudio or pipewire?' 'Audio [pulseaudio]:' \
-         'Which init, systemd or busybox?' 'Init [systemd]:'; do
+         'Which init, busybox or systemd?' 'Init [busybox]:' 'Wi-Fi'; do
     hasnt iso/firstboot/copper-firstboot.c "$q" \
         "the wizard no longer asks: $q"
 done
@@ -144,39 +163,27 @@ has iso/firstboot/copper-firstboot.c 'const char *shell_word = "bash";' \
     "the default shell is bash"
 has iso/firstboot/copper-firstboot.c 'const char *audio_word = "pulseaudio";' \
     "the default audio server is PulseAudio"
-has iso/firstboot/copper-firstboot.c 'const char *init_word = "systemd";' \
-    "the default init is systemd"
+hasnt iso/firstboot/copper-firstboot.c 'init_word' \
+    "the wizard does not select or write an init"
 has iso/firstboot/copper-firstboot.c 'fprintf(d, "xfce\n");' \
     "the default desktop marker is xfce"
 has iso/firstboot/copper-firstboot.c 'fprintf(c, "shell=%s\n", shell_word)' \
     "the wizard still writes shell= to /etc/copper.conf"
 has iso/firstboot/copper-firstboot.c 'fprintf(c, "audio=%s\n", audio_word)' \
     "the wizard still writes audio= to /etc/copper.conf"
-has iso/firstboot/copper-firstboot.c 'fprintf(i, "%s\n", init_word)' \
-    "the wizard still writes /etc/copper-init"
 has iso/firstboot/copper-firstboot.c '-s %s %s' \
     "adduser gets the default login shell"
 has iso/firstboot/copper-firstboot.c 'create_user_direct(user, shell_path)' \
     "the direct passwd writer gets the default login shell"
 has iso/firstboot/copper-firstboot.c 'cp -a /etc/skel/.zshrc' \
     "the new home still gets .zshrc for later"
-has iso/firstboot/copper-firstboot.c '"/etc/copper.conf /etc/copper-init %s/etc/"' \
-    "persistence carries both config files to the next boot"
+has iso/firstboot/copper-firstboot.c '"/etc/copper.conf %s/etc/"' \
+    "persistence carries user settings to the next boot"
 
 echo
-echo "config: copper-init boots the chosen shell"
-has iso/src-init/copper-init.c 'configured_shell' \
-    "copper-init has a /etc/copper.conf shell reader"
-has iso/src-init/copper-init.c 'strncmp(line, "shell=", 6)' \
-    "it reads the shell= key"
-has iso/src-init/copper-init.c 'strcmp(v, "zsh")' "it understands zsh"
-has iso/src-init/copper-init.c 'strcmp(v, "bash")' "it understands bash"
-has iso/src-init/copper-init.c 'setenv("SHELL"' \
-    "it exports SHELL, which kitty and installers read"
-has iso/src-init/copper-init.c 'getpwuid(s->uid)' \
-    "the passwd entry is the fallback when the config is silent"
-has iso/src-init/copper-init.c 'execl("/usr/bin/bash", "-bash"' \
-    "bash is the last resort"
+echo "config: systemd owns login sessions"
+has iso/build.sh 'for vt in tty2 tty3 tty4 tty5 tty6' \
+    "the image enables additional visible text consoles"
 
 echo
 echo "config: both launchers read the audio= switch"
@@ -285,10 +292,8 @@ echo "config: loopback is up for local-only services"
 # fails with EADDRNOTAVAIL (the OpenCode server did on a live niri session).
 has iso/live/init 'ip link set lo up' \
     "the live init raises lo before either init takes over"
-has iso/src-init/copper-init.c 'link_up("lo")' \
-    "the busybox init raises lo before looking for a wired NIC"
 has iso/systemd/copper-dhcp 'ip link set dev lo up' \
-    "the systemd path raises lo in its only network helper"
+    "the system network helper raises loopback"
 
 echo
 echo "config: GTK's fallback names themes that exist"
@@ -300,13 +305,25 @@ has iso/rootfs-overlay/etc/gtk-3.0/settings.ini 'gtk-cursor-theme-name = ' \
     "the overlay supplies a cursor theme fallback"
 hasnt iso/rootfs-overlay/etc/gtk-3.0/settings.ini 'Yaru' \
     "the fallback does not name a theme Copper does not ship"
+# A name that is not on the image is worse than no fallback: GTK/Electron reads
+# this file before XSETTINGS answers and a missing theme is a renderer SIGSEGV.
+# The build checks it against the staged tree; check it against the overlay too
+# so a stale package-provided name cannot pass here and fail a cold build.
+gtk_theme=$(sed -n 's/^gtk-theme-name[[:space:]]*=[[:space:]]*//p' \
+    "$REPO/iso/rootfs-overlay/etc/gtk-3.0/settings.ini" | head -n 1)
+if [ -n "$gtk_theme" ] \
+   && [ -d "$REPO/iso/rootfs-overlay/usr/share/themes/$gtk_theme" ]; then
+    ok "the GTK fallback theme '$gtk_theme' ships in the overlay"
+else
+    bad "the GTK fallback theme '${gtk_theme:-none}' is not in the overlay"
+fi
 has iso/build.sh 'usr/share/$kind/$name' \
     "the build checks each GTK fallback name against the staged tree"
 has iso/build.sh '-extract /etc/gtk-3.0/settings.ini' \
     "the build reads the GTK fallback back off the disc"
 
 echo
-echo "config: the build ships both sides of every switch"
+echo "config: the build ships configured shells and audio services"
 has iso/build.sh 'for p in zsh; do' "the gui stage requires an installable zsh"
 has iso/build.sh 'for p in pipewire; do' "the gui stage requires pipewire"
 has iso/build.sh 'for p in pipewire-pulse; do' "the gui stage requires pipewire-pulse"
@@ -323,15 +340,12 @@ has iso/build.sh 'chmod 0755 "$TGT/usr/bin/copper-audio"' \
 hasre iso/build.sh 'usr/bin/zsh usr/bin/pipewire usr/bin/pipewire-pulse' \
     "the gui stage asserts the audio and shell binaries in the tree"
 hasre iso/build.sh '^build_unified' "the unified stage exists"
-has iso/build.sh 'copper.init=systemd' "the unified stage requires the systemd entry"
-has iso/build.sh 'sbin/init: -> /lib/systemd/systemd' \
-    "the unified stage points sbin/init at systemd"
-has iso/build.sh 'copper\.init=busybox' \
-    "the unified stage requires the copper-init fallback entry"
+has iso/build.sh 'readlink "$TGT/sbin/init")' \
+    "the unified stage asserts systemd is PID 1"
 has iso/build.sh 'make_merged_usr_bridge "$TGT"' \
     "the unified stage keeps the systemd payload reachable"
 hasre iso/build.sh '^  unified\)' "the unified stage is dispatachable"
-hasre iso/build.sh 'unified.*all' "default_flavour normalises a cached unified tree"
+hasre iso/build.sh 'systemd is Copper.s only init' "every bootable build includes systemd"
 
 echo
 echo "config: the wizard and /init agree where the writable layer lives"
@@ -347,7 +361,7 @@ has iso/live/init '/bin/busybox readlink -f "$cand"' \
     "live init resolves a COPPER by-label link before protecting the boot disk"
 has tests/persist.sh 'a sibling partition on the USB boot stick can be a persistence upper' \
     "persistence tests cover a same-stick COPPER data partition"
-has iso/firstboot/copper-firstboot.c 'use a separate ext4 partition labeled COPPER' \
+has iso/firstboot/copper-firstboot.c 'on the boot USB' \
     "the first-boot message explains same-stick persistence setup"
 has iso/firstboot/copper-firstboot.c '#define PERSIST_UPPER_SUBDIR "upper"' \
     "the wizard carries the answers into that same upper/ directory"
@@ -375,7 +389,7 @@ hasnt iso/build.sh 'apt-get "\$\{AOPT\[@\]\}" update -qq' \
     "no PPA stage trusts a bare apt-get update"
 
 echo
-echo "config: CI builds one image and boots both halves"
+echo "config: CI builds and boots the systemd-only image"
 has .github/workflows/build-iso.yml 'sudo bash iso/build.sh unified' \
     "the workflow builds the unified tree"
 has .github/workflows/build-iso.yml './tests/boot-gate.sh --systemd' \
@@ -411,8 +425,8 @@ has tests/firstboot-drive.py 'Timezone, e.g. Europe/London' \
 has tests/account.sh 'records shell=bash' "the account test checks the default shell"
 has tests/account.sh 'records audio=pulseaudio' "the account test checks the default audio"
 has tests/account.sh 'records xfce (the default)' "the account test checks the default desktop"
-has tests/shutdown-gate.sh 'COPPER_INIT' "the shutdown gate forces the running init"
-has tests/boot-gate.sh 'copper.init=systemd' "the boot gate boots the systemd branch"
+has tests/shutdown-gate.sh 'systemctl --no-block' "the shutdown wrapper targets systemd"
+has tests/boot-gate.sh 'systemd.show_status=1' "the boot gate starts systemd directly"
 has tests/boot-gate.sh '--usb' "the boot gate covers USB mass-storage boot"
 has tests/boot-gate.sh '--scsi' "the boot gate covers SCSI persistence discovery"
 has iso/build.sh '--enable FUSION --enable FUSION_SAS' \
@@ -420,7 +434,7 @@ has iso/build.sh '--enable FUSION --enable FUSION_SAS' \
 has tests/boot-gate.sh 'mptsas1068,id=scsi' \
     "the SCSI boot gate uses a SAS1068 controller"
 has tests/boot-gate.sh 'wwn=0x5000c50000000001' \
-    "the SCSI disk carries a SAS address, so mptsas discovery lists it"
+    "the emulated SAS disk has a discoverable WWN"
 has tests/boot-gate.sh 'the interactive first-boot wizard; ending this check' \
     "the SCSI gate stops waiting when an unanswered first-boot screen appears"
 has tests/boot-gate.sh 'qemu-xhci' "the USB boot gate supplies an xHCI controller"
@@ -428,10 +442,8 @@ has tests/boot-gate.sh 'mkfs.ext4 -F -q -L COPPER' \
     "the USB boot gate prepares a labeled persistence disk"
 has tests/boot-gate.sh 'the initramfs found and mounted the secondary USB persistence disk' \
     "the USB boot gate requires persistence discovery before handover"
-has tests/boot-gate.sh 'copper: handing over to systemd' \
-    "the USB boot gate requires the systemd default handover"
-has tests/boot-gate.sh 'copper.init=busybox' \
-    "the serial boot gate exercises the copper-init fallback"
+has tests/boot-gate.sh 'handing over to systemd' \
+    "the USB boot gate requires the normal systemd PID 1 handover"
 has iso/live/init '/bin/busybox mdev -s' \
     "live-media discovery populates device nodes before scanning"
 has iso/live/init 'while [ "$attempt" -le 30 ]' \
@@ -451,10 +463,8 @@ echo
 echo "config: the ISO read-back agrees with the unified power wrapper"
 # power_links points every power name at the wrapper on both flavours, so the
 # disc check must expect the wrapper, not an applet link, on busybox too.
-hasnt iso/build.sh '[ "$pt" = "/bin/busybox" ]' \
-    "the busybox half of the ISO check expects the wrapper, not an applet link"
-has iso/build.sh 'exec /bin/busybox "$mode"' \
-    "the busybox half checks the wrapper hands over to the busybox applet"
+has iso/build.sh 'systemd is PID 1, power commands are right' \
+    "the ISO verifies systemd power and login commands"
 
 echo
 if [ "$fail" -ne 0 ]; then

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Gate for the boot splash's plymouthd invocation (bug 25).
-# The only stable part here is the argv copper-init hands plymouthd: an option
+# The only stable part here is the argv systemd hands plymouthd: an option
 # it does not know makes the daemon print usage instead of starting, while a
 # serial console it thinks owns the display yields no frame at all.
 # The gate parses argv with getopts(1) grammar and compares it to an expected
@@ -13,7 +13,6 @@
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-SRC="$REPO/iso/src-init/copper-init.c"
 ENTRIES="$REPO/iso/boot/entries"
 SHOWUNIT="$REPO/iso/systemd/copper-plymouth.service"
 QUITUNIT="$REPO/iso/systemd/copper-plymouth-quit.service"
@@ -22,11 +21,6 @@ QUIT="$REPO/iso/systemd/copper-splash-quit"
 THEME="$REPO/iso/plymouth/copper/copper.script"
 
 fail=0
-if [ ! -f "$SRC" ]; then
-    echo "FAIL $SRC does not exist" >&2
-    exit 1
-fi
-
 # 1. the shared entry list, not one provider's menu, must ask for the splash,
 # ignore serial consoles, keep the kernel quiet with systemd status on, and
 # leave tty0 last (last console= owns /dev/console -- bug 7). GRUB is only the
@@ -65,44 +59,34 @@ else
     fi
 fi
 
-# Pull the two execl argument lists out of the real source and keep --flags.
-args=$(awk '
-    /execl\("\/usr\/sbin\/plymouthd"/ { in_call = 1 }
-    in_call {
-        line = $0
-        while (match(line, /"[^"]*"/)) {
-            tok = substr(line, RSTART + 1, RLENGTH - 2)
-            if (tok ~ /^--/) print tok
-            line = substr(line, RSTART + RLENGTH)
-        }
-        if ($0 ~ /\)/) in_call = 0
-    }
-' "$SRC" | sort -u)
+# Read the actual systemd unit command and keep --flags.
+args=$(sed -n 's/^ExecStart=\/usr\/sbin\/plymouthd //p' "$SHOWUNIT" \
+    | tr ' ' '\n' | grep '^--' | sort -u)
 
 if [ -z "$args" ]; then
     echo "FAIL no plymouthd options found in $SRC"
     fail=1
 fi
 
-# --mode=boot includes its value; update this list when copper-init changes.
-want=$(printf '%s\n' --attach-to-session --ignore-serial-consoles \
-    --mode=boot --no-daemon --pid-file=/run/plymouth/pid | sort -u)
+# --mode=boot includes its value; this list follows the unit's actual command.
+want=$(printf '%s\n' --ignore-serial-consoles --mode=boot \
+    --pid-file=/run/plymouth/pid | sort -u)
 if [ "$args" = "$want" ]; then
-    echo "ok   copper-init passes plymouthd exactly: $(printf '%s' "$args" | tr '\n' ' ')"
+    echo "ok   the systemd unit passes plymouthd exactly: $(printf '%s' "$args" | tr '\n' ' ')"
 else
-    echo "FAIL copper-init's plymouthd options changed"
+    echo "FAIL the systemd unit's plymouthd options changed"
     printf '  want: %s\n' "$(printf '%s' "$want" | tr '\n' ' ')"
     printf '  got : %s\n' "$(printf '%s' "$args" | tr '\n' ' ')"
     fail=1
 fi
 
-# The serial switch must be on both call forms, including the fallback path.
-calls=$(grep -c 'execl("/usr/sbin/plymouthd"' "$SRC")
-withsw=$(grep -A3 'execl("/usr/sbin/plymouthd"' "$SRC" | grep -c -- '--ignore-serial-consoles')
-if [ "$calls" -ge 2 ] && [ "$withsw" -ge "$calls" ]; then
-    echo "ok   --ignore-serial-consoles on all $calls plymouthd call forms"
+# The serial switch must remain on the one service command.
+calls=$(grep -c '^ExecStart=/usr/sbin/plymouthd' "$SHOWUNIT")
+withsw=$(grep '^ExecStart=/usr/sbin/plymouthd' "$SHOWUNIT" | grep -c -- '--ignore-serial-consoles')
+if [ "$calls" -eq 1 ] && [ "$withsw" -eq 1 ]; then
+    echo "ok   --ignore-serial-consoles is on the systemd plymouthd command"
 else
-    echo "FAIL --ignore-serial-consoles on $withsw of $calls plymouthd call forms"
+    echo "FAIL --ignore-serial-consoles missing from the systemd plymouthd command"
     fail=1
 fi
 
@@ -146,13 +130,25 @@ else
     fail=1
 fi
 
-# The wait length must come from the theme, not from a copied 6 or 7.
-if grep -q 'frame_count' "$QUIT" && grep -q 'SetRefreshRate' "$QUIT"; then
-    echo "ok   the quit helper reads the animation length out of the theme"
+# Boot must not be gated on the whole animation: the quit helper holds a short
+# bounded grace, not the theme's frame_count. It must still quit after waiting,
+# and the grace must stay well below a full play-through.
+if grep -q 'SPLASH_WAIT' "$QUIT" && ! grep -q 'frame_count' "$QUIT"; then
+    echo "ok   the quit helper caps the splash instead of waiting out every frame"
 else
-    echo "FAIL the quit helper does not read frame_count/SetRefreshRate"
+    echo "FAIL the quit helper still waits out the whole animation"
     fail=1
 fi
+grace=$(sed -n 's/^SPLASH_WAIT=.*:-\([0-9][0-9]*\).*/\1/p' "$QUIT" | head -n 1)
+case "$grace" in
+    ''|*[!0-9]*) echo "FAIL the quit helper has no numeric splash grace"; fail=1 ;;
+    *) if [ "$grace" -le 10 ]; then
+           echo "ok   the splash grace is ${grace}s, not a full play-through"
+       else
+           echo "FAIL the splash grace (${grace}s) still holds boot too long"
+           fail=1
+       fi ;;
+esac
 quit_line=$(grep -n -- '/usr/bin/plymouth --quit' "$QUIT" 2>/dev/null | head -n 1 | cut -d: -f1)
 sleep_line=$(grep -n '^[[:space:]]*sleep 1' "$QUIT" 2>/dev/null | head -n 1 | cut -d: -f1)
 if [ -n "$quit_line" ] && [ -n "$sleep_line" ] && [ "$sleep_line" -lt "$quit_line" ]; then
@@ -169,8 +165,7 @@ if [ -r "$THEME" ]; then
     ondisk=$(ls "$REPO"/iso/plymouth/copper/frames/*.png 2>/dev/null | wc -l | tr -d ' ')
     if [ -n "$frames" ] && [ -n "$rate" ] && [ "$rate" -gt 0 ] \
        && [ "$ondisk" -ge "$frames" ]; then
-        secs=$(( (frames + rate - 1) / rate ))
-        echo "ok   theme declares $frames frames at $rate fps (${secs}s wait), $ondisk on disk"
+        echo "ok   theme declares $frames frames at $rate fps, $ondisk on disk"
     else
         echo "FAIL theme frame_count/rate do not match the frames on disk" \
              "(frames=${frames:-?} rate=${rate:-?} ondisk=${ondisk:-?})"

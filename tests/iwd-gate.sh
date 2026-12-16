@@ -10,6 +10,8 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 BUILD="$REPO/iso/build.sh"
 WIFI="$REPO/iso/network/copper-wifi"
 FIRSTBOOT="$REPO/iso/systemd/copper-firstboot.service"
+FIRSTBOOT_C="$REPO/iso/firstboot/copper-firstboot.c"
+LIVE_INIT="$REPO/iso/live/init"
 PASSWD="$REPO/iso/rootfs-overlay/etc/passwd"
 GROUP="$REPO/iso/rootfs-overlay/etc/group"
 SHADOW="$REPO/iso/rootfs-overlay/etc/shadow"
@@ -67,7 +69,7 @@ block_hasnt() { # block_hasnt <block> <exact-line> <description>
     fi
 }
 
-for f in "$BUILD" "$WIFI" "$FIRSTBOOT" "$PASSWD" "$GROUP" "$SHADOW" "$TMPFILES"; do
+for f in "$BUILD" "$WIFI" "$FIRSTBOOT" "$FIRSTBOOT_C" "$LIVE_INIT" "$PASSWD" "$GROUP" "$SHADOW" "$TMPFILES"; do
     [ -f "$f" ] || { echo "  FAIL  $f is missing"; exit 1; }
 done
 
@@ -75,8 +77,6 @@ echo "iwd: the build stages and gates the real daemon"
 
 has "$BUILD" 'network-manager wpasupplicant iwd iw dnsmasq-base nftables' \
     "the GUI package set stages iwd"
-has "$BUILD" 'iputils-ping linux-firmware wireless-regdb' \
-    "the GUI package set ships the real ping the ISO asserts"
 has "$BUILD" 'usr/libexec/iwd' \
     "the ISO asserts the iwd daemon, not only iwctl"
 has "$BUILD" 'usr/lib/systemd/system/iwd.service' \
@@ -87,6 +87,11 @@ has "$BUILD" 'usr/share/dbus-1/system.d/iwd-dbus.conf' \
     "the ISO asserts iwd's D-Bus policy"
 
 echo "iwd: iwd does the radio work and NetworkManager does IP/DNS"
+
+line "$GROUP" 'netdev:x:110:' \
+    "the image defines the group required by iwd's D-Bus policy"
+has "$FIRSTBOOT_C" '"dialout", "cdrom", "netdev", "_seatd", NULL' \
+    "first boot grants the created desktop user iwd access through netdev"
 
 line "$BUILD" 'wifi.backend=iwd' \
     "NetworkManager uses iwd as its Wi-Fi backend"
@@ -103,32 +108,66 @@ has "$WIFI" 'systemctl start iwd' \
 
 echo "iwd: the unit graph survives a failed daemon"
 
+has "$LIVE_INIT" 'rm -rf /mnt/merged/var/run' \
+    "every boot clears stale persisted /var/run runtime state"
+has "$LIVE_INIT" 'system bus path is /var/run -> /run' \
+    "the initramfs reports the runtime D-Bus path it established"
+has "$REPO/tests/boot-gate.sh" 'ExecStartPost=/bin/sh -c' \
+    "the QEMU boot test checks iwd's actual start result"
+has "$REPO/tests/boot-gate.sh" 'ExecStopPost=/bin/sh -c' \
+    "the QEMU boot test reports iwd startup failure instead of a status-line timeout"
+
 # Read the generated drop-ins, not the whole build script: build_iso asserts
 # these exact lines too, and a grep over the whole file would pass on the
 # assertion even if the build stopped writing the unit.
 nm_dropin=$(heredoc 'NetworkManager.service.d/10-copper-iwd.conf')
-iwd_dropin=$(heredoc 'iwd.service.d/10-copper-dbus.conf')
+iwd_dropin=$(heredoc 'iwd.service.d/10-copper-firstboot.conf')
 state_dropin=$(heredoc 'iwd.service.d/20-copper-state.conf')
 
 block_line "$nm_dropin" 'Wants=dbus.service iwd.service' \
     "NetworkManager wants iwd, so a failed iwd cannot fail NM"
 block_hasnt "$nm_dropin" 'Requires=iwd.service' \
     "NetworkManager no longer requires iwd.service"
-block_line "$nm_dropin" 'After=dbus.service iwd.service' \
-    "NetworkManager starts after the bus and iwd"
+block_line "$nm_dropin" 'After=dbus.service iwd.service copper-firstboot.service' \
+    "NetworkManager starts after the bus, iwd and account creation"
 block_line "$iwd_dropin" 'Wants=dbus.service' \
     "iwd wants the system bus"
-block_line "$iwd_dropin" 'After=dbus.service' \
-    "iwd starts after the bus"
+block_line "$iwd_dropin" 'After=dbus.service copper-firstboot.service' \
+    "iwd starts after the bus and account creation"
 has "$BUILD" 'ln -sf /lib/systemd/system/iwd.service' \
     "iwd is enabled with copper.target"
 has "$FIRSTBOOT" \
-    'After=copper-seatd.service copper-network.service iwd.service NetworkManager.service' \
-    "the wizard waits for iwd and NetworkManager"
+    'Before=copper-console.service copper-network.service iwd.service NetworkManager.service' \
+    "the wizard runs before iwd and NetworkManager"
 has "$BUILD" 'sockets.target.wants/$u' \
     "the D-Bus socket is activated for iwd and NetworkManager"
 
 echo "iwd: missing state cannot kill the service again"
+
+has "$BUILD" 'rm -f "$TGT/var/run"' \
+    "the rootfs stage clears a cached compatibility link before package layers merge"
+rootfs_stage_line=$(grep -n '^build_rootfs()' "$BUILD" | cut -d: -f1)
+reset_link_line=$(grep -n 'rm -f "$TGT/var/run"' "$BUILD" | cut -d: -f1)
+systemd_stage_line=$(grep -n '^build_systemd()' "$BUILD" | cut -d: -f1)
+compat_link_line=$(grep -n 'ln -sfn /run "$TGT/var/run"' "$BUILD" | cut -d: -f1)
+if [ -n "$rootfs_stage_line" ] && [ -n "$reset_link_line" ] &&
+   [ -n "$systemd_stage_line" ] && [ -n "$compat_link_line" ] &&
+   [ "$reset_link_line" -gt "$rootfs_stage_line" ] &&
+   [ "$reset_link_line" -lt "$systemd_stage_line" ]; then
+    ok "the cached compatibility link is reset before layers merge"
+else
+    bad "the cached compatibility link is reset before layers merge"
+fi
+has "$BUILD" 'ln -sfn /run "$TGT/var/run"' \
+    "the image maps iwd's legacy /var/run socket path to /run"
+has "$BUILD" 'cp -a "$TGT/var/run/." "$TGT/run/"' \
+    "the image preserves staged runtime files when fixing /var/run"
+if [ -n "$systemd_stage_line" ] && [ -n "$compat_link_line" ] &&
+   [ "$compat_link_line" -gt "$systemd_stage_line" ]; then
+    ok "the /var/run compatibility link is applied after package layers are staged"
+else
+    bad "the /var/run compatibility link is applied after package layers are staged"
+fi
 
 block_line "$state_dropin" 'StateDirectory=iwd' \
     "systemd recreates /var/lib/iwd even if tmpfiles did not run"
@@ -154,6 +193,18 @@ fi
 
 echo "iwd: the regulatory database reaches the firmware loader"
 
+has "$BUILD" 'iputils-ping curl rfkill linux-firmware wireless-regdb' \
+    "the ISO stages the broad Linux firmware and regulatory packages"
+hasnt "$BUILD" 'rm -rf "$fw/ath9k_htc"' \
+    "the build does not strip Qualcomm/Atheros USB firmware"
+hasnt "$BUILD" '"$fw/rtwlwifi" "$fw/rtw88" "$fw/rtw89"' \
+    "the build does not strip Realtek firmware"
+hasnt "$BUILD" '"$fw/brcm"' \
+    "the build does not strip Broadcom firmware"
+hasnt "$BUILD" '"$fw/mediatek" "$fw/mrvl"' \
+    "the build does not strip MediaTek or Marvell firmware"
+hasnt "$BUILD" 'iwlwifi-*.ucode.zst' \
+    "the build retains compressed Intel firmware variants"
 hasnt "$BUILD" 'regulatory.db regulatory.db.p7s )' \
     "the stale-firmware sweep keeps regulatory.db"
 has "$BUILD" 'lib/firmware/regulatory.db' \
@@ -162,6 +213,23 @@ has "$BUILD" 'usr/lib/firmware/regulatory.db' \
     "the ISO asserts regulatory.db in /usr/lib/firmware"
 has "$BUILD" 'no regulatory.db landed in either firmware root' \
     "the build fails when regulatory.db did not land"
+
+echo "iwd: the kernel exposes the crypto iwd needs (af_alg)"
+
+has "$BUILD" '--enable CRYPTO_USER_API_HASH --enable CRYPTO_USER_API_SKCIPHER' \
+    "the kernel config enables the af_alg hash/skcipher userspace API iwd needs"
+has "$BUILD" '--enable KEY_DH_OPERATIONS' \
+    "the kernel config enables DH operations iwd needs for SAE/EAP"
+has "$BUILD" '--enable CRYPTO_CMAC --enable CRYPTO_HMAC' \
+    "the kernel config enables CMAC/HMAC iwd needs"
+has "$BUILD" '--enable CRYPTO_AES' \
+    "the kernel config enables AES iwd needs"
+has "$BUILD" '--enable CRYPTO_SHA256' \
+    "the kernel config enables SHA256 iwd needs"
+has "$BUILD" 'CRYPTO_USER_API_HASH CRYPTO_USER_API_SKCIPHER' \
+    "the kernel olddefconfig guard asserts iwd crypto survives"
+has "$BUILD" 'kernel: crypto needed by iwd did not survive olddefconfig' \
+    "the build fails loudly if iwd crypto is dropped"
 
 root=
 if [ $# -gt 0 ]; then
@@ -173,6 +241,11 @@ if [ $# -gt 0 ]; then
     [ -d "$root" ] || { echo "  FAIL  $root is not a directory"; exit 1; }
 
     echo "iwd: checking the staged tree at $root"
+    if [ -L "$root/var/run" ] && [ "$(readlink "$root/var/run")" = /run ]; then
+        ok "the staged image maps /var/run to /run for iwd's system bus"
+    else
+        bad "the staged image maps /var/run to /run for iwd's system bus"
+    fi
     for rel in usr/libexec/iwd \
                usr/lib/systemd/system/iwd.service \
                usr/share/dbus-1/system-services/net.connman.iwd.service \
@@ -180,7 +253,7 @@ if [ $# -gt 0 ]; then
                etc/iwd/main.conf \
                etc/NetworkManager/conf.d/10-copper.conf \
                etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \
-               etc/systemd/system/iwd.service.d/10-copper-dbus.conf \
+               etc/systemd/system/iwd.service.d/10-copper-firstboot.conf \
                etc/systemd/system/iwd.service.d/20-copper-state.conf \
                etc/tmpfiles.d/99-copper.conf; do
         if [ -s "$root/$rel" ]; then

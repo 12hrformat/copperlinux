@@ -2,7 +2,7 @@
 # Gate for the console font, and for the glyphs the tools actually print.
 # The console has one bitmap font with no per-glyph fallback, so any codepoint
 # it lacks prints as "?" even when xfce4-terminal renders fine. The fix is a
-# 512-glyph PSF1 font, setfont in copper-init before the wizard draws, plus
+# 512-glyph PSF1 font, setfont in the systemd console setup before the wizard draws, plus
 # GUI fontconfig fallbacks -- each a file that can vanish unnoticed.
 # The shipped fastfetch config's non-ASCII codepoints must all be in the font,
 # and the parser must reject a smashed magic or a removed glyph.
@@ -17,7 +17,8 @@ OVERLAY="$REPO/iso/rootfs-overlay"
 FONT="$OVERLAY/usr/share/consolefonts/Uni2-VGA16.psf"
 CONF="$OVERLAY/etc/fonts/conf.d/61-copper-fonts.conf"
 NOTE="$OVERLAY/usr/share/doc/copper-console-font/README"
-INIT="$REPO/iso/src-init/copper-init.c"
+TTYSETUP="$REPO/iso/systemd/copper-tty-clear"
+TTYUNIT="$REPO/iso/systemd/copper-tty-clear.service"
 BUILD="$REPO/iso/build.sh"
 FFCONF="$OVERLAY/etc/fastfetch/config.jsonc"
 
@@ -27,7 +28,7 @@ bad() { echo "  FAIL  $1${2:+ -- $2}"; fail=$((fail + 1)); }
 
 [ -f "$FONT" ] || { bad "console font is missing" "$FONT"; exit 1; }
 [ -f "$BUILD" ] || { bad "build.sh is missing" "$BUILD"; exit 1; }
-[ -f "$INIT" ] || { bad "copper-init.c is missing" "$INIT"; exit 1; }
+[ -f "$TTYSETUP" ] || { bad "systemd console setup helper is missing" "$TTYSETUP"; exit 1; }
 
 # The font itself and the characters fastfetch can print. python3 parses the
 # binary and reports in the same ok/FAIL shape branch-gate counts.
@@ -264,28 +265,16 @@ if [ "$rc" -ne 0 ]; then
     fail=$((fail + 1))
 fi
 
-# copper-init loads it before the wizard can draw.
-if grep -q '^static void load_console_font(void)' "$INIT"; then
-    ok "copper-init has load_console_font()"
+# systemd's console setup helper loads it before the unit releases tty1 to firstboot/getty.
+if grep -q '/bin/setfont -C /dev/tty1 /usr/share/consolefonts/Uni2-VGA16.psf' "$TTYSETUP"; then
+    ok "systemd loads the Copper font onto tty1"
 else
-    bad "copper-init has no load_console_font()" "nothing loads the font"
+    bad "systemd does not load the Copper font onto tty1"
 fi
-if grep -q 'setfont' "$INIT"; then
-    ok "copper-init calls the setfont applet"
+if grep -q '^Before=.*copper-firstboot.service.*copper-console.service' "$TTYUNIT"; then
+    ok "the font helper runs before the wizard and login prompt"
 else
-    bad "copper-init never calls setfont"
-fi
-if grep -q '"/dev/tty1"' "$INIT"; then
-    ok "the font is loaded onto /dev/tty1 (the console the shell uses)"
-else
-    bad "copper-init does not pin the console to /dev/tty1"
-fi
-call_line=$(grep -n '^[[:space:]]*load_console_font();' "$INIT" | head -1 | cut -d: -f1)
-wiz_line=$(grep -n 'if (stat("/etc/copper-firstboot.done"' "$INIT" | head -1 | cut -d: -f1)
-if [ -n "$call_line" ] && [ -n "$wiz_line" ] && [ "$call_line" -lt "$wiz_line" ]; then
-    ok "the font is loaded before the wizard draws (line $call_line < $wiz_line)"
-else
-    bad "load_console_font() is called after the wizard" "line ${call_line:-?} vs ${wiz_line:-?}"
+    bad "the font helper is not ordered before the wizard and login prompt"
 fi
 
 # The build keeps the setfont applet and the font packages.

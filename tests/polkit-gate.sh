@@ -9,11 +9,11 @@
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-INIT="$REPO/iso/src-init/copper-init.c"
 PASSWD="$REPO/iso/rootfs-overlay/etc/passwd"
 GROUP="$REPO/iso/rootfs-overlay/etc/group"
 RULE="$REPO/iso/rootfs-overlay/etc/polkit-1/rules.d/10-copper-wheel.rules"
 BUILD="$REPO/iso/build.sh"
+CONSOLE="$REPO/iso/systemd/copper-console.service"
 
 fails=0
 ok()  { printf '  ok    %s\n' "$1"; }
@@ -21,63 +21,24 @@ bad() { printf '  FAIL  %s\n        %s\n' "$1" "${2:-}"; fails=$((fails + 1)); }
 
 eq() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "wanted '$2', got '$3'"; fi; }
 
-for f in "$INIT" "$PASSWD" "$GROUP" "$RULE" "$BUILD"; do
+for f in "$PASSWD" "$GROUP" "$RULE" "$BUILD" "$CONSOLE"; do
     [ -f "$f" ] || { echo "  FAIL  $f does not exist"; exit 1; }
 done
 
-# First occurrence only: the caller wants an ordering witness, not a count.
-line_of() { grep -n "$1" "$2" 2>/dev/null | head -n1 | cut -d: -f1; }
-
-# ---- the bus starts, and starts before the shell -------------------------
-if grep -q 'static void start_system_bus(void)' "$INIT"; then
-    ok "copper-init has a system-bus starter"
+# ---- systemd owns the bus and starts it with the system session ----------
+if grep -q 'for u in dbus.socket dbus.service' "$BUILD" \
+   && grep -q 'sockets.target.wants/\$u' "$BUILD"; then
+    ok "the systemd stage enables D-Bus socket activation"
 else
-    bad "copper-init has a system-bus starter" "no start_system_bus() in $INIT"
+    bad "the systemd stage enables D-Bus socket activation"
 fi
-if grep -q 'start_system_bus();' "$INIT"; then
-    ok "run_session calls it"
+if grep -q '^After=copper-firstboot.service copper-seatd.service copper-network.service$' "$CONSOLE"; then
+    ok "the normal login starts after first-boot account creation"
 else
-    bad "run_session calls it" "nothing calls start_system_bus()"
-fi
-call_ctx=$(grep -B4 -n 'start_system_bus();' "$INIT" 2>/dev/null)
-case "$call_ctx" in
-    *'!g_console_only'*) ok "it is the PID-1 half only (not under --console)" ;;
-    *) bad "it is the PID-1 half only (not under --console)" "$call_ctx" ;;
-esac
-bus=$(line_of 'start_system_bus();' "$INIT")
-shell=$(line_of 'spawn_tty(1);' "$INIT")
-if [ -n "$bus" ] && [ -n "$shell" ] && [ "$bus" -lt "$shell" ]; then
-    ok "the bus is up before the login shell is spawned"
-else
-    bad "the bus is up before the login shell is spawned" \
-        "call at ${bus:-?}, shell at ${shell:-?}"
-fi
-# --system selects system.conf and the socket; --fork leaves nothing to reap.
-if grep -qE 'execl\(exe, "dbus-daemon", "--system", "--fork"' "$INIT"; then
-    ok "it starts dbus-daemon --system --fork"
-else
-    bad "it starts dbus-daemon --system --fork" "the argv is different"
-fi
-if grep -qF 'mkdir("/run/dbus", 0755)' "$INIT" \
-   && grep -qF '/run/dbus/system_bus_socket' "$INIT"; then
-    ok "it makes /run/dbus and checks the socket it should have made"
-else
-    bad "it makes /run/dbus and checks the socket it should have made" \
-        "no mkdir or no socket path"
+    bad "the normal login starts after first-boot account creation" \
+        "copper-console.service is not ordered after copper-firstboot.service"
 fi
 
-# The bus must look up messagebus before dropping privileges and polkitd after
-# activation; the runtime writer is the repair path, overlay records the norm.
-mb=$(line_of 'ensure_system_user("/etc/passwd", "/etc/group", "messagebus"' "$INIT")
-pd=$(line_of 'ensure_system_user("/etc/passwd", "/etc/group", "polkitd"' "$INIT")
-fork=$(line_of 'execl(exe, "dbus-daemon"' "$INIT")
-if [ -n "$mb" ] && [ -n "$pd" ] && [ -n "$fork" ] \
-   && [ "$mb" -lt "$fork" ] && [ "$pd" -lt "$fork" ]; then
-    ok "both accounts are repaired before the bus starts"
-else
-    bad "both accounts are repaired before the bus starts" \
-        "messagebus ${mb:-?}, polkitd ${pd:-?}, exec ${fork:-?}"
-fi
 
 pw_id()  { awk -F: -v n="$1" '$1 == n { print $3 }' "$PASSWD"; }
 pw_gid() { awk -F: -v n="$1" '$1 == n { print $4 }' "$PASSWD"; }
@@ -151,12 +112,12 @@ else
         "$base sorts at $num, after 49-ubuntu-admin.rules"
 fi
 
-# ---- the writer's own test ----------------------------------------------
-if grep -q 'ensure_system_user(pwp, grp, "messagebus"' "$REPO/tests/init-session.c"; then
-    ok "the account writer is exercised against a fixture"
+# ---- the image does not carry the removed alternate init -----------------
+if [ ! -e "$REPO/iso/src-init/copper-init.c" ] \
+   && [ ! -e "$REPO/iso/rootfs-overlay/etc/copper-init" ]; then
+    ok "the image has no alternate init source or selector"
 else
-    bad "the account writer is exercised against a fixture" \
-        "init-session.c does not call it"
+    bad "the image has no alternate init source or selector"
 fi
 
 if [ "$fails" -eq 0 ]; then

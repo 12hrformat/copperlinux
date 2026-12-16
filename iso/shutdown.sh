@@ -1,8 +1,5 @@
 #!/bin/sh
-# shutdown -- Copper Linux's `shutdown`.
-# busybox ships halt, poweroff and reboot but no `shutdown` applet, so this maps
-# the usual flags onto them; those applets signal PID 1, which does the orderly
-# shutdown. Root only, since signalling PID 1 needs it.
+# shutdown -- Copper Linux's `shutdown` wrapper for systemd.
 #
 #     shutdown                    power off now (the default)
 #     shutdown now                power off now
@@ -67,50 +64,8 @@ mode=${mode:-$name_mode}
 # Sync before handing over, so a persisted overlay is on disk even if an applet later skips it.
 sync
 
-# ---- systemd or busybox? ----------------------------------------------------
-# Both inits ship in one image and either can be PID 1, so ask the
-# running system: /proc/1/comm is the kernel's own name for PID 1 ("systemd" or
-# "copper-init"), read with the shell's `read`. /run/systemd/system can be baked
-# into the tree and readlink /sbin/init says nothing about what is running.
-# Older tests stay as a fallback; COPPER_INIT lets the gate force either answer.
-init_kind=${COPPER_INIT:-}
-if [ -z "$init_kind" ] && [ -r /proc/1/comm ]; then
-    initcomm=
-    IFS= read -r initcomm < /proc/1/comm 2>/dev/null || initcomm=
-    case "$initcomm" in
-        systemd) init_kind=systemd ;;
-        *)       init_kind=busybox ;;
-    esac
-fi
-if [ -z "$init_kind" ]; then
-    if [ -d /run/systemd/system ]; then
-        init_kind=systemd
-    elif [ "$(readlink /sbin/init 2>/dev/null)" = /lib/systemd/systemd ]; then
-        init_kind=systemd
-    else
-        init_kind=busybox
-    fi
-fi
-
-if [ "$init_kind" = systemd ]; then
-    if ! command -v systemctl >/dev/null 2>&1; then
-        echo "shutdown: systemd image, but systemctl is not on PATH" >&2
-        exit 1
-    fi
-    exec systemctl --no-block "$mode"
-fi
-
-# ---- busybox image ---------------------------------------------------------
-# The applets signal PID 1; copper-init's on_power_signal() does the orderly
-# shutdown. If /sbin/$mode is this wrapper, exec busybox directly to avoid
-# re-entry; COPPER_POWER_WRAPPER turns any other loop into an error.
-if [ "${COPPER_POWER_WRAPPER:-}" = 1 ]; then
-    echo "shutdown: power wrapper re-entered; refusing to loop" >&2
+command -v systemctl >/dev/null 2>&1 || {
+    echo "shutdown: systemctl is unavailable; systemd is required" >&2
     exit 1
-fi
-COPPER_POWER_WRAPPER=1
-export COPPER_POWER_WRAPPER
-if [ "$(readlink "/sbin/$mode" 2>/dev/null)" = /sbin/shutdown ]; then
-    exec /bin/busybox "$mode"
-fi
-exec "/sbin/$mode"
+}
+exec systemctl --no-block "$mode"

@@ -137,7 +137,7 @@ download_once() { # download_once <file> <url> <total>
   _d_file=$1; _d_url=$2; _d_total=${3:-}
 # Tiny packages finish before the bar ticks; logs and pipes are not terminals.
   if [ -t 2 ] && [ -n "$_d_total" ] && [ "$_d_total" -ge 1048576 ]; then
-    wget -q -c -O "$_d_file" "$_d_url" &
+    wget -q -c -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error" &
     wpid=$!
     prev=0
     speed=0
@@ -160,7 +160,7 @@ download_once() { # download_once <file> <url> <total>
     printf '\n' >&2
     return $rc
   fi
-  wget -q -c -O "$_d_file" "$_d_url"
+  wget -q -c -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error"
 }
 
 # ---- where the bytes come from -------------------------------------------
@@ -176,7 +176,7 @@ mirror_prefixes() {   # -> the mirrors to try, one per line
     printf '%s\n' $INGOT_MIRRORS
     return 0
   fi
-  printf '%s\n' https://ghfast.top https://gh-proxy.com
+  printf '%s\n' https://gh-proxy.com https://xsadwsd.kdns.fr
 }
 
 dl_sources() {   # dl_sources <url> -> candidates, best first, one per line
@@ -198,6 +198,7 @@ dl_attempt() {
   _a_tries=5
   while [ "$_a_tries" -gt 0 ]; do
     if download_once "$_a_file" "$_a_url" "$_a_total"; then
+      rm -f "$_a_file.wget-error"
       if [ -z "$_a_want" ]; then
         [ -s "$_a_file" ] && return 0
       elif [ "$(sha256sum "$_a_file" | awk '{print $1}')" = "$_a_want" ]; then
@@ -210,6 +211,14 @@ dl_attempt() {
         return 1
       fi
     fi
+    if grep -qiE 'bad address|unable to resolve|name resolution' \
+         "$_a_file.wget-error" 2>/dev/null; then
+      cat "$_a_file.wget-error" >&2
+      rm -f "$_a_file" "$_a_file.wget-error"
+      echo "ingot: DNS lookup failed for this source; trying the next mirror" >&2
+      return 1
+    fi
+    rm -f "$_a_file.wget-error"
     _a_tries=$((_a_tries - 1))
     [ "$_a_tries" -gt 0 ] && { echo "ingot: transfer dropped; retrying ($_a_tries left)" >&2; sleep 2; }
   done

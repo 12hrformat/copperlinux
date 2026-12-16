@@ -201,8 +201,8 @@ done
 
 # Quit a live splash before starting X: it holds the console (VT switch
 # fails) and would hide any prompt below. Ping first, so a splashless build
-# stays silent; --check exits above and never reaches here. copper-init
-# normally quits the splash at hand-off, so this is only a safety net for
+# stays silent; --check exits above and never reaches here. systemd's splash
+# unit normally quits the splash at hand-off, so this is only a safety net for
 # hand-started or scripted sessions.
 if command -v plymouth >/dev/null 2>&1 &&
    plymouth --ping >/dev/null 2>&1; then
@@ -360,7 +360,7 @@ fi
 # The wizard's account owns the session; `sudo startxfce` makes *this* root,
 # so XFCE, its settings and every file it writes would land in /root.
 # Once root-only work is done (splash, ingot installs), become that account:
-# read /etc/copper-firstboot.done the way copper-init does (first line only,
+# read /etc/copper-firstboot.done (first line only,
 # and only if it names a real account). No marker means first boot: stay root.
 # COPPER_USER names the account explicitly; COPPER_USER=root keeps a root
 # desktop on purpose.

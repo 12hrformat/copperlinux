@@ -101,9 +101,8 @@ jobs:
       - name: Stage Sudo
         run: sudo env JOBS="$JOBS" bash iso/build.sh sudo
 
-      # This adds the systemd payload while retaining Copper's normal
-      # copper-init boot configuration in the unified rootfs. Docker itself
-      # will start Bash, not either init system.
+      # Stage the same systemd-only userspace used by the bootable ISO. Docker
+      # itself starts Bash and uses the host kernel.
       - name: Assemble the unified Copper userspace
         id: build-userspace
         run: sudo env JOBS="$JOBS" bash iso/build.sh unified
@@ -126,7 +125,6 @@ jobs:
             usr/bin/bash
             usr/bin/zsh
             usr/bin/ingot
-            usr/bin/copper-init
             usr/bin/copper-firstboot
             usr/bin/startxfce
             usr/bin/startniri

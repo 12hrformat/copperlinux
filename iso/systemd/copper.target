@@ -15,4 +15,4 @@
 # ordering is what makes `systemctl isolate` and a clean poweroff behave.
 #
 [Unit]
-Description=Copper session target (wizard, console, seat, network)
+Description=Copper system target (first boot, network, console, desktop)

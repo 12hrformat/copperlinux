@@ -1,6 +1,6 @@
 # Copper Linux -- VMware guest tools.
-# Under systemd, what copper-init's start_vmtools() did: run vmtoolsd as root so
-# its plugins can talk to the host. The resolution plugin is the point:
+# Run vmtoolsd as root so its plugins can talk to the host. The resolution
+# plugin is the point:
 # resolutionKMS follows the host's SetResolution hint, so the guest console tracks
 # the VMware window; without it the desktop stays at the firmware's pixel count.
 # ConditionVirtualization=vmware keeps this off bare metal and other hypervisors.

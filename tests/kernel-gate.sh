@@ -105,10 +105,7 @@ for cls in DEVTMPFS OVERLAY_FS EXT4_FS \
            FUSION FUSION_SAS SCSI_MPT3SAS VMWARE_PVSCSI SCSI_VIRTIO \
            SWAP ZRAM ZSMALLOC \
            NET INET E1000 VIRTIO_NET \
-           WLAN CFG80211 MAC80211 RFKILL RTW88 RTW89 \
-           IWLWIFI IWLMVM ATH9K ATH10K_PCI ATH11K_PCI \
-           BRCMFMAC RTL8XXXU RTW88_8822BE RTW89_8852BE MT7921E \
-           MT7601U MWIFIEX_PCIE ZD1211RW \
+           WLAN CFG80211 MAC80211 RFKILL \
            SOUND SND SND_ENS1370 SND_ENS1371 SND_AC97_CODEC SND_USB_AUDIO ; do
     if symbols | grep -qx "$cls"; then
         ok "asserts $cls"
@@ -116,6 +113,15 @@ for cls in DEVTMPFS OVERLAY_FS EXT4_FS \
         bad "asserts $cls" "not in the asserted symbol list"
     fi
 done
+
+# Driver symbols are discovered from the pinned kernel Kconfig tree, rather
+# than a manually maintained list of chipset names.
+if grep -Fq 'find "$KD/drivers/net/wireless"' "$BUILD" \
+   && grep -Fq 'tristate([[:space:]]|$)' "$BUILD"; then
+    ok "wireless driver symbols are discovered from Kconfig"
+else
+    bad "wireless driver symbols are discovered from Kconfig"
+fi
 
 echo
 if [ "$fail" -eq 0 ]; then
