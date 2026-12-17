@@ -1023,8 +1023,8 @@ static int is_disk_name(const char *n) {
         size_t clen = strlen(classes[i]);
         if (strncmp(n, classes[i], clen) != 0) continue;
         const char *rest = n + clen;
+        if (!*rest) return 0;
         if (strcmp(classes[i], "mmcblk") == 0) {
-            if (!*rest) return 0;
             for (; *rest; rest++) {
                 if (!isdigit((unsigned char)*rest)) return 0;
             }
