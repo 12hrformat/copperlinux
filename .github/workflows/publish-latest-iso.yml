@@ -3,10 +3,9 @@ name: Publish latest Copper Linux ISO
 on:
   workflow_dispatch:
 
-# Read build artifacts and update GitHub Release assets.
-permissions:
-  actions: read
-  contents: write
+# Read build artifacts and update GitHub Release assets. Scope the token to
+# the single job that needs it; nothing else gets write access.
+permissions: {}
 
 concurrency:
   group: publish-copper-linux-iso
@@ -15,7 +14,11 @@ concurrency:
 jobs:
   publish:
     name: Publish ISO to the newest release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    timeout-minutes: 30
 
     steps:
       - name: Find the newest successful main-branch ISO build
@@ -59,7 +62,7 @@ jobs:
           echo "run_id=${selected_run}" >> "$GITHUB_OUTPUT"
 
       - name: Download copper-iso artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: copper-iso
           path: ${{ runner.temp }}/copper-iso
