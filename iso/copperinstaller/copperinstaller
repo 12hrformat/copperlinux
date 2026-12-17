@@ -9,10 +9,12 @@
 #
 # The settings file is one-field-per-line and tab-free:
 #   keyboard|us
-#   user|alice|yes|<password>
+#   user|alice|yes|prompt       (password requested at Start, never stored)
+#   network|wifi|Home|prompt    (or |none for no secret; requested at Start)
 #   package|curl
-# Passwords are stored there so changes can be saved for later; the file is
-# created mode 0600. It is a setup file, not a credential vault.
+# The file only records that a secret is needed; passwords and passphrases are
+# requested at Start and handed to helpers over stdin, never argv or the
+# environment. The file is created mode 0600 and replaced atomically.
 #
 # Environment (mostly for gates):
 #   COPPERINSTALLER_ROOT      scratch target root instead of /
@@ -38,7 +40,7 @@
 #      copperinstaller start            confirm and apply
 
 set -u
-umask 022
+umask 077
 
 ROOT_PREFIX=${COPPERINSTALLER_ROOT:-/}
 case "$ROOT_PREFIX" in
@@ -69,17 +71,51 @@ if [ "$ROOT_PREFIX" = "/" ] && [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ]; then
     exit 1
 fi
 
-tmp_for() {
-    mktemp "${TMPDIR:-/tmp}/copperinstaller.XXXXXX" 2>/dev/null \
-        || printf '%s.copperinstaller.%s' "$1" "$$"
+WORK_DIR=
+WORK_SETTINGS=
+TMP_SEQ=0
+INDEX_TMP=
+NET_TMP=
+
+cleanup() {
+    stty echo 2>/dev/null || :
+    if [ -n "${WORK_DIR:-}" ]; then
+        rm -rf "$WORK_DIR"
+        WORK_DIR=
+    fi
 }
 
-WORK_SETTINGS=$(tmp_for settings) || exit 1
-INDEX_TMP=
-: > "$WORK_SETTINGS" || exit 1
-trap 'stty echo 2>/dev/null || :; rm -f "$WORK_SETTINGS" "${INDEX_TMP:-}" "${NET_TMP:-}"' EXIT HUP INT TERM
+if command -v mktemp >/dev/null 2>&1; then
+    WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/copperinstaller.XXXXXX") || exit 1
+else
+    WORK_DIR="${TMPDIR:-/tmp}/copperinstaller.$$"
+    mkdir "$WORK_DIR" 2>/dev/null || exit 1
+fi
+chmod 0700 "$WORK_DIR" || { rm -rf "$WORK_DIR"; exit 1; }
+WORK_SETTINGS="$WORK_DIR/settings"
+: > "$WORK_SETTINGS" || { rm -rf "$WORK_DIR"; exit 1; }
+chmod 0600 "$WORK_SETTINGS" 2>/dev/null || :
+trap 'cleanup' EXIT
+trap 'cleanup; exit 1' HUP INT TERM
 
 die() { printf 'copperinstaller: %s\n' "$1" >&2; exit 1; }
+
+tmp_in_dir() { # tmp_in_dir <dir>; prints a private temp file in a directory
+    _td_dir=$1
+    TMP_SEQ=$((TMP_SEQ + 1))
+    if command -v mktemp >/dev/null 2>&1; then
+        _td_file=$(mktemp "$_td_dir/.copperinstaller.XXXXXX") || return 1
+    else
+        _td_file="$_td_dir/.copperinstaller.$$.$TMP_SEQ"
+        ( set -C; : > "$_td_file" ) 2>/dev/null || return 1
+    fi
+    chmod 0600 "$_td_file" 2>/dev/null || :
+    printf '%s' "$_td_file"
+}
+
+tmp_for() { # temp inside the private work directory; name is internal
+    tmp_in_dir "$WORK_DIR"
+}
 
 rewrite() { # rewrite <file> <awk args...>
     _rf_file=$1; shift
@@ -103,8 +139,30 @@ init_files() {
 }
 
 load_settings() {
+    if [ -L "$SETTINGS" ]; then
+        die "refusing symlinked settings file: $SETTINGS"
+    fi
     if [ -f "$SETTINGS" ]; then
-        cat "$SETTINGS" > "$WORK_SETTINGS" || die "cannot read $SETTINGS"
+        _ls_tmp=$(tmp_for loaded) || die "cannot create a temporary file"
+        # Drop anything that looks like a stored secret: old files may carry
+        # plaintext passwords, which become "prompt" placeholders immediately.
+        awk -F'|' -v OFS='|' '
+            $1 == "keyboard" && $2 != "" { print "keyboard|" $2; next }
+            $1 == "user" && $2 ~ /^[a-z_][a-z0-9_-]*$/ && length($2) <= 32 {
+                a = ($3 == "yes") ? "yes" : "no"
+                p = ($4 == "none") ? "none" : "prompt"
+                print "user|" $2 "|" a "|" p; next
+            }
+            $1 == "network" && ($2 == "wifi" || $2 == "hotspot-iwctl" ||
+                                $2 == "hotspot-nmcli" || $2 == "ethernet") && $3 != "" {
+                s = ($4 == "none" || $4 == "") ? "none" : "prompt"
+                if ($2 == "ethernet") s = "none"
+                print "network|" $2 "|" $3 "|" s; next
+            }
+            $1 == "package" && $2 != "" { print "package|" $2; next }
+        ' "$SETTINGS" > "$_ls_tmp" || { rm -f "$_ls_tmp"; die "cannot read $SETTINGS"; }
+        cat "$_ls_tmp" > "$WORK_SETTINGS" || { rm -f "$_ls_tmp"; die "cannot read $SETTINGS"; }
+        rm -f "$_ls_tmp"
     else
         printf 'keyboard|us\n' > "$WORK_SETTINGS"
     fi
@@ -117,8 +175,15 @@ persist_settings() {
     _ps_dir=${SETTINGS%/*}
     [ "$_ps_dir" = "$SETTINGS" ] && _ps_dir=.
     [ -d "$_ps_dir" ] || mkdir -p "$_ps_dir" || die "cannot create $_ps_dir"
-    cat "$WORK_SETTINGS" > "$SETTINGS" || die "cannot write $SETTINGS"
-    chmod 0600 "$SETTINGS" 2>/dev/null || :
+    _ps_tmp=$(tmp_in_dir "$_ps_dir") || die "cannot create a temporary file in $_ps_dir"
+    if ! cat "$WORK_SETTINGS" > "$_ps_tmp" || ! chmod 0600 "$_ps_tmp" 2>/dev/null; then
+        rm -f "$_ps_tmp"
+        die "cannot write $SETTINGS"
+    fi
+    if ! mv -f "$_ps_tmp" "$SETTINGS"; then
+        rm -f "$_ps_tmp"
+        die "cannot write $SETTINGS"
+    fi
 }
 
 save_settings() {
@@ -143,7 +208,7 @@ user_admin() {
     awk -F'|' -v u="$1" '$1 == "user" && $2 == u { print $3; exit }' "$WORK_SETTINGS"
 }
 
-user_pw() {
+user_pw() { # password state only: prompt or none
     awk -F'|' -v u="$1" '$1 == "user" && $2 == u { print $4; exit }' "$WORK_SETTINGS"
 }
 
@@ -151,12 +216,13 @@ user_staged() {
     awk -F'|' -v u="$1" '$1 == "user" && $2 == u { found=1 } END { exit found ? 0 : 1 }' "$WORK_SETTINGS"
 }
 
-add_user_setting() { # add_user_setting <name> <admin> <password>
-    _au_name=$1; _au_admin=$2; _au_pw=$3
-    case "$_au_pw" in *'|'*) die "a password cannot contain |" ;; esac
+add_user_setting() { # add_user_setting <name> <admin> [prompt|none]
+    _au_name=$1; _au_admin=$2; _au_pwstate=${3:-prompt}
+    case "$_au_admin" in yes|no) ;; *) die "administrator must be yes or no" ;; esac
+    case "$_au_pwstate" in prompt|none) ;; *) die "password state must be prompt or none" ;; esac
     rewrite "$WORK_SETTINGS" -F'|' -v u="$_au_name" \
         '$1 != "user" || $2 != u { print }' || return 1
-    printf 'user|%s|%s|%s\n' "$_au_name" "$_au_admin" "$_au_pw" >> "$WORK_SETTINGS"
+    printf 'user|%s|%s|%s\n' "$_au_name" "$_au_admin" "$_au_pwstate" >> "$WORK_SETTINGS"
     persist_settings
 }
 
@@ -165,14 +231,13 @@ remove_user_setting() {
         '$1 != "user" || $2 != u { print }' && persist_settings
 }
 
-set_user_pw_setting() {
-    _sp_name=$1; _sp_pw=$2
-    case "$_sp_pw" in *'|'*) die "a password cannot contain |" ;; esac
-    rewrite "$WORK_SETTINGS" -F'|' -v u="$_sp_name" -v p="$_sp_pw" '
+set_user_pw_setting() { # mark the password to be requested at Start
+    _sp_name=$1
+    user_staged "$_sp_name" || die "$_sp_name is not a staged user"
+    rewrite "$WORK_SETTINGS" -F'|' -v u="$_sp_name" '
         BEGIN { OFS="|" }
-        $1 == "user" && $2 == u { $4=p; found=1 }
+        $1 == "user" && $2 == u { $4="prompt"; $5=""; NF=4; found=1 }
         { print }
-        END { if (!found) print "user|" u "|no|" p }
     ' && persist_settings
 }
 
@@ -212,14 +277,15 @@ package_names() {
     awk -F'|' '$1 == "package" { print $2 }' "$WORK_SETTINGS"
 }
 
-set_network_setting() { # set_network_setting <kind> <target> [secret]
-    _sn_kind=$1; _sn_target=$2; _sn_secret=${3:-}
-    case "$_sn_secret" in *'|'*) die "a password cannot contain |" ;; esac
-    rewrite "$WORK_SETTINGS" -F'|' -v k="$_sn_kind" -v t="$_sn_target" -v s="$_sn_secret" '
+set_network_setting() { # set_network_setting <kind> <target> [prompt|none]
+    _sn_kind=$1; _sn_target=$2; _sn_state=${3:-none}
+    case "$_sn_state" in prompt|none) ;; *) die "network secret state must be prompt or none" ;; esac
+    [ "$_sn_kind" = ethernet ] && _sn_state=none
+    rewrite "$WORK_SETTINGS" -F'|' -v k="$_sn_kind" -v t="$_sn_target" -v s="$_sn_state" '
         BEGIN { OFS="|" }
-        $1 == "network" && $2 == k { $3=t; $4=s; found=1; if (s == "") NF=3 }
+        $1 == "network" && $2 == k { $3=t; $4=s; $5=""; NF=4; found=1 }
         { print }
-        END { if (!found) print "network|" k "|" t (s == "" ? "" : "|" s) }
+        END { if (!found) print "network|" k "|" t "|" s }
     ' && persist_settings
 }
 
@@ -236,7 +302,7 @@ network_target() {
     awk -F'|' -v k="$1" '$1 == "network" && $2 == k { print $3; exit }' "$WORK_SETTINGS"
 }
 
-network_secret() {
+network_secret() { # secret state only: prompt or none
     awk -F'|' -v k="$1" '$1 == "network" && $2 == k { print $4; exit }' "$WORK_SETTINGS"
 }
 
@@ -318,17 +384,23 @@ remove_from_group() {
 set_password() {
     sp_user=$1; sp_pw=$2
     if [ -n "${COPPERINSTALLER_CHPASSWD:-}" ]; then
-        printf '%s:%s\n' "$sp_user" "$sp_pw" | $COPPERINSTALLER_CHPASSWD >/dev/null 2>&1
-        return $?
+        printf '%s:%s\n' "$sp_user" "$sp_pw" \
+            | "$COPPERINSTALLER_CHPASSWD" >/dev/null 2>&1
+        sp_rc=$?
+        sp_pw=
+        return $sp_rc
     fi
     if [ "$ROOT_PREFIX" = "/" ] && [ -x /bin/busybox ]; then
         printf '%s:%s\n' "$sp_user" "$sp_pw" \
-            | /bin/busybox chpasswd >/dev/null 2>&1 && return 0
+            | /bin/busybox chpasswd >/dev/null 2>&1
+        sp_rc=$?
+        sp_pw=
+        return $sp_rc
     fi
-    rewrite "$SHADOW" -v u="$sp_user" '
-        BEGIN { OFS=FS=":" }
-        $1 == u { $2="copperinstaller-set" }
-        { print }'
+    # No hashing helper here: leave the shadow field locked rather than write
+    # a fake value that could be mistaken for a usable credential.
+    sp_pw=
+    return 1
 }
 
 create_user() { # create_user <name> <password> <admin>
@@ -356,7 +428,12 @@ create_user() { # create_user <name> <password> <admin>
     chmod 0755 "$cu_home" 2>/dev/null || :
     chown -R "$cu_uid:$cu_gid" "$cu_home" 2>/dev/null || :
 
-    [ -n "$cu_pw" ] && set_password "$cu_name" "$cu_pw" || :
+    if [ -n "$cu_pw" ]; then
+        if ! set_password "$cu_name" "$cu_pw"; then
+            printf 'copperinstaller: could not set the password for %s\n' "$cu_name" >&2
+        fi
+    fi
+    cu_pw=
     [ "$cu_admin" = yes ] && add_to_group "$cu_name" wheel || :
     printf 'Created %s (uid %s).\n' "$cu_name" "$cu_uid"
 }
@@ -385,7 +462,7 @@ show_settings() {
         awk -F'|' '$1 == "user" { print $2 }' "$WORK_SETTINGS" | while IFS= read -r su_name; do
             su_admin=$(user_admin "$su_name")
             su_pw=$(user_pw "$su_name")
-            [ -n "$su_pw" ] && su_pw=set || su_pw=none
+            [ "$su_pw" = prompt ] && su_pw=set || su_pw=none
             printf '    %-18s admin=%-3s password=%s\n' "$su_name" "$su_admin" "$su_pw"
         done
     fi
@@ -398,7 +475,7 @@ show_settings() {
             _ss_target=$(network_target "$_ss_kind")
             [ -n "$_ss_target" ] || continue
             _ss_secret=$(network_secret "$_ss_kind")
-            [ -n "$_ss_secret" ] && _ss_secret=set || _ss_secret=none
+            [ "$_ss_secret" = prompt ] && _ss_secret=set || _ss_secret=none
             printf '    %-9s target=%-20s password=%s\n' \
                 "$_ss_kind" "$_ss_target" "$_ss_secret"
         done
@@ -416,11 +493,21 @@ show_settings() {
 }
 
 apply_settings() {
-    awk -F'|' '$1 == "user" { print $2 }' "$WORK_SETTINGS" | while IFS= read -r ap_name; do
+    awk -F'|' '$1 == "user" { print $2 }' "$WORK_SETTINGS" > "$WORK_DIR/apply_users" \
+        || die "cannot read staged users"
+    # fd 3 carries the list so read_secret() still reads prompts from stdin.
+    while IFS= read -r ap_name <&3; do
         ap_admin=$(user_admin "$ap_name")
-        ap_pw=$(user_pw "$ap_name")
+        ap_pwstate=$(user_pw "$ap_name")
         if user_exists "$ap_name"; then
-            [ -n "$ap_pw" ] && set_password "$ap_name" "$ap_pw" || :
+            if [ "$ap_pwstate" = prompt ]; then
+                ap_pw=$(prompt_new_password "$ap_name") \
+                    || die "password for $ap_name was not set; Start aborted"
+                if ! set_password "$ap_name" "$ap_pw"; then
+                    printf 'copperinstaller: could not set the password for %s\n' "$ap_name" >&2
+                fi
+                ap_pw=
+            fi
             if [ "$ap_admin" = yes ]; then
                 add_to_group "$ap_name" wheel || :
             else
@@ -428,9 +515,12 @@ apply_settings() {
             fi
             printf 'Updated %s.\n' "$ap_name"
         else
+            ap_pw=$(prompt_new_password "$ap_name") \
+                || die "password for $ap_name was not set; Start aborted"
             create_user "$ap_name" "$ap_pw" "$ap_admin"
+            ap_pw=
         fi
-    done
+    done 3< "$WORK_DIR/apply_users"
 
     set_keyboard_live "$(setting_value keyboard)"
     apply_network_settings
@@ -476,6 +566,30 @@ read_secret() {
     printf '%s' "$rs_value"
 }
 
+prompt_new_password() { # prompt twice; prints the confirmed password
+    pnp_name=$1
+    pnp_pw=$(read_secret "Password for $pnp_name: ") || return 1
+    [ -n "$pnp_pw" ] || { echo "A password cannot be blank." >&2; return 1; }
+    pnp_again=$(read_secret "Type it once more: ") || return 1
+    if [ "$pnp_pw" != "$pnp_again" ]; then
+        pnp_pw=; pnp_again=
+        echo "Those didn't match." >&2
+        return 1
+    fi
+    pnp_again=
+    printf '%s' "$pnp_pw"
+}
+
+prompt_network_secret() { # prompt_network_secret <label> <prompt>
+    pns_label=$1; pns_prompt=$2
+    pns_pw=$(read_secret "$pns_prompt") || return 1
+    [ -n "$pns_pw" ] || {
+        printf 'A passphrase for %s cannot be blank.\n' "$pns_label" >&2
+        return 1
+    }
+    printf '%s' "$pns_pw"
+}
+
 valid_user_input() {
     if ! valid_user "$1"; then
         echo "Username must start with a letter or _, then a-z, 0-9, - or _ (32 max)." >&2
@@ -490,28 +604,19 @@ interactive_add_user() {
     IFS= read -r ia_name || return 1
     valid_user_input "$ia_name" || return 1
 
-    ia_pw=$(read_secret "Password for $ia_name: ") || return 1
-    [ -n "$ia_pw" ] || { echo "A password cannot be blank." >&2; return 1; }
-    ia_again=$(read_secret "Type it once more: ") || return 1
-    [ "$ia_pw" = "$ia_again" ] || { echo "Those didn't match." >&2; return 1; }
-
     printf 'Make %s an administrator? [y/N]: ' "$ia_name" >&2
     IFS= read -r ia_admin || ia_admin=no
     case "$ia_admin" in y|Y|yes|YES) ia_admin=yes ;; *) ia_admin=no ;; esac
-    add_user_setting "$ia_name" "$ia_admin" "$ia_pw"
-    printf 'Staged %s (not applied until Start).\n' "$ia_name"
+    add_user_setting "$ia_name" "$ia_admin" prompt || return 1
+    printf 'Staged %s (password will be requested at Start).\n' "$ia_name"
 }
 
 interactive_passwd() {
     printf 'Staged username: ' >&2
     IFS= read -r ip_name || return 1
     user_staged "$ip_name" || { echo "$ip_name is not staged yet." >&2; return 1; }
-    ip_pw=$(read_secret "New password for $ip_name: ") || return 1
-    [ -n "$ip_pw" ] || { echo "A password cannot be blank." >&2; return 1; }
-    ip_again=$(read_secret "Type it once more: ") || return 1
-    [ "$ip_pw" = "$ip_again" ] || { echo "Those didn't match." >&2; return 1; }
-    set_user_pw_setting "$ip_name" "$ip_pw"
-    printf 'Staged a new password for %s.\n' "$ip_name"
+    set_user_pw_setting "$ip_name" || return 1
+    printf 'Staged a password prompt for %s (requested at Start).\n' "$ip_name"
 }
 
 select_keyboard() {
@@ -642,6 +747,48 @@ wifi_device() {
         | awk '$1 ~ /^(wlan|wlp|wi)/ { print $1; exit }'
 }
 
+# iwctl and nmcli only offer passphrases on argv or an interactive prompt.
+# Send the command plus the secret over stdin to interactive mode, so no
+# credential ever appears in a process argument or the environment.
+iwctl_quote() {
+    printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"
+}
+
+iwctl_connect() { # iwctl_connect <device> <ssid> [passphrase]
+    iwc_dev=$1; iwc_ssid=$2; iwc_pw=${3:-}
+    iwc_qssid=$(iwctl_quote "$iwc_ssid")
+    if [ -n "$iwc_pw" ]; then
+        printf 'station %s connect %s\n%s\n' "$iwc_dev" "$iwc_qssid" "$iwc_pw" \
+            | "$IWCTL_BIN" >/dev/null 2>&1
+    else
+        printf 'station %s connect %s\n' "$iwc_dev" "$iwc_qssid" \
+            | "$IWCTL_BIN" >/dev/null 2>&1
+    fi
+    iwc_rc=$?
+    iwc_pw=
+    return $iwc_rc
+}
+
+iwctl_ap_start() { # iwctl_ap_start <device> <ssid> <passphrase>
+    iap_dev=$1; iap_ssid=$2; iap_pw=$3
+    iap_qssid=$(iwctl_quote "$iap_ssid")
+    printf 'ap %s start %s\n%s\n' "$iap_dev" "$iap_qssid" "$iap_pw" \
+        | "$IWCTL_BIN" >/dev/null 2>&1
+    iap_rc=$?
+    iap_pw=
+    return $iap_rc
+}
+
+nmcli_hotspot_start() { # nmcli_hotspot_start <device> <ssid> <password>
+    nhs_dev=$1; nhs_ssid=$2; nhs_pw=$3
+    printf '%s\n' "$nhs_pw" \
+        | "$NMCLI_BIN" --ask device wifi hotspot ifname "$nhs_dev" \
+            con-name Copper-Hotspot ssid "$nhs_ssid" >/dev/null 2>&1
+    nhs_rc=$?
+    nhs_pw=
+    return $nhs_rc
+}
+
 scan_connect_wifi() {
     ensure_iwd || return 1
     nw_dev=$(wifi_device)
@@ -698,26 +845,23 @@ scan_connect_wifi() {
     fi
 
     nw_pw=
+    nw_state=none
     case "$nw_sec" in
         open|Open|--|'') ;;
         *)
+            nw_state=prompt
             nw_pw=$(read_secret "Passphrase for $nw_ssid: ") || return 1
             [ -n "$nw_pw" ] || { echo "A passphrase cannot be blank." >&2; return 1; }
             ;;
     esac
 
-    if [ -n "$nw_pw" ]; then
-        "$IWCTL_BIN" --passphrase="$nw_pw" station "$nw_dev" connect "$nw_ssid" || {
-            echo "iwctl could not join $nw_ssid." >&2
-            return 1
-        }
-    else
-        "$IWCTL_BIN" station "$nw_dev" connect "$nw_ssid" || {
-            echo "iwctl could not join $nw_ssid." >&2
-            return 1
-        }
+    if ! iwctl_connect "$nw_dev" "$nw_ssid" "$nw_pw"; then
+        nw_pw=
+        echo "iwctl could not join $nw_ssid." >&2
+        return 1
     fi
-    set_network_setting wifi "$nw_ssid" "$nw_pw"
+    nw_pw=
+    set_network_setting wifi "$nw_ssid" "$nw_state"
     printf 'Connected to %s with iwctl (saved for Start).\n' "$nw_ssid"
 }
 
@@ -733,14 +877,16 @@ iwctl_hotspot() {
     ih_again=$(read_secret 'Type it once more: ') || return 1
     [ "$ih_pw" = "$ih_again" ] || { echo "Those didn't match." >&2; return 1; }
 
-    if "$IWCTL_BIN" device "$ih_dev" set-property Mode ap \
-       && "$IWCTL_BIN" ap "$ih_dev" start "$ih_ssid" "$ih_pw"; then
+    if "$IWCTL_BIN" device "$ih_dev" set-property Mode ap >/dev/null 2>&1 \
+       && iwctl_ap_start "$ih_dev" "$ih_ssid" "$ih_pw"; then
+        ih_pw=; ih_again=
         remove_network_setting hotspot-nmcli
-        set_network_setting hotspot-iwctl "$ih_ssid" "$ih_pw"
+        set_network_setting hotspot-iwctl "$ih_ssid" prompt
         printf 'Started hotspot %s with iwctl.\n' "$ih_ssid"
         printf 'If clients get no address, use the NetworkManager hotspot option.\n'
         return 0
     fi
+    ih_pw=; ih_again=
     echo "iwctl could not start AP mode on $ih_dev." >&2
     return 1
 }
@@ -759,13 +905,14 @@ nmcli_hotspot() {
     nh_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || return 1
     [ "${#nh_pw}" -ge 8 ] || { echo "Password must contain at least 8 characters." >&2; return 1; }
 
-    if "$NMCLI_BIN" device wifi hotspot ifname "$nh_dev" con-name Copper-Hotspot \
-            ssid "$nh_ssid" password "$nh_pw"; then
+    if nmcli_hotspot_start "$nh_dev" "$nh_ssid" "$nh_pw"; then
+        nh_pw=
         remove_network_setting hotspot-iwctl
-        set_network_setting hotspot-nmcli "$nh_ssid" "$nh_pw"
+        set_network_setting hotspot-nmcli "$nh_ssid" prompt
         printf 'Started hotspot %s with NetworkManager (DHCP/DNS included).\n' "$nh_ssid"
         return 0
     fi
+    nh_pw=
     echo "NetworkManager could not start the hotspot." >&2
     return 1
 }
@@ -833,15 +980,26 @@ apply_network_settings() {
     if [ -n "$an_wifi" ] && ensure_iwd; then
         an_dev=$(wifi_device)
         if [ -n "$an_dev" ]; then
-            an_pw=$(network_secret wifi)
-            printf 'Reconnecting Wi-Fi with iwctl: %s\n' "$an_wifi"
-            if [ -n "$an_pw" ]; then
-                "$IWCTL_BIN" --passphrase="$an_pw" station "$an_dev" connect "$an_wifi" \
-                    || echo "copperinstaller: could not rejoin $an_wifi" >&2
-            else
-                "$IWCTL_BIN" station "$an_dev" connect "$an_wifi" \
-                    || echo "copperinstaller: could not rejoin $an_wifi" >&2
+            an_state=$(network_secret wifi)
+            an_pw=
+            an_ready=1
+            if [ "$an_state" = prompt ]; then
+                an_pw=$(prompt_network_secret "$an_wifi" "Passphrase for $an_wifi: ") \
+                    || an_ready=0
             fi
+            if [ "$an_ready" = 1 ]; then
+                printf 'Reconnecting Wi-Fi with iwctl: %s\n' "$an_wifi"
+                if [ -n "$an_pw" ]; then
+                    iwctl_connect "$an_dev" "$an_wifi" "$an_pw" \
+                        || echo "copperinstaller: could not rejoin $an_wifi" >&2
+                else
+                    iwctl_connect "$an_dev" "$an_wifi" "" \
+                        || echo "copperinstaller: could not rejoin $an_wifi" >&2
+                fi
+            else
+                echo "copperinstaller: skipped reconnecting $an_wifi (no passphrase)." >&2
+            fi
+            an_pw=
         fi
     fi
 
@@ -849,11 +1007,16 @@ apply_network_settings() {
     if [ -n "$an_hotspot" ] && ensure_iwd; then
         an_dev=$(wifi_device)
         if [ -n "$an_dev" ]; then
-            an_pw=$(network_secret hotspot-iwctl)
-            printf 'Restarting iwctl hotspot: %s\n' "$an_hotspot"
-            "$IWCTL_BIN" device "$an_dev" set-property Mode ap >/dev/null 2>&1 || :
-            "$IWCTL_BIN" ap "$an_dev" start "$an_hotspot" "$an_pw" >/dev/null 2>&1 \
-                || echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+            an_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || an_pw=
+            if [ "${#an_pw}" -lt 8 ]; then
+                echo "copperinstaller: skipped restarting hotspot $an_hotspot (password too short)." >&2
+            else
+                printf 'Restarting iwctl hotspot: %s\n' "$an_hotspot"
+                "$IWCTL_BIN" device "$an_dev" set-property Mode ap >/dev/null 2>&1 || :
+                iwctl_ap_start "$an_dev" "$an_hotspot" "$an_pw" >/dev/null 2>&1 \
+                    || echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+            fi
+            an_pw=
         fi
     fi
 
@@ -861,11 +1024,19 @@ apply_network_settings() {
     if [ -n "$an_hotspot" ] && command -v "$NMCLI_BIN" >/dev/null 2>&1; then
         an_dev=$("$NMCLI_BIN" -t -f DEVICE,TYPE device status 2>/dev/null \
             | awk -F: '$2 == "wifi" { print $1; exit }')
-        an_pw=$(network_secret hotspot-nmcli)
-        printf 'Restarting NetworkManager hotspot: %s\n' "$an_hotspot"
-        "$NMCLI_BIN" device wifi hotspot ifname "$an_dev" con-name Copper-Hotspot \
-            ssid "$an_hotspot" password "$an_pw" >/dev/null 2>&1 \
-            || echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+        if [ -n "$an_dev" ]; then
+            an_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || an_pw=
+            if [ "${#an_pw}" -lt 8 ]; then
+                echo "copperinstaller: skipped restarting hotspot $an_hotspot (password too short)." >&2
+            else
+                printf 'Restarting NetworkManager hotspot: %s\n' "$an_hotspot"
+                nmcli_hotspot_start "$an_dev" "$an_hotspot" "$an_pw" \
+                    || echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+            fi
+            an_pw=
+        else
+            echo "copperinstaller: no Wi-Fi adapter for hotspot $an_hotspot." >&2
+        fi
     fi
 
     an_eth=$(network_target ethernet)
@@ -882,8 +1053,8 @@ usage: copperinstaller [command]
   (no command)         interactive staged setup
   users/settings       print the staged settings table
   add-user NAME [--admin]
-                       stage NAME with a password prompt
-  passwd NAME          stage a new password for NAME
+                       stage NAME (password is requested at Start)
+  passwd NAME          mark NAME's password for a Start prompt
   admin NAME           stage a promote/demote for NAME
   delete-user NAME     remove NAME from the staged settings
   keyboard             choose a keyboard layout (default only, for now)
@@ -896,8 +1067,9 @@ usage: copperinstaller [command]
   --help               show this text
 
 User, keyboard and package choices apply when `start` is confirmed with
-"yes". Network actions connect as you use that section, then are saved in the
-settings file so Start can show and reapply them. There is no location menu
+"yes". Passwords and passphrases are requested at Start and never stored in
+the settings file. Network actions connect as you use that section, then are
+saved as targets so Start can show and reapply them. There is no location menu
 and no Arch package manager here.
 EOF
 }
@@ -965,21 +1137,15 @@ case "${1:-}" in
             esac
         done
         valid_user_input "$au_name" || exit 1
-        au_pw=$(read_secret "Password for $au_name: ") || exit 1
-        [ -n "$au_pw" ] || { echo "A password cannot be blank." >&2; exit 1; }
-        au_again=$(read_secret "Type it once more: ") || exit 1
-        [ "$au_pw" = "$au_again" ] || { echo "Those didn't match." >&2; exit 1; }
-        add_user_setting "$au_name" "$au_admin" "$au_pw" || exit 1
+        add_user_setting "$au_name" "$au_admin" prompt || exit 1
+        printf 'Staged %s (password will be requested at Start).\n' "$au_name"
         ;;
     passwd|password)
         shift
         cp_name=${1:-}
         user_staged "$cp_name" || { echo "$cp_name is not staged yet." >&2; exit 1; }
-        cp_pw=$(read_secret "New password for $cp_name: ") || exit 1
-        [ -n "$cp_pw" ] || { echo "A password cannot be blank." >&2; exit 1; }
-        cp_again=$(read_secret "Type it once more: ") || exit 1
-        [ "$cp_pw" = "$cp_again" ] || { echo "Those didn't match." >&2; exit 1; }
-        set_user_pw_setting "$cp_name" "$cp_pw" || exit 1
+        set_user_pw_setting "$cp_name" || exit 1
+        printf 'Staged a password prompt for %s (requested at Start).\n' "$cp_name"
         ;;
     admin)
         shift
