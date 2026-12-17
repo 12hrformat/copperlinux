@@ -25,6 +25,15 @@ ExecStart=/bin/sh -c 'for p in /usr/bin/vmtoolsd /usr/sbin/vmtoolsd; do \
     exit 127'
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=copper.target

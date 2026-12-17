@@ -7,7 +7,9 @@
  * shell on tty1 and keeps it alive.
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -196,6 +198,161 @@ static void start_dhcp(const char *ifname) {
           "-s", "/usr/share/udhcpc/default.script", "-b", "-p", pidfile,
           (char *)NULL);
     _exit(127);
+}
+
+/* ---- sysctl and packet filter -------------------------------------------
+   The busybox fallback has no systemd-sysctl or firewall unit, so PID 1
+   applies the sysctl.d drop-ins itself and loads the nftables ruleset before
+   DHCP raises the interface. Best-effort with a serial line: a missing file
+   or a key the kernel lacks must never stop the boot. */
+
+static int sysctl_write_line(char *line) {
+    char key[256], path[320], *eq, *end, *p;
+    size_t len;
+    ssize_t n;
+    int fd;
+
+    while (*line == ' ' || *line == '\t')
+        line++;
+    if (*line == '\0' || *line == '\n' || *line == '\r' ||
+        *line == '#' || *line == ';')
+        return 0;
+    if (*line == '-')
+        line++;                             /* systemd's optional prefix */
+    eq = strchr(line, '=');
+    if (!eq)
+        return 0;
+    *eq = '\0';
+    end = eq;
+    while (end > line && (end[-1] == ' ' || end[-1] == '\t'))
+        end--;
+    *end = '\0';
+    if (line[0] == '\0' || strlen(line) >= sizeof key)
+        return 0;
+    strcpy(key, line);
+    for (p = key; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '.') {
+            *p = '/';
+        } else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+                     c == '/')) {
+            return 0;
+        }
+    }
+    if (key[0] == '/' || strstr(key, ".."))
+        return 0;                           /* never escape /proc/sys */
+    snprintf(path, sizeof path, "/proc/sys/%s", key);
+    p = eq + 1;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    end = p + strlen(p);
+    while (end > p && (end[-1] == '\n' || end[-1] == '\r' ||
+                       end[-1] == ' ' || end[-1] == '\t'))
+        end--;
+    *end = '\0';
+    len = strlen(p);
+    if (len == 0)
+        return 0;
+    fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    n = write(fd, p, len);
+    close(fd);
+    return n == (ssize_t)len ? 0 : -1;
+}
+
+static void apply_sysctl_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    char buf[1024];
+
+    if (!f)
+        return;
+    while (fgets(buf, sizeof buf, f)) {
+        size_t len = strlen(buf);
+        if (len == sizeof(buf) - 1 && buf[len - 1] != '\n') {
+            int c;
+            while ((c = fgetc(f)) != '\n' && c != EOF)
+                ;
+            continue;                       /* overlong line: ignore it */
+        }
+        (void)sysctl_write_line(buf);
+    }
+    fclose(f);
+}
+
+static int sysctl_name_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void apply_sysctl(void) {
+    DIR *d = opendir("/etc/sysctl.d");
+    struct dirent *de;
+    char *names[64];
+    int n = 0, i;
+
+    if (d) {
+        while ((de = readdir(d)) != NULL) {
+            size_t len;
+            if (de->d_name[0] == '.')
+                continue;
+            len = strlen(de->d_name);
+            if (len < 5 || strcmp(de->d_name + len - 5, ".conf") != 0)
+                continue;
+            if (n >= 64) {
+                say("sysctl: too many files in /etc/sysctl.d; ignoring the rest");
+                break;
+            }
+            names[n] = strdup(de->d_name);
+            if (names[n])
+                n++;
+        }
+        closedir(d);
+    }
+    qsort(names, (size_t)n, sizeof names[0], sysctl_name_cmp);
+    for (i = 0; i < n; i++) {
+        char path[512];
+        snprintf(path, sizeof path, "/etc/sysctl.d/%s", names[i]);
+        apply_sysctl_file(path);
+        free(names[i]);
+    }
+    apply_sysctl_file("/etc/sysctl.conf");
+    if (n > 0)
+        say("sysctl: applied %d file(s) from /etc/sysctl.d", n);
+}
+
+static void apply_firewall(void) {
+    const char *rules = "/etc/copper/firewall.nft";
+    const char *nft = NULL;
+    pid_t pid;
+    int st = 0;
+
+    if (access("/usr/sbin/nft", X_OK) == 0)
+        nft = "/usr/sbin/nft";
+    else if (access("/sbin/nft", X_OK) == 0)
+        nft = "/sbin/nft";
+    else if (access("/usr/bin/nft", X_OK) == 0)
+        nft = "/usr/bin/nft";
+    if (!nft || access(rules, R_OK) != 0) {
+        say("firewall: nft or %s missing; continuing without the packet filter",
+            rules);
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        execl(nft, "nft", "-f", rules, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) {
+        say("firewall: fork failed; continuing without the packet filter");
+        return;
+    }
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        say("firewall: default-deny ruleset loaded");
+    else
+        say("firewall: nft failed to load %s", rules);
 }
 
 /* Bring the link up and start DHCP in the background so a slow server never
@@ -1815,6 +1972,11 @@ int main(int argc, char **argv) {
     splash_start();
 
     apply_hostname();
+
+/* Harden sysctls and load the default-deny ruleset before the interface is
+   configured, so DHCP never runs with the host unfiltered. */
+    apply_sysctl();
+    apply_firewall();
 
 /* DHCP starts before the wizard so negotiation overlaps typing. */
     bring_up_network();

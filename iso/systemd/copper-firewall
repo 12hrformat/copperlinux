@@ -1,0 +1,25 @@
+#!/bin/sh
+# Copper Linux -- load the default-deny nftables ruleset once at boot.
+# POSIX sh; busybox ash has no local/arrays (see assert_shell_scripts_parse()).
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+RULES=/etc/copper/firewall.nft
+if [ ! -r "$RULES" ]; then
+    echo "copper-firewall: $RULES is missing or unreadable" >&2
+    exit 1
+fi
+
+NFT=
+for p in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
+    if [ -x "$p" ]; then
+        NFT=$p
+        break
+    fi
+done
+if [ -z "$NFT" ]; then
+    echo "copper-firewall: nft not found" >&2
+    exit 1
+fi
+
+exec "$NFT" -f "$RULES"

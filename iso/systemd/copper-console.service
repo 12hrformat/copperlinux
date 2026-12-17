@@ -43,6 +43,10 @@ RestartSec=1s
 KillMode=mixed
 SendSIGKILL=yes
 TimeoutStopSec=5s
+# The session shell needs sudo, writable paths and its own /tmp, so the service
+# sandbox stops at bounding core dumps; Privilege/Protect settings here would
+# break elevation or the desktop's runtime directories.
+LimitCORE=0
 
 [Install]
 WantedBy=copper.target

@@ -29,6 +29,16 @@ ExecStart=/usr/bin/copper-zram
 # but stays bounded. ExecStop=- so a failed drain cannot hold the reboot.
 ExecStop=-/usr/bin/copper-zram-stop
 TimeoutStopSec=30s
+# The helper writes /sys/block/zram0/* and /proc/sys/vm/*, so
+# ProtectKernelTunables must stay off for this unit; everything else applies.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=sysinit.target

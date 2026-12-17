@@ -35,6 +35,17 @@ ExecStartPost=-/usr/bin/copper-splash-show
 # Clean exit, not a signal, so the daemon drops display/VT in order; bounded small.
 ExecStop=-/usr/bin/plymouth --quit
 TimeoutStopSec=3s
+# plymouthd writes runtime state under /run; full keeps /etc, /usr and /boot
+# read-only without blocking runtime state or certificate/DRM access.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=sysinit.target

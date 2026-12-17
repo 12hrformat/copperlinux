@@ -1,0 +1,33 @@
+# Copper Linux default-deny packet filter (nftables, inet = IPv4 + IPv6).
+# Loaded by copper-firewall.service on systemd and apply_firewall() in
+# copper-init on the busybox fallback. Output stays open; inbound traffic is
+# limited to loopback, replies to local connections, ICMP diagnostics, and
+# DHCP leases. Forwarding is off entirely (this is a workstation, not a router).
+flush ruleset
+
+table inet filter {
+    chain input {
+        type filter hook input priority 0; policy drop;
+
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        # Path MTU, ping, and traceroute diagnostics.
+        ip protocol icmp icmp type echo-request accept
+        ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+        ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+
+        # DHCPv4 and DHCPv6 replies from a local server.
+        udp sport 67 udp dport 68 accept
+        udp sport 547 udp dport 546 accept
+    }
+
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+    }
+
+    chain output {
+        type filter hook output priority 0; policy accept;
+    }
+}

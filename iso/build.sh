@@ -384,6 +384,26 @@ require_kernel_config() {
     exit 1
   fi
 
+  # Hardening and packet-filter support. Each symbol here is selected by the
+  # matching scripts/config line in build_kernel() and must survive olddefconfig:
+  # a dropped FORTIFY_SOURCE is an invisible downgrade, and without NF_TABLES
+  # the default-deny ruleset cannot load at all.
+  for sym in STRICT_KERNEL_RWX RANDOMIZE_BASE HARDENED_USERCOPY \
+             FORTIFY_SOURCE STACKPROTECTOR STACKPROTECTOR_STRONG \
+             STRICT_DEVMEM IO_STRICT_DEVMEM SLAB_FREELIST_RANDOM \
+             SLAB_FREELIST_HARDENED SHUFFLE_PAGE_ALLOCATOR \
+             INIT_ON_ALLOC_DEFAULT_ON RANDOM_KMALLOC_CACHES \
+             SECCOMP SECCOMP_FILTER SECURITY_YAMA IPV6 \
+             NETFILTER NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 \
+             NF_TABLES_IPV6 NF_CONNTRACK NFT_CT ; do
+    grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
+  done
+  if [ -n "$missing" ]; then
+    echo "kernel: these hardening or firewall options did not survive" >&2
+    echo "        olddefconfig:$missing" >&2
+    exit 1
+  fi
+
   echo "kernel: config looks fit to boot, to reach the network, to draw, and to"
   echo "kernel: find a disk"
 }
@@ -454,7 +474,18 @@ build_kernel() {
       --enable SND_INTEL_DSP_CONFIG --enable SND_HDA_INTEL_HDMI_SILENT_STREAM \
       --enable SND_ENS1370 --enable SND_ENS1371 --enable SND_AC97_CODEC \
       --enable SND_USB_AUDIO --enable SND_USB_AUDIO_MIDI_V2 \
-      --enable SND_VIRTIO
+      --enable SND_VIRTIO \
+      --enable STRICT_KERNEL_RWX --enable RANDOMIZE_BASE \
+      --enable HARDENED_USERCOPY --enable FORTIFY_SOURCE \
+      --enable STACKPROTECTOR --enable STACKPROTECTOR_STRONG \
+      --enable STRICT_DEVMEM --enable IO_STRICT_DEVMEM \
+      --enable SLAB_FREELIST_RANDOM --enable SLAB_FREELIST_HARDENED \
+      --enable SHUFFLE_PAGE_ALLOCATOR --enable INIT_ON_ALLOC_DEFAULT_ON \
+      --enable RANDOM_KMALLOC_CACHES --enable SECCOMP --enable SECCOMP_FILTER \
+      --enable SECURITY_YAMA --enable IPV6 \
+      --enable NETFILTER --enable NF_TABLES --enable NF_TABLES_INET \
+      --enable NF_TABLES_IPV4 --enable NF_TABLES_IPV6 \
+      --enable NF_CONNTRACK --enable NFT_CT
     local wireless_sym
     for wireless_sym in \
         WLAN RFKILL CFG80211 CFG80211_WEXT MAC80211 MMC \
@@ -1317,7 +1348,8 @@ assert_shell_scripts_parse() {
              iso/copperinstaller/copperinstaller
              iso/systemd/copper-tty-clear iso/systemd/copper-dhcp
              iso/systemd/copper-zram iso/systemd/copper-zram-stop
-             iso/systemd/copper-splash-show iso/systemd/copper-splash-quit"
+             iso/systemd/copper-splash-show iso/systemd/copper-splash-quit
+             iso/systemd/copper-firewall"
     posix_want=$(printf '%s\n' $posix_files | wc -w)
     for f in $posix_files; do
       [ -f "$REPO/$f" ] || {
@@ -2538,6 +2570,7 @@ build_systemd() {
            "$ROOT/systemd/copper-tty-clear" "$ROOT/systemd/copper-dhcp" \
            "$ROOT/systemd/copper-zram" "$ROOT/systemd/copper-zram-stop" \
            "$ROOT/systemd/system.conf.d"/*.conf \
+           "$ROOT/systemd/copper-firewall" \
            "$ROOT/systemd/copper-splash-show" \
            "$ROOT/systemd/copper-splash-quit"; do
     [ -e "$p" ] && sdin+=("$p")
@@ -2717,6 +2750,8 @@ build_systemd() {
           "$TGT/usr/bin/copper-splash-show"
   install -D -m 0755 "$ROOT/systemd/copper-splash-quit" \
           "$TGT/usr/bin/copper-splash-quit"
+  install -D -m 0755 "$ROOT/systemd/copper-firewall" \
+          "$TGT/usr/bin/copper-firewall"
   for f in "$ROOT/systemd"/*.conf; do
     [ -e "$f" ] || continue
     install -m 0644 "$f" "$TGT/etc/systemd/"
@@ -2740,6 +2775,10 @@ build_systemd() {
   ln -sf /etc/systemd/system/copper.target \
          "$TGT/etc/systemd/system/multi-user.target.wants/copper.target"
   for u in copper-seatd.service copper-network.service copper-plymouth-quit.service copper-vmtools.service; do
+    ln -sf "/etc/systemd/system/$u" \
+           "$TGT/etc/systemd/system/copper.target.wants/$u"
+  done
+  for u in copper-firewall.service; do
     ln -sf "/etc/systemd/system/$u" \
            "$TGT/etc/systemd/system/copper.target.wants/$u"
   done
@@ -2837,9 +2876,10 @@ EOF
       exit 1
     fi
   done
-  for d in etc/tmpfiles.d/99-copper.conf etc/sysctl.d/99-copper-ping.conf; do
+  for d in etc/tmpfiles.d/99-copper.conf etc/sysctl.d/99-copper-ping.conf \
+           etc/sysctl.d/99-copper-security.conf etc/copper/firewall.nft; do
     if [ ! -s "$TGT/$d" ]; then
-      echo "systemd: $d is missing; runtime state or unprivileged ping would fail" >&2
+      echo "systemd: $d is missing; runtime state, sysctl hardening or the packet filter would fail" >&2
       exit 1
     fi
   done
@@ -2938,7 +2978,8 @@ EOF
   local want uf
   for uf in copper.target copper-tty-clear.service copper-firstboot.service \
             copper-console.service copper-seatd.service copper-network.service \
-            copper-plymouth.service copper-plymouth-quit.service; do
+            copper-plymouth.service copper-plymouth-quit.service \
+            copper-firewall.service; do
     if [ ! -f "$TGT/etc/systemd/system/$uf" ]; then
       echo "systemd: unit $uf did not install" >&2
       exit 1
@@ -2950,6 +2991,7 @@ EOF
               copper.target.wants/copper-seatd.service \
               copper.target.wants/copper-network.service \
               copper.target.wants/copper-plymouth-quit.service \
+              copper.target.wants/copper-firewall.service \
               sysinit.target.wants/copper-plymouth.service \
               multi-user.target.wants/copper.target; do
     if [ ! -L "$TGT/etc/systemd/system/$want" ]; then
@@ -2969,7 +3011,8 @@ EOF
   # asserted executable at the exact path the unit names. The two splash
   # helpers get the same treatment: copper-plymouth.service and
   # copper-plymouth-quit.service exec them by absolute path.
-  for h in copper-tty-clear copper-splash-show copper-splash-quit copper-zram-stop; do
+  for h in copper-tty-clear copper-splash-show copper-splash-quit copper-zram-stop \
+           copper-firewall; do
     if [ ! -x "$TGT/usr/bin/$h" ]; then
       echo "systemd: /usr/bin/$h is missing or not executable;" >&2
       echo "          a unit would exec a path that does not exist" >&2
@@ -3070,6 +3113,12 @@ EOF
       exit 1
     fi
   done
+  for cmd in usr/sbin/nft usr/bin/copper-firewall; do
+    if [ ! -x "$TGT/$cmd" ]; then
+      echo "systemd: $cmd is missing or not executable; the packet filter unit needs it" >&2
+      exit 1
+    fi
+  done
 
   # systemd-analyze is the parser that will read these units on the booted
   # machine, so let it read them. It must run INSIDE a chroot into $TGT: run
@@ -3146,7 +3195,8 @@ EOF
       for ul in copper-console.service copper-firstboot.service \
                 copper-network.service copper-seatd.service \
                 copper-tty-clear.service copper.target copper-zram.service \
-                copper-plymouth.service copper-plymouth-quit.service; do
+                copper-plymouth.service copper-plymouth-quit.service \
+                copper-firewall.service; do
         vlist="$vlist /etc/systemd/system/$ul"
       done
       out=$(chroot "$TGT" "$sa" verify $vlist 2>&1 || true)
@@ -3165,7 +3215,8 @@ EOF
       for ul in copper-console.service copper-firstboot.service \
                 copper-network.service copper-seatd.service \
                 copper-tty-clear.service copper-plymouth.service \
-                copper-plymouth-quit.service copper-zram.service; do
+                copper-plymouth-quit.service copper-zram.service \
+                copper-firewall.service; do
         out=$(chroot "$TGT" "$sa" verify "/etc/systemd/system/$ul" 2>&1 || true)
 # Only parse/directive errors about THIS unit fail the build; host dependency noise is filtered out. Use
 # an allow-list, not a blacklist: systemd 255 says "Unknown key name" and 256+ drops "name", so a
@@ -3315,6 +3366,155 @@ build_initramfs() {
   stamp_set "$WORK/initramfs.stamp" "$SELF" "$ROOT/live/init"
 }
 
+# Fail closed on privilege-bearing files: every setuid/setgid regular file in
+# the staged tree must match an explicit path+mode allowlist, file capabilities
+# are rejected except the known ping capability, and authentication files keep
+# their pinned ownership and modes. Root-only, buildless-callable for the gate.
+verify_rootfs_privileges() {
+  local root="$1" mode path rel want caps line capfile capval
+  if [ -z "$root" ] || [ ! -d "$root" ]; then
+    echo "iso: verify_rootfs_privileges needs an existing root directory" >&2
+    return 1
+  fi
+
+  # Mandatory setuid entry points must be present, root-owned and 4755 before
+  # the allowlist scan below ever gets a chance to see them.
+  for req in usr/bin/sudo usr/bin/su; do
+    if [ ! -f "$root/$req" ] || [ -L "$root/$req" ]; then
+      echo "iso: required setuid binary /$req is missing" >&2
+      return 1
+    fi
+    mode=$(stat -c '%a' "$root/$req" 2>/dev/null || echo missing)
+    if [ "$mode" != 4755 ] || [ "$(stat -c '%u:%g' "$root/$req" 2>/dev/null)" != 0:0 ]; then
+      echo "iso: /$req is $(stat -c '%u:%g' "$root/$req" 2>/dev/null) mode $mode; expected 0:0 mode 4755" >&2
+      return 1
+    fi
+  done
+
+  local owner
+  while IFS=' ' read -r mode owner rel; do
+    [ -n "$rel" ] || continue
+    rel=${rel#./}
+    want=
+    case "$rel" in
+      usr/bin/sudo|usr/bin/su|usr/lib/polkit-1/polkit-agent-helper-1|\
+      usr/lib/policykit-1/polkit-agent-helper-1|\
+      usr/bin/passwd|usr/bin/chsh|usr/bin/chfn|usr/bin/newgrp|usr/bin/gpasswd|\
+      usr/bin/mount|usr/bin/umount|usr/bin/fusermount|usr/bin/fusermount3|\
+      usr/bin/pkexec|usr/lib/openssh/ssh-keysign|usr/lib/xorg/Xorg.wrap)
+        want=4755 ;;
+      usr/lib/dbus-1.0/dbus-daemon-launch-helper)
+        want=4754 ;;
+      usr/bin/chage|usr/bin/expiry|usr/bin/wall|usr/bin/write|\
+      usr/sbin/unix_chkpwd|usr/sbin/pam_extrausers_chkpwd|\
+      usr/lib/x86_64-linux-gnu/utempter/utempter|usr/lib/utempter/utempter)
+        want=2755 ;;
+      *)
+        echo "iso: unexpected setuid/setgid file /$rel (mode $mode); refusing to ship it" >&2
+        return 1 ;;
+    esac
+    if [ "$owner" != 0 ]; then
+      echo "iso: /$rel is owned by uid $owner; privileged files must be owned by root" >&2
+      return 1
+    fi
+    if [ "$mode" != "$want" ]; then
+      echo "iso: /$rel is mode $mode; allowlist requires $want" >&2
+      return 1
+    fi
+  done < <(find "$root" -xdev -type f \( -perm -4000 -o -perm -2000 \) \
+             -printf '%m %U %P\n' 2>/dev/null | LC_ALL=C sort)
+
+  # File capabilities are a second privilege channel independent of setuid.
+  # If the scanner is absent the build cannot prove the tree is clean, so fail.
+  if ! command -v getcap >/dev/null 2>&1; then
+    echo "iso: getcap is unavailable; cannot verify file capabilities (install libcap2-bin)" >&2
+    return 1
+  fi
+  if ! caps=$(getcap -r "$root" 2>/dev/null); then
+    echo "iso: getcap -r failed on the staged tree" >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    capfile=${line%% *}
+    capval=${line#* }
+    rel=${capfile#"$root"/}
+    rel=${rel#./}
+    case "$rel:$capval" in
+      usr/bin/ping:cap_net_raw=*) ;;
+      *)
+        echo "iso: unexpected file capability on /$rel ($capval); refusing to ship it" >&2
+        return 1 ;;
+    esac
+  done <<EOF
+$caps
+EOF
+
+  # Authentication databases, session scratch, and home directories.
+  for f in etc/shadow etc/gshadow; do
+    if [ ! -f "$root/$f" ] || [ -L "$root/$f" ]; then
+      echo "iso: /$f is missing or not a regular file" >&2
+      return 1
+    fi
+  done
+  if [ "$(stat -c '%a' "$root/etc/shadow")" != 600 ] ||
+     [ "$(stat -c '%u:%g' "$root/etc/shadow")" != 0:0 ]; then
+    echo "iso: /etc/shadow must be 0600 root:root" >&2
+    return 1
+  fi
+  local sgid
+  sgid=$(awk -F: '$1 == "shadow" { print $3; exit }' "$root/etc/group" 2>/dev/null)
+  if [ -n "$sgid" ]; then
+    if [ "$(stat -c '%a' "$root/etc/gshadow")" != 640 ] ||
+       [ "$(stat -c '%u:%g' "$root/etc/gshadow")" != "0:$sgid" ]; then
+      echo "iso: /etc/gshadow must be 0640 0:$sgid" >&2
+      return 1
+    fi
+  else
+    if [ "$(stat -c '%a' "$root/etc/gshadow")" != 600 ] ||
+       [ "$(stat -c '%u:%g' "$root/etc/gshadow")" != 0:0 ]; then
+      echo "iso: /etc/gshadow must be 0600 0:0 (no shadow group)" >&2
+      return 1
+    fi
+  fi
+  if [ ! -d "$root/tmp" ] || [ "$(stat -c '%a' "$root/tmp")" != 1777 ] ||
+     [ "$(stat -c '%u:%g' "$root/tmp")" != 0:0 ]; then
+    echo "iso: /tmp must be a directory, 1777 root:root" >&2
+    return 1
+  fi
+  for d in root home; do
+    if [ ! -d "$root/$d" ] || [ -L "$root/$d" ]; then
+      echo "iso: /$d is missing or not a directory" >&2
+      return 1
+    fi
+    mode=$(stat -c '%a' "$root/$d")
+    if [ "$(stat -c '%u:%g' "$root/$d")" != 0:0 ] ||
+       [ $(( 8#$mode & 022 )) -ne 0 ]; then
+      echo "iso: /$d must be root:root without group/other write (mode $mode)" >&2
+      return 1
+    fi
+  done
+  local ww
+  ww=$(find "$root/usr" "$root/bin" "$root/sbin" "$root/lib" "$root/etc" \
+         -xdev -type f -perm /002 -print 2>/dev/null | head -n 20)
+  if [ -n "$ww" ]; then
+    echo "iso: world-writable system files found:" >&2
+    printf '%s\n' "$ww" | sed "s|^$root||" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Metadata fingerprint: tree_hash covers file contents and symlinks, not modes
+# or ownership. Fold this into the ISO stamp so a mode-only change cannot reuse
+# a cached disc that shipped the old permissions.
+security_fingerprint() {
+  local root="$1"
+  ( cd "$root" 2>/dev/null && \
+    find . -xdev -printf '%y %m %U %G %p -> %l\n' 2>/dev/null \
+      | LC_ALL=C sort ) | sha256sum | cut -d' ' -f1
+}
+
 # ---------------------------------------------------------------
 # 8. boot media (a pluggable provider turns the staged tree into an ISO)
 # ---------------------------------------------------------------
@@ -3449,8 +3649,14 @@ build_iso() {
   # (/tmp/.X0-lock, /tmp/.X11-unix) and startxfce's log among them -- and a
   # non-root Xorg dies on an unwritable /tmp before it paints. It is on the
   # overlay, not its own tmpfs, so this mode is the one the session gets.
-  mkdir -p "$TGT/tmp"
+  mkdir -p "$TGT/tmp" "$TGT/root" "$TGT/home"
   chmod 1777 "$TGT/tmp"
+  chown 0:0 "$TGT/root" "$TGT/home"
+  chmod go-w "$TGT/root" "$TGT/home"
+  # Privilege inventory, authentication file modes and the capability scan run
+  # before the tree hash/stamp: a tree with an unlisted setuid file or a loose
+  # shadow file stops here instead of reaching the ISO.
+  verify_rootfs_privileges "$TGT" || exit 1
 
 # No dpkg triggers run, so compile the 46 staged schemas with the host glib-compile-schemas into
 # gschemas.compiled. Without it Firefox aborts with "No GSettings schemas are installed on the system",
@@ -3550,6 +3756,8 @@ build_iso() {
                 etc/systemd/system/iwd.service.d/10-copper-dbus.conf \
                 etc/systemd/system/iwd.service.d/20-copper-state.conf \
                 etc/sysctl.d/99-copper-ping.conf \
+                etc/sysctl.d/99-copper-security.conf \
+                etc/copper/firewall.nft \
                 etc/tmpfiles.d/99-copper.conf \
                 var/lib/iwd var/lib/ead \
                 lib/firmware usr/lib/firmware \
@@ -3600,7 +3808,7 @@ build_iso() {
   # against an unchanged tree would skip the rebuild and ship the previous ISO.
   local want
   want=$( { cat "$SELF" "$ROOT/boot/entries" "$BOOTLOADER_DIR/provider.sh" \
-                 "$ROOT/identity.sh"; tree_hash "$TGT"; } \
+                 "$ROOT/identity.sh"; tree_hash "$TGT"; security_fingerprint "$TGT"; } \
           | sha256sum | cut -d' ' -f1 )
   if [ -s "$OUT/copper.iso" ] && [ -s "$WORK/iso.stamp" ] \
      && [ "$(cat "$WORK/iso.stamp")" = "$want" ]; then

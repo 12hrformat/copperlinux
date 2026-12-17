@@ -37,6 +37,17 @@ ExecStart=/usr/bin/copper-dhcp
 # Stop with the unit: -f makes this the client, not an orphaned daemon.
 KillMode=mixed
 RemainAfterExit=no
+# The lease script writes /etc/resolv.conf, so ProtectSystem stays at "yes"
+# (/usr and /boot read-only, /etc writable) rather than full.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=copper.target

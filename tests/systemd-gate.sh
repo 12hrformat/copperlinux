@@ -104,7 +104,7 @@ for b in usr/bin/copper-init usr/bin/copper-firstboot \
          usr/bin/seatd sbin/udhcpc bin/sh; do
     printf '#!/bin/sh\nexit 0\n' > "$TGT/$b"; chmod 0755 "$TGT/$b"
 done
-for b in usr/sbin/plymouthd usr/bin/plymouth; do
+for b in usr/sbin/plymouthd usr/bin/plymouth usr/sbin/nft; do
     printf '#!/bin/sh\nexit 0\n' > "$TGT/$b"; chmod 0755 "$TGT/$b"
 done
 # Units exec /sbin/agetty but Debian ships usr/sbin on this non-merged tree; without the bridge there is no login prompt on any VT or serial console.
@@ -136,10 +136,12 @@ printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\n_seatd:x:999:\nsy
 printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n_seatd:x:998:998:seatd:/nonexistent:/bin/false\nsystemd-network:x:990:990:systemd Network Management:/nonexistent:/bin/false\nsystemd-resolve:x:991:991:systemd Resolver:/nonexistent:/bin/false\nsystemd-timesync:x:992:992:systemd Time Synchronization:/nonexistent:/bin/false\nsystemd-journal:x:993:993:systemd Journal:/nonexistent:/bin/false\nsystemd-coredump:x:994:994:systemd Coredump:/nonexistent:/bin/false\npulse:x:995:995:PulseAudio:/nonexistent:/bin/false\n' \
     > "$TGT/etc/passwd"
 # build_rootfs would have copied these; this gate runs build_systemd directly.
-mkdir -p "$TGT/etc/tmpfiles.d" "$TGT/etc/sysctl.d" \
+mkdir -p "$TGT/etc/tmpfiles.d" "$TGT/etc/sysctl.d" "$TGT/etc/copper" \
          "$TGT/lib/firmware" "$TGT/usr/lib/firmware"
 cp -a "$ROOT/rootfs-overlay/etc/tmpfiles.d/99-copper.conf" "$TGT/etc/tmpfiles.d/"
 cp -a "$ROOT/rootfs-overlay/etc/sysctl.d/99-copper-ping.conf" "$TGT/etc/sysctl.d/"
+cp -a "$ROOT/rootfs-overlay/etc/sysctl.d/99-copper-security.conf" "$TGT/etc/sysctl.d/"
+cp -a "$ROOT/rootfs-overlay/etc/copper/firewall.nft" "$TGT/etc/copper/"
 printf 'regulatory database\n' > "$TGT/lib/firmware/regulatory.db"
 printf 'signature\n' > "$TGT/lib/firmware/regulatory.db.p7s"
 
@@ -430,6 +432,14 @@ else
         "$(ls -l "$TGT/etc/tmpfiles.d/99-copper.conf" \
                   "$TGT/etc/sysctl.d/99-copper-ping.conf" 2>&1 | tr '\n' '|')"
 fi
+if [ -s "$TGT/etc/sysctl.d/99-copper-security.conf" ] \
+   && [ -s "$TGT/etc/copper/firewall.nft" ]; then
+    ok "hardening sysctl and nftables ruleset are staged in the image"
+else
+    bad "hardening sysctl and nftables ruleset are staged in the image" \
+        "$(ls -l "$TGT/etc/sysctl.d/99-copper-security.conf" \
+                  "$TGT/etc/copper/firewall.nft" 2>&1 | tr '\n' '|')"
+fi
 if [ -s "$TGT/lib/firmware/regulatory.db" ] \
    && [ -s "$TGT/usr/lib/firmware/regulatory.db" ] \
    && [ -s "$TGT/lib/firmware/regulatory.db.p7s" ] \
@@ -510,7 +520,7 @@ fi
 for u in copper.target copper-tty-clear.service copper-firstboot.service \
          copper-console.service copper-seatd.service copper-network.service \
          copper-zram.service copper-plymouth.service copper-plymouth-quit.service \
-         copper-vmtools.service; do
+         copper-vmtools.service copper-firewall.service; do
     f="$TGT/etc/systemd/system/$u"
     if [ ! -f "$f" ]; then
         bad "installed $u" "missing"
@@ -686,6 +696,36 @@ if grep -A2 '^exec /sbin/udhcpc' "$TGT/usr/bin/copper-dhcp" | grep -q -- ' -f ';
 else
     bad "the dhcp helper keeps udhcpc in the foreground (-f)" \
         "$(grep -A2 '^exec /sbin/udhcpc' "$TGT/usr/bin/copper-dhcp" 2>&1 | tr '\n' '|')"
+fi
+
+# ---- default-deny packet filter ---------------------------------------------
+# The firewall helper is installed executable, the unit runs it before DHCP,
+# and the unit is wired into copper.target so the boot does not come up open.
+if [ -x "$TGT/usr/bin/copper-firewall" ]; then
+    ok "firewall helper installed executable at /usr/bin/copper-firewall"
+else
+    bad "firewall helper installed executable at /usr/bin/copper-firewall" \
+        "$(ls -l "$TGT/usr/bin/copper-firewall" 2>&1)"
+fi
+if grep -qx 'ExecStart=/usr/bin/copper-firewall' \
+        "$TGT/etc/systemd/system/copper-firewall.service"; then
+    ok "copper-firewall.service execs the helper"
+else
+    bad "copper-firewall.service execs the helper" \
+        "$(grep ExecStart "$TGT/etc/systemd/system/copper-firewall.service" 2>&1 | tr '\n' '|')"
+fi
+if grep -qE '^Before=.*copper-network\.service' \
+        "$TGT/etc/systemd/system/copper-firewall.service"; then
+    ok "copper-firewall.service loads rules before DHCP starts"
+else
+    bad "copper-firewall.service loads rules before DHCP starts" \
+        "$(grep Before "$TGT/etc/systemd/system/copper-firewall.service" 2>&1 | tr '\n' '|')"
+fi
+if [ -L "$TGT/etc/systemd/system/copper.target.wants/copper-firewall.service" ]; then
+    ok "wired copper.target.wants/copper-firewall.service"
+else
+    bad "wired copper.target.wants/copper-firewall.service" \
+        "not a symlink; the packet filter would never load"
 fi
 
 # ---- compressed swap, so a 4 GB machine can run the desktop ---------------

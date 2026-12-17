@@ -36,6 +36,15 @@ RestartSec=5
 RuntimeDirectory=seatd
 # seatd binds /run/seatd.sock with the _seatd group itself -- no socket unit:
 # activation would make "seatd is down" look like "the seat is up".
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=copper.target
