@@ -168,16 +168,46 @@ _upper_probe() {
     return 1
 }
 
+# copper.persist= accepts only off/auto, a LABEL=/UUID=/PARTLABEL=/PARTUUID=
+# tag, or an explicit /dev path. Anything else (whitespace, control bytes,
+# traversal, shell metacharacters, overlong values) is refused instead of
+# being passed to findfs/blkid as an option or path.
+_valid_persist_arg() {
+    case "$1" in
+        ''|auto|off) return 0 ;;
+    esac
+    [ "${#1}" -le 256 ] || return 1
+    case "$1" in
+        *[!A-Za-z0-9._:/=+-]*) return 1 ;;
+        *..*) return 1 ;;
+        *//*) return 1 ;;
+    esac
+    case "$1" in
+        /dev/?*) ;;
+        LABEL=?*|UUID=?*|PARTLABEL=?*|PARTUUID=?*) ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
 _upper_mount() {
     dev=$1
     fstype=$(/bin/busybox blkid "$dev" 2>/dev/null | /bin/busybox sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')
     if [ -n "$fstype" ]; then
-        /bin/busybox mount -t "$fstype" -o rw "$dev" /mnt/upper 2>/dev/null && return 0
+        case "$fstype" in
+            ext4|ext3|ext2|vfat|msdos|exfat|btrfs|xfs|f2fs)
+                /bin/busybox mount -t "$fstype" -o rw,nosuid,nodev "$dev" /mnt/upper 2>/dev/null && return 0
+                ;;
+            *)
+                notice "$dev is filesystem type '$fstype'; refusing it as persistence"
+                ;;
+        esac
+        return 1
     fi
     # auto-detect / common fs fallback (busybox mount may not auto-detect)
-    /bin/busybox mount -o rw "$dev" /mnt/upper 2>/dev/null && return 0
-    /bin/busybox mount -t ext4 -o rw "$dev" /mnt/upper 2>/dev/null && return 0
-    /bin/busybox mount -t vfat -o rw "$dev" /mnt/upper 2>/dev/null
+    /bin/busybox mount -o rw,nosuid,nodev "$dev" /mnt/upper 2>/dev/null && return 0
+    /bin/busybox mount -t ext4 -o rw,nosuid,nodev "$dev" /mnt/upper 2>/dev/null && return 0
+    /bin/busybox mount -t vfat -o rw,nosuid,nodev "$dev" /mnt/upper 2>/dev/null
 }
 
 find_upper_once() {
@@ -199,14 +229,21 @@ find_upper_once() {
             cand=$persist_arg
             ;;
         *)
-            cand=$(/bin/busybox findfs "$persist_arg" 2>/dev/null || :)
-            [ -n "$cand" ] || cand=$persist_arg
+            return 1
             ;;
     esac
 
     if _upper_use_candidate "$cand"; then
         return 0
     fi
+
+    # An explicit copper.persist= names one device or tag; never fall back to
+    # scanning and mounting some other COPPER-labelled disk behind the user's
+    # back. Only auto (or no argument) scans.
+    case "$persist_arg" in
+        ''|auto) ;;
+        *) return 1 ;;
+    esac
 
     # Scan every block device/partition the kernel knows about (SATA/IDE/SCSI,
     # USB, NVMe, MMC, virtio, Xen, loop/mapper/pmem, etc.) instead of guessing names.
@@ -236,6 +273,10 @@ find_upper() {
         case "$arg" in copper.persist=*) persist_arg=${arg#copper.persist=} ;; esac
     done
     [ "$persist_arg" = "off" ] && return 1
+    if ! _valid_persist_arg "$persist_arg"; then
+        notice "ignoring invalid copper.persist= value; running this session in RAM"
+        return 1
+    fi
 
     # Some disks (USB/SATA) appear after devtmpfs mount; retry briefly. A
     # spinning SATA disk can take longer than an NVMe namespace, which is why
@@ -252,10 +293,18 @@ find_upper() {
 }
 
 if find_upper; then
-    say "persistent upper: $UPPER_DEV carries the COPPER label"
     if ! _upper_mount "$UPPER_DEV"; then
         notice "$UPPER_DEV would not mount -- running this session in RAM"
         UPPER_DEV=""
+    elif [ -L /mnt/upper/upper ] || [ -L /mnt/upper/work ]; then
+        # A pre-planted symlink in the upper directory could redirect overlay
+        # writes outside the writable layer. Refuse the disk and run in RAM.
+        notice "$UPPER_DEV has symlinked upper/ or work/ directories; refusing it and running in RAM"
+        /bin/busybox umount /mnt/upper 2>/dev/null || rescue "cannot unmount the rejected writable layer"
+        UPPER_DEV=""
+    fi
+    if [ -n "$UPPER_DEV" ]; then
+        say "persistent upper: $UPPER_DEV carries the COPPER label"
     fi
 fi
 
