@@ -13,6 +13,13 @@ set -u
 umask 022
 CR=$(printf '\r')
 
+# ---- limits ---------------------------------------------------------------
+# Metadata is small JSON; anything larger is a mistake or a resource attack.
+MAX_META_BYTES=1048576
+MAX_SIG_BYTES=8192
+MAX_PAYLOAD_BYTES=4294967296
+MAX_DEP_DEPTH=16
+
 # ---- config ---------------------------------------------------------------
 # /etc/ingot.conf may override the repo URL; INGOT_REPO beats both. This is
 # how the gate points ingot at a scratch server, and how a user picks a mirror.
@@ -20,6 +27,33 @@ DEFAULT_REPO='https://12hrformat.github.io/copper-ingot-repo'
 repo_url=$DEFAULT_REPO
 [ -r /etc/ingot.conf ] && . /etc/ingot.conf
 [ -n "${INGOT_REPO:-}" ] && repo_url=$INGOT_REPO
+
+# ---- release trust anchor -------------------------------------------------
+# Package metadata (index.json and every package page) is only trusted when a
+# detached RSA-SHA256 signature verifies under one of these embedded keys.
+# Slot 2 exists so a rotated key can ship in an ingot update before the old
+# key is retired; verification accepts either slot. Test scratch roots may
+# point INGOT_TEST_PUBKEY at a throwaway public key (never honored for /).
+trusted_pubkey_pem() { # trusted_pubkey_pem <slot>
+  case "$1" in
+    1) cat <<'INGOT_PUBKEY_1'
+-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAzewxHXRZE6tBMFgBkcr5
+OEpKKjB0NjjNoZ+cOsSKNOkLsGSWhLsQChDa/pby1JTCQUy6JVzp3eYD/cMYo3P2
+/or4w3KZN3p6BB9pq7Juf2bNkPC/rtcxmAAnxHQDP2znw5YpQRa5t0IK4qSYozaM
+8LOETbbkwt0OmktUxznbCI9zq48H5dLi2JvOBD/1C8t56C0Z5j5j2e16SKAFhW5Z
+lXCkyHt3IcB/qARNr6rAkEPSGyXf3nw4GXb9GIZ/PR2ORXxh0JTmyyjLgCLYMZn4
+pdPIBD4qrDo7JIWPBSeeQYclMQUO++Ap2uyMcRddEZz7SLx18PhmRBiGkU5OrXMZ
+8H36t7qcZKI0LyVgZHyB3Q5k2tv9Ude9Cf7L4HIAcfR74Bo+2W/jWIuLq/LufBRh
+Chb32BmiU/P9Khquv9XoDETCghWHA8hKlyFA9J9fw1KsDSR7CxSxv9ge31wYdPxm
+76zTxG/1X6sOehMvkwvYlEyNfOviFJk0+Vl8Fkvm6WldAgMBAAE=
+-----END PUBLIC KEY-----
+INGOT_PUBKEY_1
+       ;;
+    2) return 1 ;; # reserved for the next rotation key
+    *) return 1 ;;
+  esac
+}
 
 # ---- root handling ---------------------------------------------------------
 # INGOT_ROOT is a test/build escape hatch, never a way around the root check.
@@ -81,6 +115,80 @@ require_root() { # require_root <verb>
 
 # ---- helpers --------------------------------------------------------------
 
+is_uint() { # is_uint <text> -> decimal digits only, no leading zero surprises
+  case "${1:-}" in
+    ''|*[!0-9]*) return 1 ;;
+    0) return 0 ;;
+    0*) return 1 ;;
+  esac
+  return 0
+}
+
+file_size() { # file_size <path> -> byte count
+  stat -c %s "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null | tr -d ' '
+}
+
+valid_hostname() { # valid_hostname <host> -> dot labels, 1..63 chars each
+  case "$1" in ''|.*|*.|*..*|*[!A-Za-z0-9.-]*) return 1 ;; esac
+  [ "${#1}" -le 253 ] || return 1
+  _vh_rest=$1
+  while :; do
+    case "$_vh_rest" in
+      *.*) _vh_label=${_vh_rest%%.*}; _vh_rest=${_vh_rest#*.} ;;
+      *)   _vh_label=$_vh_rest; _vh_rest= ;;
+    esac
+    [ -n "$_vh_label" ] || return 1
+    [ "${#_vh_label}" -le 63 ] || return 1
+    case "$_vh_label" in -*|*-) return 1 ;; esac
+    [ -n "$_vh_rest" ] || break
+  done
+  return 0
+}
+
+valid_port() { # valid_port <text> -> 1..65535
+  is_uint "$1" || return 1
+  [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# valid_url <url>: https is required for real roots. A scratch INGOT_ROOT may
+# use loopback http for tests, or any http only with INGOT_ALLOW_INSECURE_HTTP=1.
+# Userinfo, whitespace, control characters, odd schemes and bad host labels are
+# refused before wget ever sees the string.
+valid_url() {
+  _vu_url=${1:-}
+  case "$_vu_url" in *'|'*) return 1 ;; esac
+  printf '%s' "$_vu_url" | LC_ALL=C grep -q '[[:space:][:cntrl:]]' && return 1
+  case "$_vu_url" in
+    https://*) _vu_scheme=https; _vu_rest=${_vu_url#https://} ;;
+    http://*)  _vu_scheme=http;  _vu_rest=${_vu_url#http://} ;;
+    *) return 1 ;;
+  esac
+  case "$_vu_rest" in
+    */*) _vu_auth=${_vu_rest%%/*}; _vu_path=${_vu_rest#*/} ;;
+    *)   _vu_auth=$_vu_rest; _vu_path= ;;
+  esac
+  case "$_vu_auth" in ''|*@*|*'['*|*']'*|*'?'*|*'#'*) return 1 ;; esac
+  _vu_host=${_vu_auth%%:*}
+  _vu_port=
+  case "$_vu_auth" in
+    *:*)
+      _vu_port=${_vu_auth#*:}
+      case "$_vu_auth" in *:*:*) return 1 ;; esac
+      valid_port "$_vu_port" || return 1
+      ;;
+  esac
+  valid_hostname "$_vu_host" || return 1
+  case "$_vu_path" in *'?'*|*'#'*) return 1 ;; esac
+  if [ "$_vu_scheme" = http ]; then
+    [ "$ROOT" != "/" ] || return 1
+    case "$_vu_host" in
+      127.0.0.1|localhost) ;;
+      *) [ "${INGOT_ALLOW_INSECURE_HTTP:-}" = 1 ] || return 1 ;;
+    esac
+  fi
+  return 0
+}
+
 # human_mi: one-decimal MiB in integer math, so a 120M payload works in ash.
 human_mi() { # human_mi <bytes>
   n=${1:-0}
@@ -130,6 +238,14 @@ draw_bar() {
     "$pct" "$bar" "$cur" "$tot" "$kib" "$eta" >&2
 }
 
+# GNU wget can bound redirect chains; busybox wget has no such flag, so the
+# option is only added when the local wget understands it. Content is still
+# verified by signature or sha256 after any redirect chain.
+WGET_REDIRECT_OPTS=
+if wget --help 2>&1 | grep -q -- '--max-redirect'; then
+  WGET_REDIRECT_OPTS=--max-redirect=5
+fi
+
 # download_once <file> <url> <total> -- one wget attempt; on a terminal with a
 # known size it polls the growing file with stat -c %s (metadata only, never
 # wc -c) to repaint a bar; otherwise it is a plain quiet wget.
@@ -137,7 +253,7 @@ download_once() { # download_once <file> <url> <total>
   _d_file=$1; _d_url=$2; _d_total=${3:-}
 # Tiny packages finish before the bar ticks; logs and pipes are not terminals.
   if [ -t 2 ] && [ -n "$_d_total" ] && [ "$_d_total" -ge 1048576 ]; then
-    wget -q -c -O "$_d_file" "$_d_url" &
+    wget -q -c -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url" &
     wpid=$!
     prev=0
     speed=0
@@ -160,7 +276,7 @@ download_once() { # download_once <file> <url> <total>
     printf '\n' >&2
     return $rc
   fi
-  wget -q -c -O "$_d_file" "$_d_url"
+  wget -q -c -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url"
 }
 
 # ---- where the bytes come from -------------------------------------------
@@ -194,6 +310,10 @@ dl_sources() {   # dl_sources <url> -> candidates, best first, one per line
 # cannot ask a different server for bytes it never served.
 dl_attempt() {
   _a_file=$1; _a_url=$2; _a_total=${3:-}; _a_want=${4:-}
+  if ! valid_url "$_a_url"; then
+    echo "ingot: refusing insecure or invalid URL: $_a_url" >&2
+    return 1
+  fi
   rm -f "$_a_file"
   _a_tries=5
   while [ "$_a_tries" -gt 0 ]; do
@@ -251,7 +371,7 @@ valid_name() { # valid_name <name>
 # carriage returns are stripped when records are written and read.
 valid_record_path() { # valid_record_path <relative-path>
   case "$1" in
-    ''|.|..|/*|*//*|*../*|../*|*/..|./*|*/./*|var/lib/ingot/*) return 1 ;;
+    ''|.|..|/*|*//*|*../*|../*|*/..|./*|*/./*|var/lib/ingot|var/lib/ingot/*) return 1 ;;
   esac
   case "$1" in *"$CR"*) return 1 ;; esac
   return 0
@@ -382,18 +502,113 @@ depends_of() { # depends_of <json-file> -> names, space separated
 # across users, and the fixed .installed.tmp path raced two concurrent installs.
 make_tmp() { # make_tmp <prefix> -> temp file path
   _mt_prefix=${1:-ingot}
-  mktemp "${TMPDIR:-/tmp}/$_mt_prefix.XXXXXX" 2>/dev/null \
-    || printf '%s/%s.%s.%s' "${TMPDIR:-/tmp}" "$_mt_prefix" "$$" "$(date +%s)"
+  _mt_dir=${TMPDIR:-/tmp}
+  if _mt_file=$(mktemp "$_mt_dir/$_mt_prefix.XXXXXX" 2>/dev/null); then
+    chmod 0600 "$_mt_file" 2>/dev/null || :
+    printf '%s\n' "$_mt_file"
+    return 0
+  fi
+  _mt_try=0
+  while [ "$_mt_try" -lt 20 ]; do
+    _mt_file="$_mt_dir/$_mt_prefix.$$.$(date +%s).$_mt_try"
+    if ( set -C; : > "$_mt_file" ) 2>/dev/null; then
+      chmod 0600 "$_mt_file" 2>/dev/null || :
+      printf '%s\n' "$_mt_file"
+      return 0
+    fi
+    _mt_try=$((_mt_try + 1))
+  done
+  return 1
+}
+
+# verify_signature <data-file> <signature-file>: RSA-SHA256 detached signature
+# against the embedded release key (or INGOT_TEST_PUBKEY in a scratch root).
+verify_signature() {
+  _vs_data=$1; _vs_sig=$2
+  [ -f "$_vs_data" ] && [ -f "$_vs_sig" ] || return 1
+  _vs_sigsize=$(file_size "$_vs_sig")
+  is_uint "$_vs_sigsize" || return 1
+  [ "$_vs_sigsize" -ge 64 ] && [ "$_vs_sigsize" -le "$MAX_SIG_BYTES" ] || return 1
+  if [ "$ROOT" != "/" ] && [ -n "${INGOT_TEST_PUBKEY:-}" ]; then
+    [ -r "$INGOT_TEST_PUBKEY" ] || return 1
+    openssl dgst -sha256 -verify "$INGOT_TEST_PUBKEY" \
+      -signature "$_vs_sig" "$_vs_data" >/dev/null 2>&1
+    return $?
+  fi
+  _vs_slot=1
+  while [ "$_vs_slot" -le 2 ]; do
+    _vs_key=$(make_tmp ingot-key) || return 1
+    if trusted_pubkey_pem "$_vs_slot" > "$_vs_key" 2>/dev/null && [ -s "$_vs_key" ]; then
+      if openssl dgst -sha256 -verify "$_vs_key" \
+          -signature "$_vs_sig" "$_vs_data" >/dev/null 2>&1; then
+        rm -f "$_vs_key"
+        return 0
+      fi
+    fi
+    rm -f "$_vs_key"
+    _vs_slot=$((_vs_slot + 1))
+  done
+  return 1
+}
+
+# fetch_verified_meta <dest> <url>: download metadata plus its detached .sig,
+# cap the size, and refuse anything whose signature does not verify.
+fetch_verified_meta() {
+  _fv_dest=$1; _fv_url=$2
+  _fv_sig="$_fv_dest.sig"
+  rm -f "$_fv_dest" "$_fv_sig"
+  if ! dl "$_fv_dest" "$_fv_url"; then
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  _fv_size=$(file_size "$_fv_dest")
+  if ! is_uint "$_fv_size" || [ "$_fv_size" -lt 1 ] || [ "$_fv_size" -gt "$MAX_META_BYTES" ]; then
+    echo "ingot: metadata at $_fv_url is empty or too large; refusing" >&2
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  if ! dl "$_fv_sig" "$_fv_url.sig"; then
+    echo "ingot: no signature available for $_fv_url; refusing" >&2
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  _fv_size=$(file_size "$_fv_sig")
+  if ! is_uint "$_fv_size" || [ "$_fv_size" -lt 64 ] || [ "$_fv_size" -gt "$MAX_SIG_BYTES" ]; then
+    echo "ingot: signature at $_fv_url.sig has an unexpected size; refusing" >&2
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  if ! verify_signature "$_fv_dest" "$_fv_sig"; then
+    echo "ingot: metadata signature is missing or invalid for $_fv_url; refusing" >&2
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  rm -f "$_fv_sig"
+  return 0
+}
+
+repo_base() { # repo_base -> validated repo URL without trailing slashes
+  _rb_url=$repo_url
+  while :; do
+    case "$_rb_url" in
+      */) _rb_url=${_rb_url%/} ;;
+      *) break ;;
+    esac
+  done
+  if ! valid_url "$_rb_url"; then
+    echo "ingot: repo URL must be https and well formed: $_rb_url" >&2
+    return 1
+  fi
+  printf '%s\n' "$_rb_url"
 }
 
 fetch_meta() { # fetch_meta <name> -> prints a temp JSON file path, or nothing
   fetch_name=$1
   valid_name "$fetch_name" || return 1
+  fetch_repo=$(repo_base) || return 1
   fetch_idx=$(make_tmp ingot-index) || return 1
   dl_name=index
-  dl_name=index
-  if ! dl "$fetch_idx" "$repo_url/iso/copper/pkg/index.json"; then
-    dl_name=
+  if ! fetch_verified_meta "$fetch_idx" "$fetch_repo/iso/copper/pkg/index.json"; then
     dl_name=
     rm -f "$fetch_idx"
     return 1
@@ -406,9 +621,22 @@ fetch_meta() { # fetch_meta <name> -> prints a temp JSON file path, or nothing
   fi
   case $fetch_cat in *[!A-Za-z0-9._+-]*) echo "ingot: bad category for $fetch_name" >&2; return 1 ;; esac
   fetch_page=$(make_tmp ingot-page) || return 1
-  if ! dl "$fetch_page" "$repo_url/iso/copper/pkg/$fetch_cat/$fetch_name"; then
+  dl_name="$fetch_name"
+  if ! fetch_verified_meta "$fetch_page" "$fetch_repo/iso/copper/pkg/$fetch_cat/$fetch_name"; then
+    dl_name=
     rm -f "$fetch_page"
     return 1
+  fi
+  dl_name=
+  _fm_pname=$(jget name "$fetch_page")
+  if [ -z "$_fm_pname" ] || [ "$_fm_pname" != "$fetch_name" ]; then
+    echo "ingot: $fetch_name metadata names a different package; refusing" >&2
+    rm -f "$fetch_page"; return 1
+  fi
+  _fm_pcat=$(jget category "$fetch_page")
+  if [ -z "$_fm_pcat" ] || [ "$_fm_pcat" != "$fetch_cat" ]; then
+    echo "ingot: $fetch_name metadata names a different category; refusing" >&2
+    rm -f "$fetch_page"; return 1
   fi
   printf '%s\n' "$fetch_page"
 }
@@ -456,127 +684,390 @@ validate_manifest() { # validate_manifest <record>
   done
 }
 
-# Commit the manifest under a short-lived lock. One install process must not
-# report success after another one renamed (or failed to rename) its manifest.
-commit_manifest() { # commit_manifest <temp> <name>
-  _cm_tmp=$1; _cm_name=$2; _cm_lock="$MAN/.lock"
-  _cm_tries=0
-  while ! mkdir "$_cm_lock" 2>/dev/null; do
-    _cm_tries=$((_cm_tries + 1))
-    if [ "$_cm_tries" -ge 100 ]; then
+# Manifest lock: held across copy, commit and prune so two installers cannot
+# interleave their tree changes or roll one another's record back.
+LOCK_HELD=0
+acquire_lock() {
+  [ "$LOCK_HELD" = 1 ] && return 0
+  _al_tries=0
+  while ! mkdir "$MAN/.lock" 2>/dev/null; do
+    _al_tries=$((_al_tries + 1))
+    if [ "$_al_tries" -ge 100 ]; then
       echo "ingot: another install holds the manifest lock; try again" >&2
-      rm -f "$_cm_tmp"
       return 1
     fi
     sleep 0.1
   done
-  if ! mv -f "$_cm_tmp" "$MAN/$_cm_name.installed"; then
-    echo "ingot: could not commit the package record for $_cm_name" >&2
-    rm -f "$_cm_tmp"
-    rmdir "$_cm_lock" 2>/dev/null || :
-    return 1
-  fi
-  rmdir "$_cm_lock" 2>/dev/null || :
+  LOCK_HELD=1
   return 0
 }
 
-# Payload paths are untrusted: absolute/'..'/control-char entries are rejected
-# before extraction. Mode bits like setuid/setgid/world-writable are not preserved;
-# the staged install normalizes modes before copying into the live tree.
-check_payload() { # check_payload <tarball> <name>
-  _cp_file=$1; _cp_name=$2
-  if ! tar -tzf "$_cp_file" >/dev/null 2>&1; then
+release_lock() {
+  if [ "${LOCK_HELD:-0}" = 1 ]; then
+    rmdir "$MAN/.lock" 2>/dev/null || :
+    LOCK_HELD=0
+  fi
+}
+
+# Commit the manifest under the lock. Callers that already hold the lock keep
+# it; otherwise it is acquired only around the rename.
+commit_manifest() { # commit_manifest <temp> <name>
+  _cm_tmp=$1; _cm_name=$2
+  _cm_own=0
+  if [ "$LOCK_HELD" != 1 ]; then
+    acquire_lock || { rm -f "$_cm_tmp"; return 1; }
+    _cm_own=1
+  fi
+  if ! mv -f "$_cm_tmp" "$MAN/$_cm_name.installed"; then
+    echo "ingot: could not commit the package record for $_cm_name" >&2
+    rm -f "$_cm_tmp"
+    [ "$_cm_own" = 1 ] && release_lock
+    return 1
+  fi
+  [ "$_cm_own" = 1 ] && release_lock
+  return 0
+}
+
+# Payload paths are untrusted. Validate every member before extraction:
+# relative regular/dir/symlink entries only (no hardlinks, devices, fifos),
+# no control chars, no '..', no duplicate or file/symlink ancestor conflicts,
+# and nothing inside ingot's own database. The normalized member list is
+# written to <normalized-list-out> for manifest and staging use.
+check_payload() { # check_payload <tarball> <name> <normalized-list-out>
+  _cp_file=$1; _cp_name=$2; _cp_out=$3
+  _cp_names=$(make_tmp ingot-names) || return 1
+  _cp_types=$(make_tmp ingot-types) || return 1
+  if ! tar -tzf "$_cp_file" > "$_cp_names" 2>/dev/null; then
     echo "ingot: $_cp_name payload is not a readable tar.gz" >&2
-    return 1
+    rm -f "$_cp_names" "$_cp_types"; return 1
   fi
-  if tar -tzf "$_cp_file" 2>/dev/null \
-       | grep -E '(^/|(^|/)\.\.(/|$))' -q; then
-    echo "ingot: $_cp_name payload contains an absolute or '..' path; refusing" >&2
-    return 1
+  if [ "$(awk 'END { print NR }' "$_cp_names")" -lt 1 ]; then
+    echo "ingot: $_cp_name payload is empty; refusing" >&2
+    rm -f "$_cp_names" "$_cp_types"; return 1
   fi
-  if tar -tzf "$_cp_file" 2>/dev/null | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  if LC_ALL=C grep -q '[[:cntrl:]]' "$_cp_names"; then
     echo "ingot: $_cp_name payload contains a control character in a path; refusing" >&2
-    return 1
+    rm -f "$_cp_names" "$_cp_types"; return 1
   fi
-  tar -tvzf "$_cp_file" 2>/dev/null | awk '
+  if ! tar -tvzf "$_cp_file" 2>/dev/null | awk '
     {
       m = $1
-      if (length(m) != 10) { bad = 1; exit }
+      if (length(m) != 10) exit 1
       t = substr(m, 1, 1)
-      if (t != "-" && t != "d" && t != "l" && t != "h") { bad = 1; exit }
-      # Unsafe mode bits (setuid/setgid/world-writable) are stripped during staged install;
-      # refuse only unknown file types. (Symlinks report 0777 in tar.)
-    }
-    END { exit(bad ? 1 : 0) }
-  ' || {
+      if (t != "-" && t != "d" && t != "l") exit 1
+      print t
+    }' > "$_cp_types"; then
     echo "ingot: $_cp_name payload has an unsupported file type; refusing" >&2
-    return 1
-  }
+    rm -f "$_cp_names" "$_cp_types"; return 1
+  fi
+  if [ "$(awk 'END { print NR }' "$_cp_names")" != "$(awk 'END { print NR }' "$_cp_types")" ]; then
+    echo "ingot: $_cp_name payload listing is inconsistent; refusing" >&2
+    rm -f "$_cp_names" "$_cp_types"; return 1
+  fi
+  : > "$_cp_out" || { rm -f "$_cp_names" "$_cp_types" "$_cp_out"; return 1; }
+  if ! awk -v out="$_cp_out" '
+    FILENAME == ARGV[1] { kind_line[++nt] = $0; next }
+    {
+      t = kind_line[FNR]
+      raw = $0
+      name = raw
+      if (substr(name, 1, 2) == "./") name = substr(name, 3)
+      if (t == "d") {
+        if (substr(name, length(name), 1) == "/") name = substr(name, 1, length(name) - 1)
+      } else {
+        if (substr(name, length(name), 1) == "/") { bad = 1; exit 1 }
+      }
+      if (name == "" || name == ".") {
+        if (t == "d" && (raw == "." || raw == "./")) next
+        bad = 1; exit 1
+      }
+      if (name ~ /^\// || name ~ /\/\// || name ~ /(^|\/)\.\.?(\/|$)/) { bad = 1; exit 1 }
+      if (name == "var/lib/ingot" || name ~ /^var\/lib\/ingot\//) { bad = 1; exit 1 }
+      if (seen[name]++) { bad = 1; exit 1 }
+      kind[name] = t
+      order[++n] = name
+    }
+    END {
+      if (bad) exit 1
+      for (i = 1; i <= n; i++) {
+        p = order[i]
+        m = split(p, parts, "/")
+        pref = ""
+        for (j = 1; j < m; j++) {
+          pref = (j == 1) ? parts[1] : pref "/" parts[j]
+          if ((pref in kind) && kind[pref] != "d") { bad = 1; exit 1 }
+        }
+        if (kind[p] == "d") print p "/" > out
+        else print p > out
+      }
+      close(out)
+      exit 0
+    }
+  ' "$_cp_types" "$_cp_names"; then
+    echo "ingot: $_cp_name payload has an unsafe or conflicting path; refusing" >&2
+    rm -f "$_cp_names" "$_cp_types" "$_cp_out"; return 1
+  fi
+  rm -f "$_cp_names" "$_cp_types"
   return 0
+}
+
+valid_symlink_target() { # valid_symlink_target <link-dir-relative> <target>
+  awk -v dir="$1" -v target="$2" '
+    BEGIN {
+      if (target == "" || substr(target, 1, 1) == "/") exit 1
+      if (target ~ /[\001-\037\177]/) exit 1
+      n = 0
+      if (dir != "") {
+        m = split(dir, a, "/")
+        for (i = 1; i <= m; i++) if (a[i] != "" && a[i] != ".") n++
+      }
+      m = split(target, b, "/")
+      for (i = 1; i <= m; i++) {
+        if (b[i] == "" || b[i] == ".") continue
+        if (b[i] == "..") { n--; if (n < 0) exit 1 }
+        else n++
+      }
+      exit 0
+    }'
 }
 
 TAR_SAFE_XOPTS=
 if tar --help 2>&1 | grep -q -- '--no-same-permissions'; then
   TAR_SAFE_XOPTS='--no-same-owner --no-same-permissions'
+else
+  # busybox tar uses -o for "do not restore user:group".
+  TAR_SAFE_XOPTS='-o'
 fi
 
-# Extract into a staging tree first: a failed unpack must not leave a partly
-# unpacked payload behind while claiming "the install was not changed".
-stage_and_copy() { # stage_and_copy <payload> <manifest-temp> <name>
-  _sc_payload=$1; _sc_mf=$2; _sc_name=$3
-  _sc_stage="$ROOT/.ingot-stage.$$"
-  rm -rf "$_sc_stage" 2>/dev/null || return 1
-  mkdir -p "$_sc_stage" || return 1
-  ( cd "$_sc_stage" && umask 022 && tar -xzf "$_sc_payload" $TAR_SAFE_XOPTS ) || {
-    echo "ingot: unpacking $_sc_name failed; the install was not changed" >&2
-    rm -rf "$_sc_stage"
+# Extract into a private staging tree under the target root, then prove the
+# extracted objects match the validated member list. Symlink targets must stay
+# inside the staging root; modes are normalized; root installs get root:root.
+# On success STAGE_DIR names the validated tree.
+stage_payload() { # stage_payload <payload> <normalized-list> <name>
+  _sp_payload=$1; _sp_list=$2; _sp_name=$3
+  STAGE_DIR=
+  _sp_root=${ROOT%/}
+  _sp_stage=
+  if command -v mktemp >/dev/null 2>&1; then
+    _sp_stage=$(mktemp -d "$_sp_root/.ingot-stage.XXXXXX" 2>/dev/null) || _sp_stage=
+  fi
+  if [ -z "$_sp_stage" ]; then
+    _sp_stage="$_sp_root/.ingot-stage.$$"
+    rm -rf "$_sp_stage" 2>/dev/null || return 1
+    mkdir -m 0700 "$_sp_stage" || return 1
+  fi
+  chmod 0700 "$_sp_stage" 2>/dev/null || :
+  if ! ( cd "$_sp_stage" && umask 022 && tar -xzf "$_sp_payload" $TAR_SAFE_XOPTS ); then
+    echo "ingot: unpacking $_sp_name failed; the install was not changed" >&2
+    rm -rf "$_sp_stage"
     return 1
-  }
+  fi
 
-  # Normalise modes from the verified payload: dirs 0755, executable files
-  # 0755, everything else 0644. Symlinks keep their target, never their mode.
-  while IFS= read -r _sc_line; do
-    _sc_line=${_sc_line%"$CR"}
-    [ -n "$_sc_line" ] || continue
-    valid_record_path "$_sc_line" || continue
-    case $_sc_line in
-      */) chmod 0755 "$_sc_stage/$_sc_line" 2>/dev/null || : ;;
-      *)  [ -L "$_sc_stage/$_sc_line" ] && continue
-          if [ -x "$_sc_stage/$_sc_line" ]; then
-            chmod 0755 "$_sc_stage/$_sc_line" 2>/dev/null || :
-          else
-            chmod 0644 "$_sc_stage/$_sc_line" 2>/dev/null || :
+  if find "$_sp_stage" ! -type f ! -type d ! -type l 2>/dev/null | grep -q .; then
+    echo "ingot: $_sp_name payload contains a special file; refusing" >&2
+    rm -rf "$_sp_stage"; return 1
+  fi
+
+  _sp_bad=0
+  while IFS= read -r _sp_line; do
+    _sp_line=${_sp_line%"$CR"}
+    [ -n "$_sp_line" ] || continue
+    valid_record_path "$_sp_line" || { _sp_bad=1; break; }
+    case $_sp_line in
+      */)
+        _sp_rel=${_sp_line%/}
+        if [ -L "$_sp_stage/$_sp_rel" ] || [ ! -d "$_sp_stage/$_sp_rel" ]; then
+          _sp_bad=1; break
+        fi
+        chmod 0755 "$_sp_stage/$_sp_rel" 2>/dev/null || :
+        ;;
+      *)
+        _sp_rel=$_sp_line
+        if [ -L "$_sp_stage/$_sp_rel" ]; then
+          _sp_target=$(readlink "$_sp_stage/$_sp_rel") || { _sp_bad=1; break; }
+          _sp_linkdir=${_sp_rel%/*}
+          [ "$_sp_linkdir" = "$_sp_rel" ] && _sp_linkdir=
+          valid_symlink_target "$_sp_linkdir" "$_sp_target" || { _sp_bad=1; break; }
+          if [ "$(id -u)" -eq 0 ]; then
+            chown -h root:root "$_sp_stage/$_sp_rel" 2>/dev/null || :
           fi
-          ;;
+        elif [ -f "$_sp_stage/$_sp_rel" ]; then
+          if [ -x "$_sp_stage/$_sp_rel" ]; then
+            chmod 0755 "$_sp_stage/$_sp_rel" 2>/dev/null || :
+          else
+            chmod 0644 "$_sp_stage/$_sp_rel" 2>/dev/null || :
+          fi
+          if [ "$(id -u)" -eq 0 ]; then
+            chown root:root "$_sp_stage/$_sp_rel" 2>/dev/null || :
+          fi
+        else
+          _sp_bad=1; break
+        fi
+        ;;
     esac
-  done < "$_sc_mf"
-
-  # A root install must not leave user-owned executables in /usr.
-  if [ "$(id -u)" -eq 0 ]; then
-    while IFS= read -r _sc_line; do
-      _sc_line=${_sc_line%"$CR"}
-      [ -n "$_sc_line" ] || continue
-      valid_record_path "$_sc_line" || continue
-      if [ -L "$_sc_stage/$_sc_line" ]; then
-        chown -h root:root "$_sc_stage/$_sc_line" 2>/dev/null || :
-      else
-        chown root:root "$_sc_stage/$_sc_line" 2>/dev/null || :
-      fi
-    done < "$_sc_mf"
-  fi
-
-  if ! cp -a "$_sc_stage/." "$ROOT/"; then
-    echo "ingot: could not install $_sc_name into $ROOT" >&2
-    rm -rf "$_sc_stage"
+  done < "$_sp_list"
+  if [ "$_sp_bad" = 1 ]; then
+    echo "ingot: $_sp_name payload failed staging checks; refusing" >&2
+    rm -rf "$_sp_stage"
     return 1
   fi
-  rm -rf "$_sc_stage"
+  STAGE_DIR=$_sp_stage
+  return 0
+}
+
+# Make sure every existing ancestor of <rel> under $ROOT is a real directory,
+# never a symlink or plain file, creating missing directories and recording
+# them so a failed transaction can remove them.
+ensure_dest_parents() { # ensure_dest_parents <rel>; needs TXN_DIR
+  _ep_rel=$1
+  _ep_dir=${_ep_rel%/*}
+  [ "$_ep_dir" = "$_ep_rel" ] && return 0
+  _ep_pref=
+  _ep_rest=$_ep_dir
+  while :; do
+    case "$_ep_rest" in
+      */*) _ep_part=${_ep_rest%%/*}; _ep_rest=${_ep_rest#*/} ;;
+      *)   _ep_part=$_ep_rest; _ep_rest= ;;
+    esac
+    if [ -z "$_ep_pref" ]; then _ep_pref=$_ep_part; else _ep_pref="$_ep_pref/$_ep_part"; fi
+    _ep_dst="$ROOT/$_ep_pref"
+    if [ -L "$_ep_dst" ]; then
+      echo "ingot: refusing to install through symlink $_ep_pref" >&2
+      return 1
+    elif [ -d "$_ep_dst" ]; then
+      :
+    elif [ -e "$_ep_dst" ]; then
+      echo "ingot: refusing to install through non-directory $_ep_pref" >&2
+      return 1
+    else
+      mkdir "$_ep_dst" || return 1
+      chmod 0755 "$_ep_dst" 2>/dev/null || :
+      printf '%s\n' "$_ep_pref" >> "$TXN_DIR/newdirs.paths"
+    fi
+    [ -n "$_ep_rest" ] || break
+  done
+  return 0
+}
+
+# Undo a partial transaction: drop copied files, restore displaced originals,
+# remove directories this transaction created. Backups live in TXN_DIR.
+rollback_txn() {
+  [ "${TXN_ACTIVE:-0}" = 1 ] || return 0
+  if [ -n "${TXN_DIR:-}" ] && [ -d "$TXN_DIR" ]; then
+    if [ -f "$TXN_DIR/copied.paths" ]; then
+      awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' "$TXN_DIR/copied.paths" \
+        | while IFS= read -r _rb_rel; do
+            [ -n "$_rb_rel" ] || continue
+            _rb_dst="$ROOT/$_rb_rel"
+            if [ -L "$_rb_dst" ] || [ -e "$_rb_dst" ]; then
+              [ -d "$_rb_dst" ] && [ ! -L "$_rb_dst" ] || rm -f "$_rb_dst"
+            fi
+          done
+    fi
+    if [ -f "$TXN_DIR/old.paths" ]; then
+      _rb_i=0
+      while IFS= read -r _rb_rel; do
+        _rb_i=$((_rb_i + 1))
+        [ -n "$_rb_rel" ] || continue
+        _rb_dst="$ROOT/$_rb_rel"
+        rm -f "$_rb_dst" 2>/dev/null || :
+        mv "$TXN_DIR/old.$_rb_i" "$_rb_dst" 2>/dev/null || :
+      done < "$TXN_DIR/old.paths"
+    fi
+    if [ -f "$TXN_DIR/newdirs.paths" ]; then
+      awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' "$TXN_DIR/newdirs.paths" \
+        | while IFS= read -r _rb_rel; do
+            [ -n "$_rb_rel" ] || continue
+            rmdir "$ROOT/$_rb_rel" 2>/dev/null || :
+          done
+    fi
+  fi
+  TXN_ACTIVE=0
+  return 0
+}
+
+install_cleanup() {
+  if [ "${TXN_ACTIVE:-0}" = 1 ]; then
+    echo "ingot: install interrupted; rolling back" >&2
+    rollback_txn
+  fi
+  if [ "${LOCK_HELD:-0}" = 1 ]; then release_lock; fi
+  [ -n "${TXN_DIR:-}" ] && rm -rf "$TXN_DIR"
+  [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
+  TXN_DIR=; STAGE_DIR=
+}
+
+# Copy the staged tree into $ROOT entry by entry. Existing destination files
+# and symlinks are moved into a backup directory before replacement; any error
+# rolls every replaced/created path back. The caller holds the manifest lock.
+txn_apply() { # txn_apply <name>
+  _ta_name=$1
+  _ta_seq=0
+  _ta_failed=0
+  # Directories first so parents exist and can be created safely.
+  while IFS= read -r _ta_line; do
+    _ta_line=${_ta_line%"$CR"}
+    case "$_ta_line" in
+      */) ;;
+      *) continue ;;
+    esac
+    _ta_rel=${_ta_line%/}
+    [ -n "$_ta_rel" ] || continue
+    ensure_dest_parents "$_ta_rel" || { _ta_failed=1; break; }
+    _ta_dst="$ROOT/$_ta_rel"
+    if [ -L "$_ta_dst" ]; then
+      echo "ingot: refusing to replace symlink directory $_ta_rel" >&2
+      _ta_failed=1; break
+    elif [ -d "$_ta_dst" ]; then
+      :
+    elif [ -e "$_ta_dst" ]; then
+      echo "ingot: refusing to replace non-directory $_ta_rel" >&2
+      _ta_failed=1; break
+    else
+      mkdir "$_ta_dst" || { _ta_failed=1; break; }
+      chmod 0755 "$_ta_dst" 2>/dev/null || :
+      printf '%s\n' "$_ta_rel" >> "$TXN_DIR/newdirs.paths"
+    fi
+  done < "$MANIFEST_LIST"
+  # Then regular files and symlinks.
+  if [ "$_ta_failed" = 0 ]; then
+    while IFS= read -r _ta_line; do
+      _ta_line=${_ta_line%"$CR"}
+      [ -n "$_ta_line" ] || continue
+      case "$_ta_line" in */) continue ;; esac
+      _ta_rel=$_ta_line
+      ensure_dest_parents "$_ta_rel" || { _ta_failed=1; break; }
+      _ta_dst="$ROOT/$_ta_rel"
+      if [ -d "$_ta_dst" ] && [ ! -L "$_ta_dst" ]; then
+        echo "ingot: refusing to replace directory $_ta_rel with a file" >&2
+        _ta_failed=1; break
+      fi
+      if [ -L "$_ta_dst" ] || [ -e "$_ta_dst" ]; then
+        _ta_seq=$((_ta_seq + 1))
+        if ! mv "$_ta_dst" "$TXN_DIR/old.$_ta_seq"; then
+          echo "ingot: could not back up $_ta_rel" >&2
+          _ta_failed=1; break
+        fi
+        printf '%s\n' "$_ta_rel" >> "$TXN_DIR/old.paths"
+      fi
+      if ! cp -a "$STAGE_DIR/$_ta_rel" "$_ta_dst"; then
+        echo "ingot: could not install $_ta_rel into $ROOT" >&2
+        _ta_failed=1; break
+      fi
+      printf '%s\n' "$_ta_rel" >> "$TXN_DIR/copied.paths"
+    done < "$MANIFEST_LIST"
+  fi
+  if [ "$_ta_failed" = 1 ]; then
+    echo "ingot: could not install $_ta_name into $ROOT; rolling back" >&2
+    rollback_txn
+    return 1
+  fi
   return 0
 }
 
 # ---- commands -------------------------------------------------------------
 
-cmd_install() { # cmd_install <name> [force] — force installs over an existing tree
+cmd_install() { # cmd_install <name> [force] - force installs over an existing tree
   name=$1
   force=${2:-}
   valid_name "$name" || { echo "ingot: invalid package name '$name'" >&2; return 1; }
@@ -587,12 +1078,23 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
   fi
   mkdir -p "$MAN"
 
+  STAGE_DIR=; TXN_DIR=; TXN_ACTIVE=0; MANIFEST_LIST=
+  trap 'install_cleanup' EXIT
+  trap 'install_cleanup; exit 1' HUP INT TERM
+
+  _ci_depth=${INGOT_INSTALL_DEPTH:-0}
+  if ! is_uint "$_ci_depth" || [ "$_ci_depth" -ge "$MAX_DEP_DEPTH" ]; then
+    echo "ingot: dependency nesting too deep for $name; refusing" >&2
+    return 1
+  fi
+
   meta=$(fetch_meta "$name") || return 1
 # $meta is a private temp file; every exit path below removes it.
 
   url=$(jget url "$meta")
-  if [ -z "$url" ] || printf '%s' "$url" | grep -q '[[:space:]]'; then
-    echo "ingot: $name metadata has no usable 'url'" >&2; rm -f "$meta"; return 1
+  if [ -z "$url" ] || ! valid_url "$url"; then
+    echo "ingot: $name metadata has no usable https 'url'; refusing" >&2
+    rm -f "$meta"; return 1
   fi
   want=$(jget sha256 "$meta")
   if ! printf '%s' "$want" | grep -E -q '^[0-9a-fA-F]{64}$'; then
@@ -600,8 +1102,14 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     rm -f "$meta"; return 1
   fi
   version=$(jget version "$meta")
-  if [ -z "$version" ] || printf '%s' "$version" | grep -q '[[:space:]|]'; then
+  if [ -z "$version" ] || [ "${#version}" -gt 128 ] \
+     || printf '%s' "$version" | LC_ALL=C grep -q '[[:space:][:cntrl:]|]'; then
     echo "ingot: $name metadata has an invalid version" >&2; rm -f "$meta"; return 1
+  fi
+  size=$(jget size "$meta")
+  if ! is_uint "$size" || [ "$size" -lt 1 ] || [ "$size" -gt "$MAX_PAYLOAD_BYTES" ]; then
+    echo "ingot: $name metadata has an invalid size; refusing" >&2
+    rm -f "$meta"; return 1
   fi
 
 # Dependencies first, depth-first; the subshell is load-bearing because POSIX sh
@@ -612,17 +1120,24 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     for dep in $deps; do
       [ -n "$dep" ] || continue
       valid_name "$dep" || { echo "ingot: $name has an invalid dependency '$dep'" >&2; rm -f "$meta"; return 1; }
-# A dependency is never forced; the installed guard must still stop recursion.
-      ( force=; cmd_install "$dep" ) || { rm -f "$meta"; return 1; }
+# A dependency is never forced; the installed guard must still stop recursion,
+# and INGOT_INSTALL_DEPTH caps dependency cycles that never reach a leaf.
+      ( force=; INGOT_INSTALL_DEPTH=$(( _ci_depth + 1 )); export INGOT_INSTALL_DEPTH; cmd_install "$dep" ) \
+        || { rm -f "$meta"; return 1; }
     done
   fi
 
 # Fetch from the REAL url in the JSON; size draws a bar, sha256 is checked at
 # each source so a mirror serving an error page falls through to the next one.
   payload=$(make_tmp ingot-payload) || { rm -f "$meta"; return 1; }
-  size=$(jget size "$meta")
   echo "ingot: installing $name $version" >&2
   if ! dl "$payload" "$url" "$size" "$want"; then
+    rm -f "$meta" "$payload"; return 1
+  fi
+
+  _ci_actual=$(file_size "$payload")
+  if ! is_uint "$_ci_actual" || [ "$_ci_actual" -ne "$size" ]; then
+    echo "ingot: $name payload size does not match metadata; refusing" >&2
     rm -f "$meta" "$payload"; return 1
   fi
 
@@ -638,15 +1153,23 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
   fi
   [ -t 2 ] && echo "ingot: checksum ok" >&2
 
-  check_payload "$payload" "$name" || { rm -f "$meta" "$payload"; return 1; }
+  _ci_list=$(make_tmp "ingot-$name-list") || { rm -f "$meta" "$payload"; return 1; }
+  if ! check_payload "$payload" "$name" "$_ci_list"; then
+    rm -f "$meta" "$payload" "$_ci_list"
+    return 1
+  fi
 
 # Manifest first, via mktemp + locked rename: interrupted installs must not
 # claim success, and two concurrent installs cannot clobber one another.
-  mf_tmp=$(make_tmp "ingot-$name-manifest") || { rm -f "$meta" "$payload"; return 1; }
-  {
+  mf_tmp=$(make_tmp "ingot-$name-manifest") || { rm -f "$meta" "$payload" "$_ci_list"; return 1; }
+  if ! {
     printf '%s|%s|%s|%s\n' "$name" "$version" "$url" "$want"
-    tar -tzf "$payload" 2>/dev/null | sed 's|^\./||' | tr -d '\r'
-  } > "$mf_tmp"
+    cat "$_ci_list"
+  } > "$mf_tmp"; then
+    echo "ingot: could not write the package record for $name" >&2
+    rm -f "$meta" "$payload" "$_ci_list" "$mf_tmp"
+    return 1
+  fi
 
 # Keep the old list to prune files the new payload omits.
   oldmf=
@@ -657,18 +1180,51 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     fi
   fi
 
-# Every fallible step ran before this line, so a failed transfer cannot turn an
-# update into an uninstall. Files land from a staged tree, not directly in /.
-  if ! stage_and_copy "$payload" "$mf_tmp" "$name"; then
-    rm -f "$meta" "$payload" "$mf_tmp" "$oldmf"
+  if ! stage_payload "$payload" "$_ci_list" "$name"; then
+    rm -f "$meta" "$payload" "$mf_tmp" "$oldmf" "$_ci_list"
+    return 1
+  fi
+  rm -f "$payload" "$meta"
+  payload=; meta=
+
+# Hold the lock across copy, manifest rename and prune; a failure restores the
+# pre-install tree from the transaction backup before the lock is released.
+  if ! acquire_lock; then
+    rm -f "$mf_tmp" "$oldmf" "$_ci_list"
+    rm -rf "$STAGE_DIR"; STAGE_DIR=
+    return 1
+  fi
+  TXN_DIR="$MAN/.txn.$$"
+  rm -rf "$TXN_DIR" 2>/dev/null || :
+  if ! mkdir -m 0700 "$TXN_DIR" \
+     || ! : > "$TXN_DIR/copied.paths" \
+     || ! : > "$TXN_DIR/old.paths" \
+     || ! : > "$TXN_DIR/newdirs.paths"; then
+    echo "ingot: could not create the transaction workspace" >&2
+    release_lock
+    rm -f "$mf_tmp" "$oldmf" "$_ci_list"
+    rm -rf "$STAGE_DIR" "$TXN_DIR"; STAGE_DIR=; TXN_DIR=
+    return 1
+  fi
+  TXN_ACTIVE=1
+  MANIFEST_LIST=$_ci_list
+
+  if ! txn_apply "$name"; then
+    release_lock
+    rm -rf "$STAGE_DIR" "$TXN_DIR"; STAGE_DIR=; TXN_DIR=; MANIFEST_LIST=
+    rm -f "$mf_tmp" "$oldmf" "$_ci_list"
     return 1
   fi
 
   if ! commit_manifest "$mf_tmp" "$name"; then
-# The payload may already be on disk, but the old record is still authoritative.
-    rm -f "$meta" "$payload" "$oldmf"
+# The package record was not replaced, so restore every path txn_apply moved.
+    rollback_txn
+    release_lock
+    rm -rf "$STAGE_DIR" "$TXN_DIR"; STAGE_DIR=; TXN_DIR=; MANIFEST_LIST=
+    rm -f "$mf_tmp" "$oldmf" "$_ci_list"
     return 1
   fi
+  TXN_ACTIVE=0
 
 # Prune paths the old version shipped but the new one does not; never delete a
 # path another installed record (or the base image) still claims. Directories
@@ -686,7 +1242,10 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     rm -f "$oldmf"
   fi
 
-  rm -f "$meta" "$payload"
+  release_lock
+  rm -rf "$TXN_DIR" "$STAGE_DIR"
+  TXN_DIR=; STAGE_DIR=; MANIFEST_LIST=
+  rm -f "$_ci_list"
   echo "ingot: installed $name"
 
   fastfetch_branding "$name"
@@ -788,9 +1347,13 @@ cmd_search() { # cmd_search <term> — names+groups matching, straight from inde
 # Match names literally with -F -e: a '-' or '[' term is not a grep option or
 # regex, and the temp path cannot be steered by a '/'.
   tmp=$(make_tmp ingot-search) || return 1
-  if ! dl "$tmp" "$repo_url/iso/copper/pkg/index.json"; then
+  _search_repo=$(repo_base) || { rm -f "$tmp"; return 1; }
+  dl_name=index
+  if ! fetch_verified_meta "$tmp" "$_search_repo/iso/copper/pkg/index.json"; then
+    dl_name=
     rm -f "$tmp"; return 1
   fi
+  dl_name=
   grep -iF -e "$term" < "$tmp" | sed 's/[{}",:]//g' || true
   rm -f "$tmp"
 }
