@@ -51,6 +51,11 @@ cp -a /etc/. "$ROOT/etc/" 2>/dev/null
 printf 'root:x:0:0:root:/root:/bin/sh\n'   > "$ROOT/etc/passwd"
 printf 'root:x:0:\n'                         > "$ROOT/etc/group"
 printf 'root:!:19000:0:99999:7:::\n'         > "$ROOT/etc/shadow"
+# Baseline account state: the wizard refuses to reuse an existing account, so
+# every run starts from a clean database like a fresh live boot.
+cp "$ROOT/etc/passwd" "$ROOT/passwd.base"
+cp "$ROOT/etc/group"  "$ROOT/group.base"
+cp "$ROOT/etc/shadow" "$ROOT/shadow.base"
 
 # media=/dev/sdz1 means sdz is the boot medium and is never a candidate;
 # upper=ram means no writable layer is attached yet.
@@ -107,6 +112,10 @@ cp "$DRIVER" "$ROOT/driver.py"
 #   exit status in $rc. The extra steps are passed through to the driver.
 run_wizard() {
     : > "$ROOT/calls/mkfs"
+    cp "$ROOT/passwd.base" "$ROOT/etc/passwd"
+    cp "$ROOT/group.base"  "$ROOT/etc/group"
+    cp "$ROOT/shadow.base" "$ROOT/etc/shadow"
+    rm -rf "$ROOT/home"/* "$ROOT/etc/copper-firstboot.done"
     out=$(unshare --mount --uts --propagation private /bin/sh -c "
         mount --bind '$ROOT/var'  /var  || exit 1
         mount --bind '$ROOT/sys'  /sys  || exit 1
