@@ -434,6 +434,88 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/account.sh: the wizard writes parseable account files ---"
+if [ "$ROOT" -ne 1 ]; then
+    record account.sh skipped "needs root for the mount namespace"
+elif out=$(bash tests/account.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^ok' || true)
+    record account.sh ok "$n checks"
+else
+    record account.sh bad "an account-file check failed"
+    printf '%s\n' "$out" | tail -30 | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/firstboot-account.sh: wizard account helpers and admin answer ---"
+if [ "$ROOT" -ne 1 ]; then
+    record firstboot-account.sh skipped "needs root for the mount namespace"
+elif out=$(bash tests/firstboot-account.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record firstboot-account.sh ok "$n checks"
+else
+    record firstboot-account.sh bad "a firstboot account check failed"
+    printf '%s\n' "$out" | tail -40 | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/ingot-hardening-gate.sh: signed metadata and transactional installs ---"
+if out=$(bash tests/ingot-hardening-gate.sh 2>&1); then
+    record ingot-hardening-gate.sh ok "all ingot hardening checks passed"
+else
+    record ingot-hardening-gate.sh bad "an ingot hardening check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL|summary' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/rootfs-privilege-gate.sh: setuid/capability allowlist and fingerprint ---"
+if [ "$ROOT" -ne 1 ]; then
+    record rootfs-privilege-gate.sh skipped "needs root for the synthetic rootfs"
+elif out=$(bash tests/rootfs-privilege-gate.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record rootfs-privilege-gate.sh ok "$n checks"
+else
+    record rootfs-privilege-gate.sh bad "a rootfs privilege check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/unit-hardening-gate.sh: units, nftables, sysctl, kernel flags ---"
+if out=$(bash tests/unit-hardening-gate.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record unit-hardening-gate.sh ok "$n checks"
+else
+    record unit-hardening-gate.sh bad "a unit/firewall/sysctl hardening check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/live-init-gate.sh: persistence argument and filesystem validation ---"
+if out=$(bash tests/live-init-gate.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record live-init-gate.sh ok "$n checks"
+else
+    record live-init-gate.sh bad "a live-init persistence check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/workflow-gate.sh: CI permissions, pins, cache and artifact flags ---"
+if out=$(bash tests/workflow-gate.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record workflow-gate.sh ok "$n checks"
+else
+    record workflow-gate.sh bad "a workflow hardening check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "=== summary ==="
 echo "  passed    $pass"
 echo "  skipped   $skip"
