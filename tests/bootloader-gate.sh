@@ -7,7 +7,7 @@
 # provider that renders those arguments and packages the media. This gate
 # proves both halves:
 #
-#   1. the shared entry list is well formed and the two init paths are distinct;
+#   1. the shared entry list is well formed and selects the sole systemd init;
 #   2. the shipped GRUB provider actually renders that list into a menu;
 #   3. build.sh selects a provider by name, validates its hooks, and lets the
 #      provider do the packaging;
@@ -45,20 +45,10 @@ if grep -q '^default|' "$ENTRIES"; then
 else
     bad "there is a default entry"
 fi
-if grep -q '^systemd|.*copper\.init=systemd' "$ENTRIES"; then
-    ok "the systemd entry selects systemd"
+if grep -q 'copper\.init=' "$ENTRIES"; then
+    bad "boot entries contain an alternate-init switch"
 else
-    bad "the systemd entry selects systemd"
-fi
-if grep '^default|' "$ENTRIES" | grep -q 'copper\.init='; then
-    bad "the default entry leaves init to /etc/copper-init"
-else
-    ok "the default entry leaves init to /etc/copper-init"
-fi
-if grep '^copper-init|' "$ENTRIES" | grep -q 'copper\.init=busybox'; then
-    ok "the copper-init entry selects the fallback"
-else
-    bad "the copper-init entry selects the fallback"
+    ok "all boot entries use the sole systemd init"
 fi
 for sw in splash plymouth.ignore-udev plymouth.ignore-serial-consoles \
           quiet loglevel=3 systemd.show_status=1 console=ttyS0,115200 \
@@ -92,9 +82,7 @@ else
     bad "the provider wrote boot/grub/grub.cfg"
 fi
 if [ -f "$MENU" ]; then
-    for title in "Copper Linux" "Copper Linux (systemd init)" \
-                 "Copper Linux (copper-init, fallback)" \
-                 "Copper Linux (verbose)" "Copper Linux (debug)" \
+    for title in "Copper Linux" "Copper Linux (verbose)" "Copper Linux (debug)" \
                  "Copper Linux (initramfs shell)"; do
         if grep -qF "menuentry \"$title\"" "$MENU"; then
             ok "the menu carries '$title'"
@@ -102,10 +90,10 @@ if [ -f "$MENU" ]; then
             bad "the menu carries '$title'"
         fi
     done
-    if grep -q 'linux /boot/vmlinuz .*copper.init=systemd' "$MENU"; then
-        ok "the menu's systemd entry passes the switch"
+    if grep -q 'linux /boot/vmlinuz .*systemd.show_status=1' "$MENU"; then
+        ok "the default menu entry displays systemd service status"
     else
-        bad "the menu's systemd entry passes the switch"
+        bad "the default menu entry displays systemd service status"
     fi
     if grep -q 'search --set=root --file /boot/grub/grub.cfg' "$MENU"; then
         ok "the menu finds its own medium"

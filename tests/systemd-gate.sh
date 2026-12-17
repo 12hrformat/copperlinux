@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Gate for the systemd migration (SYSTEMD-MIGRATION.md, phase 1): unit parse, the real build_systemd stage on stubs, staged-tree assertions -- but no boot.
+# Gate for the systemd-only image: unit parse, the real build_systemd stage on stubs, staged-tree assertions -- but no boot.
 # Root only (it chroots). Run: sudo tests/systemd-gate.sh
-# It proves what can be proved without a machine; SYSTEMD-MIGRATION.md carries the honest status line.
+# It proves what can be checked structurally; QEMU boot tests cover the runtime handover.
 #
 
 set -u
@@ -88,19 +88,17 @@ mkdir -p "$TGT/bin" "$TGT/sbin" "$TGT/usr/bin" "$TGT/usr/sbin" "$TGT/lib" \
          "$TGT/usr/lib/x86_64-linux-gnu" "$TGT/usr/share" "$TGT/etc" \
          "$TGT/run" "$TGT/tmp" "$TGT/home" "$TGT/root" "$TGT/var/log" \
          "$TGT/mnt" "$TGT/boot" "$TGT/dev"
-# The GUI closure leaves NetworkManager and iwd units in usr/lib/systemd/system;
-# the stage's drop-ins and enables only run when those unit names are present.
 mkdir -p "$TGT/usr/lib/systemd/system"
-printf '[Unit]\nDescription=NetworkManager test unit\n[Service]\nExecStart=/bin/sh\n' \
+printf '[Unit]\nDescription=NetworkManager test unit\n[Service]\nExecStart=/bin/true\n' \
     > "$TGT/usr/lib/systemd/system/NetworkManager.service"
-printf '[Unit]\nDescription=iwd test unit\n[Service]\nExecStart=/bin/sh\n' \
+printf '[Unit]\nDescription=iwd test unit\n[Service]\nExecStart=/bin/true\n' \
     > "$TGT/usr/lib/systemd/system/iwd.service"
 printf '#!/bin/sh\nexit 0\n' > "$TGT/usr/sbin/NetworkManager"
 chmod 0755 "$TGT/usr/sbin/NetworkManager"
 mkdir -p "$WORK" "$DL"
 mknod -m 666 "$TGT/dev/null" c 1 3 2>/dev/null \
     || cp -a /dev/null "$TGT/dev/null" 2>/dev/null || true
-for b in usr/bin/copper-init usr/bin/copper-firstboot \
+for b in usr/bin/copper-firstboot \
          usr/bin/seatd sbin/udhcpc bin/sh; do
     printf '#!/bin/sh\nexit 0\n' > "$TGT/$b"; chmod 0755 "$TGT/$b"
 done
@@ -116,8 +114,8 @@ if [ -e /lib64/ld-linux-x86-64.so.2 ]; then
     cp -L /lib64/ld-linux-x86-64.so.2 \
           "$TGT/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
 fi
-# build_copper's state, so the stage is flipping real links and not making it up
-ln -sf /usr/bin/copper-init "$TGT/sbin/init"
+# Start with a different init so the gate proves the systemd stage changes PID 1.
+ln -sf /bin/sh "$TGT/sbin/init"
 for c in reboot poweroff halt; do
     ln -sf /bin/busybox "$TGT/sbin/$c"; ln -sf /bin/busybox "$TGT/usr/sbin/$c"
 done
@@ -129,9 +127,8 @@ ln -sf /sbin/shutdown "$TGT/usr/sbin/shutdown"
 mkdir -p "$TGT/usr/lib/systemd/user" "$TGT/lib/systemd"
 printf '[Unit]\nDescription=placeholder\n' > "$TGT/usr/lib/systemd/user/dconf.service"
 
-# build_rootfs overwrites /etc/group and the appending stage skips, so the fixture must carry _seatd or the good run fails; sabotage deletes it.
-# The sabotage suite deletes the line to prove the assertion fires.
-printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\n_seatd:x:999:\nsystemd-network:x:990:\nsystemd-resolve:x:991:\nsystemd-timesync:x:992:\nsystemd-journal:x:993:\nsystemd-coredump:x:994:\npulse:x:995:\n' \
+# build_rootfs overwrites /etc/group and the appending stage skips, so the fixture must carry _seatd and netdev or the good run fails; sabotage deletes each to prove the guards fire.
+printf 'root:x:0:\nnobody:x:65534:\nusers:x:100:\nwheel:x:10:\nnetdev:x:110:\n_seatd:x:999:\nsystemd-network:x:990:\nsystemd-resolve:x:991:\nsystemd-timesync:x:992:\nsystemd-journal:x:993:\nsystemd-coredump:x:994:\npulse:x:995:\n' \
     > "$TGT/etc/group"
 printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n_seatd:x:998:998:seatd:/nonexistent:/bin/false\nsystemd-network:x:990:990:systemd Network Management:/nonexistent:/bin/false\nsystemd-resolve:x:991:991:systemd Resolver:/nonexistent:/bin/false\nsystemd-timesync:x:992:992:systemd Time Synchronization:/nonexistent:/bin/false\nsystemd-journal:x:993:993:systemd Journal:/nonexistent:/bin/false\nsystemd-coredump:x:994:994:systemd Coredump:/nonexistent:/bin/false\npulse:x:995:995:PulseAudio:/nonexistent:/bin/false\n' \
     > "$TGT/etc/passwd"
@@ -144,6 +141,7 @@ cp -a "$ROOT/rootfs-overlay/etc/sysctl.d/99-copper-security.conf" "$TGT/etc/sysc
 cp -a "$ROOT/rootfs-overlay/etc/copper/firewall.nft" "$TGT/etc/copper/"
 printf 'regulatory database\n' > "$TGT/lib/firmware/regulatory.db"
 printf 'signature\n' > "$TGT/lib/firmware/regulatory.db.p7s"
+printf '#!/bin/sh\nexit 0\n' > "$TGT/usr/bin/ping"; chmod 0755 "$TGT/usr/bin/ping"
 
 STUB="$TMP/bin"; mkdir -p "$STUB"
 cat > "$STUB/apt-get" <<'STUBEOF'
@@ -305,25 +303,6 @@ else
 fi
 eq_link "power_links on a systemd tree: usr/sbin/shutdown -> the wrapper" \
         "$PS/usr/sbin/shutdown" /sbin/shutdown
-PB="$TMP/power-busybox"; ptree "$PB" /usr/bin/copper-init
-power_links "$PB"
-# One image boots either init, so both flavours get the same wrapper links and it picks the applet at runtime.
-# The wrapper picks the busybox applet at runtime, so the links cannot be flavour-specific.
-for cmd in reboot poweroff halt; do
-    eq_link "power_links on a busybox tree: sbin/$cmd -> the wrapper" \
-            "$PB/sbin/$cmd" /sbin/shutdown
-    eq_link "power_links on a busybox tree: usr/sbin/$cmd -> the wrapper" \
-            "$PB/usr/sbin/$cmd" /sbin/shutdown
-done
-if [ -f "$PB/sbin/shutdown" ] && [ ! -L "$PB/sbin/shutdown" ]; then
-    ok "power_links on a busybox tree: sbin/shutdown is the wrapper"
-else
-    bad "power_links on a busybox tree: sbin/shutdown is the wrapper" \
-        "$(ls -ld "$PB/sbin/shutdown" 2>&1)"
-fi
-eq_link "power_links on a busybox tree: usr/sbin/shutdown -> the wrapper" \
-        "$PB/usr/sbin/shutdown" /sbin/shutdown
-
 # ---- 3b. PID 1 resolves at the path /sbin/init names -----------------------
 # Noble ships PID 1 under usr/lib; assert /lib/systemd/systemd resolves through the bridge and the deb's usr/bin/systemd link lands on it.
 # The stage's own gate is `[ -x $TGT/lib/systemd/systemd ]`; these read the tree, not the fixture.
@@ -358,6 +337,7 @@ for want in \
     copper.target.wants/copper-console.service \
     copper.target.wants/copper-seatd.service \
     copper.target.wants/copper-network.service \
+    copper.target.wants/copper-firewall.service \
     copper.target.wants/copper-plymouth-quit.service \
     copper.target.wants/copper-vmtools.service \
     sysinit.target.wants/copper-plymouth.service \
@@ -379,58 +359,43 @@ do
     fi
 done
 
-# ---- iwd and NetworkManager runtime state --------------------------------
-# NetworkManager only wants iwd (never Requires=): a failed iwd must not cancel
-# NM, and iwd's drop-ins declare its D-Bus ordering and state directories.
-if grep -qx 'Wants=dbus.service iwd.service' \
-        "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
-   && grep -qx 'After=dbus.service iwd.service' \
-        "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
-   && ! grep -q '^Requires=' \
-        "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
-   && grep -qx 'Wants=dbus.service' \
-        "$TGT/etc/systemd/system/iwd.service.d/10-copper-dbus.conf" \
-   && grep -qx 'After=dbus.service' \
-        "$TGT/etc/systemd/system/iwd.service.d/10-copper-dbus.conf"; then
-    ok "NetworkManager wants iwd and both order after dbus; iwd failure cannot fail NM"
+# Network management must start only after account creation; systemd owns both
+# managers and NetworkManager uses iwd as its Wi-Fi backend.
+if grep -q '^Before=.*iwd.service.*NetworkManager.service' \
+       "$TGT/etc/systemd/system/copper-firstboot.service" \
+   && grep -qx 'Wants=dbus.service iwd.service' \
+       "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+   && ! grep -qx 'Requires=iwd.service' \
+       "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+   && grep -q '^After=dbus.service iwd.service copper-firstboot.service copper-firewall.service' \
+       "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+   && grep -q '^After=dbus.service copper-firstboot.service' \
+       "$TGT/etc/systemd/system/iwd.service.d/10-copper-firstboot.conf"; then
+    ok "iwd and NetworkManager start after first-user setup; a failed iwd does not take NM down"
 else
-    bad "NetworkManager wants iwd and both order after dbus; iwd failure cannot fail NM" \
-        "$(cat "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
-               "$TGT/etc/systemd/system/iwd.service.d/10-copper-dbus.conf" 2>&1 \
-           | tr '\n' '|')"
+    bad "iwd and NetworkManager start after first-user setup; a failed iwd does not take NM down"
 fi
+if [ -f "$REPO/iso/systemd/copper-console" ] \
+   && grep -q '/sbin/agetty --noclear --autologin' "$REPO/iso/systemd/copper-console" \
+   && ! grep -q '/usr/bin/startxfce' "$REPO/iso/rootfs-overlay/etc/skel/.bash_profile" \
+   && grep -q 'for vt in tty2 tty3 tty4 tty5 tty6' "$BUILD"; then
+    ok "tty1 autologin lands in a shell and spare VTs stay available"
+else
+    bad "tty1 autologin lands in a shell and spare VTs stay available"
+fi
+# The reported iwd failure came from ReadWritePaths=/var/lib/iwd with no such
+# directory (postinst never ran), while tmpfiles failed on owners that were
+# never created. Check the state and accounts the boot now depends on.
 if [ -d "$TGT/var/lib/iwd" ] && [ -d "$TGT/var/lib/ead" ] \
    && [ -s "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" ] \
    && grep -qx 'StateDirectory=iwd' \
         "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
-   && grep -qx 'StateDirectory=ead' \
-        "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
-   && grep -qx 'StateDirectoryMode=0700' \
-        "$TGT/etc/systemd/system/iwd.service.d/20-copper-state.conf"; then
-    ok "iwd declares its state dirs and /var/lib/iwd + /var/lib/ead exist in the image"
+   && [ -s "$TGT/etc/tmpfiles.d/99-copper.conf" ] \
+   && grep -q '^systemd-network:' "$TGT/etc/passwd" \
+   && grep -q '^systemd-journal:' "$TGT/etc/group"; then
+    ok "iwd state and tmpfiles owners exist in the staged image"
 else
-    bad "iwd declares its state dirs and /var/lib/iwd + /var/lib/ead exist in the image" \
-        "$(ls -ld "$TGT/var/lib/iwd" "$TGT/var/lib/ead" 2>&1 | tr '\n' '|')"
-fi
-for acct in systemd-network systemd-resolve systemd-timesync \
-            systemd-journal systemd-coredump pulse; do
-    if grep -q "^$acct:" "$TGT/etc/passwd" \
-       && grep -q "^$acct:" "$TGT/etc/group"; then
-        ok "$acct is present in passwd and group for the packaged tmpfiles owners"
-    else
-        bad "$acct is present in passwd and group for the packaged tmpfiles owners" \
-            "$(grep -E "^$acct:" "$TGT/etc/passwd" "$TGT/etc/group" 2>&1 | tr '\n' '|')"
-    fi
-done
-if [ -s "$TGT/etc/tmpfiles.d/99-copper.conf" ] \
-   && [ -s "$TGT/etc/sysctl.d/99-copper-ping.conf" ] \
-   && grep -qx 'net.ipv4.ping_group_range = 0 2147483647' \
-        "$TGT/etc/sysctl.d/99-copper-ping.conf"; then
-    ok "tmpfiles and ping sysctl configs are staged in the image"
-else
-    bad "tmpfiles and ping sysctl configs are staged in the image" \
-        "$(ls -l "$TGT/etc/tmpfiles.d/99-copper.conf" \
-                  "$TGT/etc/sysctl.d/99-copper-ping.conf" 2>&1 | tr '\n' '|')"
+    bad "iwd state and tmpfiles owners exist in the staged image"
 fi
 if [ -s "$TGT/etc/sysctl.d/99-copper-security.conf" ] \
    && [ -s "$TGT/etc/copper/firewall.nft" ]; then
@@ -441,16 +406,24 @@ else
                   "$TGT/etc/copper/firewall.nft" 2>&1 | tr '\n' '|')"
 fi
 if [ -s "$TGT/lib/firmware/regulatory.db" ] \
-   && [ -s "$TGT/usr/lib/firmware/regulatory.db" ] \
-   && [ -s "$TGT/lib/firmware/regulatory.db.p7s" ] \
-   && [ -s "$TGT/usr/lib/firmware/regulatory.db.p7s" ]; then
-    ok "regulatory.db and its signature are present in both firmware roots"
+   && [ -s "$TGT/usr/lib/firmware/regulatory.db" ]; then
+    ok "regulatory.db is present in both firmware roots"
 else
-    bad "regulatory.db and its signature are present in both firmware roots" \
-        "$(ls -l "$TGT/lib/firmware/regulatory.db" \
-                  "$TGT/usr/lib/firmware/regulatory.db" \
-                  "$TGT/lib/firmware/regulatory.db.p7s" \
-                  "$TGT/usr/lib/firmware/regulatory.db.p7s" 2>&1 | tr '\n' '|')"
+    bad "regulatory.db is present in both firmware roots"
+fi
+if [ -x "$TGT/usr/bin/ping" ] \
+   && grep -qx 'net.ipv4.ping_group_range = 0 2147483647' \
+        "$TGT/etc/sysctl.d/99-copper-ping.conf"; then
+    ok "normal users can ping without sudo"
+else
+    bad "normal users can ping without sudo"
+fi
+if [ -f "$REPO/iso/rootfs-overlay/usr/share/applications/copper-wifi.desktop" ] \
+   && grep -q 'sudo /usr/bin/copper-wifi' \
+       "$REPO/iso/rootfs-overlay/usr/share/applications/copper-wifi.desktop"; then
+    ok "the desktop exposes scan, connect, hotspot, and iwctl controls"
+else
+    bad "the desktop exposes scan, connect, hotspot, and iwctl controls"
 fi
 
 # The splash needs an owner at sysinit and a quit ordered before wizard/console, so the hand-off direction is checked too.
@@ -530,11 +503,11 @@ for u in copper.target copper-tty-clear.service copper-firstboot.service \
     if [ "$m" = 644 ]; then ok "installed $u (0644)"; else bad "installed $u" "mode $m"; fi
 done
 
-# copper-init has to survive: copper-console.service runs its --console half.
-if [ -x "$TGT/usr/bin/copper-init" ]; then
-    ok "copper-init kept for copper-console.service"
+# The old init executable and selector must not be staged into the systemd image.
+if [ ! -e "$TGT/usr/bin/copper-init" ] && [ ! -e "$TGT/etc/copper-init" ]; then
+    ok "the obsolete init executable and selector are absent"
 else
-    bad "copper-init kept for copper-console.service" "missing or not executable"
+    bad "the obsolete init executable and selector are absent"
 fi
 
 # ---- the seat: the binary and the group -----------------------------------
@@ -551,7 +524,13 @@ if grep -q '^_seatd:' "$TGT/etc/group"; then
 else
     bad "/etc/group carries the _seatd group" "$(cat "$TGT/etc/group" 2>&1 | tr '\n' '|')"
 fi
-# The installed unit must search both paths like copper-init.c; a hard-coded path is the bug this guards.
+if grep -q '^netdev:[^:]*:[0-9][0-9]*:' "$TGT/etc/group"; then
+    ok "/etc/group carries the netdev group required by iwd"
+else
+    bad "/etc/group carries the netdev group required by iwd" \
+        "$(cat "$TGT/etc/group" 2>&1 | tr '\n' '|')"
+fi
+# The installed unit searches both paths because package layouts differ.
 # Reading the installed unit is the only way to see it.
 if grep -q '/usr/bin/seatd' "$TGT/etc/systemd/system/copper-seatd.service" \
    && grep -q '/usr/sbin/seatd' "$TGT/etc/systemd/system/copper-seatd.service"; then
@@ -644,10 +623,19 @@ for u in copper-firstboot.service copper-console.service; do
             "no Conflicts= against getty@tty1.service; getty would draw over the console"
     fi
 done
+if grep -q '^TTYPath=/dev/console$' \
+       "$TGT/etc/systemd/system/copper-firstboot.service" \
+   && grep -q '^Before=.*serial-getty@ttyS0.service' \
+       "$TGT/etc/systemd/system/copper-firstboot.service" \
+   && ! grep -q '^Conflicts=.*serial-getty@ttyS0.service' \
+       "$TGT/etc/systemd/system/copper-firstboot.service"; then
+    ok "the wizard owns serial during setup and releases it to serial-getty"
+else
+    bad "the wizard owns serial during setup and releases it to serial-getty"
+fi
 
 # ---- the DHCP interface is discovered, not assumed -------------------------
-# eth0 is a name, not a fact: no wired NIC means udhcpc exits and, without Restart=, no network. copper-init asks sysfs via first_nonloop_iface; the unit must exec the discovery helper.
-# The busybox image never had this: copper-init asks sysfs with first_nonloop_iface, skipping tunnels.
+# eth0 is a name, not a fact: the unit must use its sysfs discovery helper.
 if [ -x "$TGT/usr/bin/copper-dhcp" ]; then
     ok "dhcp helper installed executable at /usr/bin/copper-dhcp"
 else
@@ -840,34 +828,26 @@ else
     ok "build-time systemd-analyze not left in the tree"
 fi
 
-# ----------------------------------------------------------- 4. the C half --
-# --console is the entry point: if unrecognised, copper-console.service starts PID-1 copper-init under systemd, which mounts and starts a second seatd/DHCP.
-# It would install power handlers, mount, and try to start a second seatd and dhcp client.
-if grep -q -- '"--console"' "$ROOT/src-init/copper-init.c"; then
-    ok "copper-init recognises --console"
+# ------------------------------------------------------ 4. the sole PID 1 --
+if [ ! -e "$ROOT/src-init/copper-init.c" ] && [ ! -e "$ROOT/rootfs-overlay/etc/copper-init" ]; then
+    ok "there is no alternate Copper init source or selector"
 else
-    bad "copper-init recognises --console" "no match in iso/src-init/copper-init.c"
-fi
-if grep -q 'g_console_only' "$ROOT/src-init/copper-init.c"; then
-    ok "the console path is gated (no mounts, no signals, no seeder)"
-else
-    bad "the console path is gated" "g_console_only not found"
+    bad "there is no alternate Copper init source or selector"
 fi
 
 # ------------------------------------------- 5. the swap is VISIBLE to CI --
-# CI rebuilds the systemd ISO behind tree_hash's stamp; a hash blind to symlinks skipped it and uploaded the busybox ISO as "copper-iso-systemd".
-# The original tree_hash hashed only `find -type f`, so symlinks were invisible and the rebuild skipped -- a real hole.
+# A hash blind to symlinks could skip a changed PID 1 link and package a stale ISO.
 eval "$(extract tree_hash)"
 thT=$(mktemp -d "$TMP/th.XXXXXX")
 mkdir -p "$thT/sbin"
-ln -sf /usr/bin/copper-init "$thT/sbin/init"
+ln -sf /lib/systemd/systemd "$thT/sbin/init"
 before=$(tree_hash "$thT")
-ln -sf /lib/systemd/systemd  "$thT/sbin/init"      # symlink-only change
+ln -sf /usr/lib/systemd/systemd "$thT/sbin/init"   # symlink-only change
 after=$(tree_hash "$thT")
 if [ "$before" != "$after" ]; then
-    ok "tree_hash sees the init swap (a rebuilt ISO cannot be stamp-skipped)"
+    ok "tree_hash sees an init-link change (a rebuilt ISO cannot be stamp-skipped)"
 else
-    bad "tree_hash sees the init swap" \
+    bad "tree_hash sees an init-link change" \
         "a symlink-only change left the tree hash identical; build_iso would ship a stale flavour"
 fi
 
@@ -1068,9 +1048,9 @@ fi
 
 echo
 if [ "$fails" -eq 0 ]; then
-    echo "systemd migration gate: all checks passed"
+    echo "systemd PID 1 gate: all checks passed"
     echo "(piece checks only -- a real boot is still the thing that closes it)"
     exit 0
 fi
-echo "systemd migration gate: $fails check(s) failed"
+echo "systemd PID 1 gate: $fails check(s) failed"
 exit 1

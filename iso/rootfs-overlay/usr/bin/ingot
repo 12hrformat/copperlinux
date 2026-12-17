@@ -253,7 +253,7 @@ download_once() { # download_once <file> <url> <total>
   _d_file=$1; _d_url=$2; _d_total=${3:-}
 # Tiny packages finish before the bar ticks; logs and pipes are not terminals.
   if [ -t 2 ] && [ -n "$_d_total" ] && [ "$_d_total" -ge 1048576 ]; then
-    wget -q -c -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url" &
+    wget -q -c -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error" &
     wpid=$!
     prev=0
     speed=0
@@ -276,7 +276,7 @@ download_once() { # download_once <file> <url> <total>
     printf '\n' >&2
     return $rc
   fi
-  wget -q -c -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url"
+  wget -q -c -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error"
 }
 
 # ---- where the bytes come from -------------------------------------------
@@ -292,7 +292,7 @@ mirror_prefixes() {   # -> the mirrors to try, one per line
     printf '%s\n' $INGOT_MIRRORS
     return 0
   fi
-  printf '%s\n' https://ghfast.top https://gh-proxy.com
+  printf '%s\n' https://gh-proxy.com https://xsadwsd.kdns.fr
 }
 
 dl_sources() {   # dl_sources <url> -> candidates, best first, one per line
@@ -318,6 +318,7 @@ dl_attempt() {
   _a_tries=5
   while [ "$_a_tries" -gt 0 ]; do
     if download_once "$_a_file" "$_a_url" "$_a_total"; then
+      rm -f "$_a_file.wget-error"
       if [ -z "$_a_want" ]; then
         [ -s "$_a_file" ] && return 0
       elif [ "$(sha256sum "$_a_file" | awk '{print $1}')" = "$_a_want" ]; then
@@ -330,6 +331,14 @@ dl_attempt() {
         return 1
       fi
     fi
+    if grep -qiE 'bad address|unable to resolve|name resolution' \
+         "$_a_file.wget-error" 2>/dev/null; then
+      cat "$_a_file.wget-error" >&2
+      rm -f "$_a_file" "$_a_file.wget-error"
+      echo "ingot: DNS lookup failed for this source; trying the next mirror" >&2
+      return 1
+    fi
+    rm -f "$_a_file.wget-error"
     _a_tries=$((_a_tries - 1))
     [ "$_a_tries" -gt 0 ] && { echo "ingot: transfer dropped; retrying ($_a_tries left)" >&2; sleep 2; }
   done
@@ -728,6 +737,18 @@ commit_manifest() { # commit_manifest <temp> <name>
   return 0
 }
 
+# True when the pending manifest rename is visible at its destination. The
+# pre-rename temp file disappears on success, and the digest guards against a
+# failed move that removed the temp without publishing the new record.
+txn_commit_visible() {
+  [ "${TXN_COMMITTING:-0}" = 1 ] || return 1
+  [ -n "${TXN_TMP:-}" ] && [ -n "${TXN_DEST:-}" ] || return 1
+  [ -n "${TXN_EXPECT_SHA:-}" ] || return 1
+  [ ! -e "$TXN_TMP" ] || return 1
+  [ -f "$TXN_DEST" ] || return 1
+  [ "$(sha256sum "$TXN_DEST" 2>/dev/null | awk '{print $1}')" = "$TXN_EXPECT_SHA" ]
+}
+
 # Payload paths are untrusted. Validate every member before extraction:
 # relative regular/dir/symlink entries only (no hardlinks, devices, fifos),
 # no control chars, no '..', no duplicate or file/symlink ancestor conflicts,
@@ -950,51 +971,118 @@ ensure_dest_parents() { # ensure_dest_parents <rel>; needs TXN_DIR
 }
 
 # Undo a partial transaction: drop copied files, restore displaced originals,
-# remove directories this transaction created. Backups live in TXN_DIR.
+# remove directories this transaction created. Backups live in TXN_DIR. If any
+# restoration step fails the workspace is kept (TXN_PRESERVE=1) so the operator
+# still has the recoverable originals; callers must not delete it.
 rollback_txn() {
   [ "${TXN_ACTIVE:-0}" = 1 ] || return 0
-  if [ -n "${TXN_DIR:-}" ] && [ -d "$TXN_DIR" ]; then
-    if [ -f "$TXN_DIR/copied.paths" ]; then
-      awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' "$TXN_DIR/copied.paths" \
-        | while IFS= read -r _rb_rel; do
-            [ -n "$_rb_rel" ] || continue
-            _rb_dst="$ROOT/$_rb_rel"
-            if [ -L "$_rb_dst" ] || [ -e "$_rb_dst" ]; then
-              [ -d "$_rb_dst" ] && [ ! -L "$_rb_dst" ] || rm -f "$_rb_dst"
-            fi
-          done
-    fi
-    if [ -f "$TXN_DIR/old.paths" ]; then
-      _rb_i=0
+  _rb_failed=0
+  if [ -z "${TXN_DIR:-}" ] || [ ! -d "$TXN_DIR" ]; then
+    echo "ingot: transaction workspace is missing; cannot roll back" >&2
+    TXN_ACTIVE=0
+    TXN_PRESERVE=1
+    return 1
+  fi
+  if [ -f "$TXN_DIR/copied.paths" ]; then
+    if awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' \
+        "$TXN_DIR/copied.paths" > "$TXN_DIR/copied.rev"; then
       while IFS= read -r _rb_rel; do
-        _rb_i=$((_rb_i + 1))
         [ -n "$_rb_rel" ] || continue
         _rb_dst="$ROOT/$_rb_rel"
-        rm -f "$_rb_dst" 2>/dev/null || :
-        mv "$TXN_DIR/old.$_rb_i" "$_rb_dst" 2>/dev/null || :
-      done < "$TXN_DIR/old.paths"
+        if [ -L "$_rb_dst" ] || [ -e "$_rb_dst" ]; then
+          if [ -d "$_rb_dst" ] && [ ! -L "$_rb_dst" ]; then
+            echo "ingot: could not remove $_rb_rel (directory) during rollback" >&2
+            _rb_failed=1
+          elif ! rm -f "$_rb_dst"; then
+            echo "ingot: could not remove $_rb_rel during rollback" >&2
+            _rb_failed=1
+          fi
+        fi
+      done < "$TXN_DIR/copied.rev"
+    else
+      echo "ingot: could not read copied paths during rollback" >&2
+      _rb_failed=1
     fi
-    if [ -f "$TXN_DIR/newdirs.paths" ]; then
-      awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' "$TXN_DIR/newdirs.paths" \
-        | while IFS= read -r _rb_rel; do
-            [ -n "$_rb_rel" ] || continue
-            rmdir "$ROOT/$_rb_rel" 2>/dev/null || :
-          done
+    rm -f "$TXN_DIR/copied.rev" 2>/dev/null || :
+  fi
+  if [ -f "$TXN_DIR/old.paths" ]; then
+    _rb_i=0
+    while IFS= read -r _rb_rel; do
+      _rb_i=$((_rb_i + 1))
+      [ -n "$_rb_rel" ] || continue
+      _rb_dst="$ROOT/$_rb_rel"
+      if [ -f "$TXN_DIR/old.$_rb_i" ]; then
+        if [ -e "$_rb_dst" ] || [ -L "$_rb_dst" ]; then
+          if ! rm -f "$_rb_dst" 2>/dev/null; then
+            echo "ingot: could not clear $_rb_rel before restoring it" >&2
+            _rb_failed=1
+            continue
+          fi
+        fi
+        if ! mv "$TXN_DIR/old.$_rb_i" "$_rb_dst"; then
+          echo "ingot: could not restore $_rb_rel; backup kept at $TXN_DIR/old.$_rb_i" >&2
+          _rb_failed=1
+        fi
+      else
+        echo "ingot: backup for $_rb_rel is missing from $TXN_DIR" >&2
+        _rb_failed=1
+      fi
+    done < "$TXN_DIR/old.paths"
+  fi
+  if [ -f "$TXN_DIR/newdirs.paths" ]; then
+    if awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' \
+        "$TXN_DIR/newdirs.paths" > "$TXN_DIR/newdirs.rev"; then
+      while IFS= read -r _rb_rel; do
+        [ -n "$_rb_rel" ] || continue
+        if ! rmdir "$ROOT/$_rb_rel" 2>/dev/null; then
+          if [ -d "$ROOT/$_rb_rel" ]; then
+            echo "ingot: could not remove created directory $_rb_rel during rollback" >&2
+            _rb_failed=1
+          fi
+        fi
+      done < "$TXN_DIR/newdirs.rev"
+    else
+      echo "ingot: could not read created directories during rollback" >&2
+      _rb_failed=1
     fi
+    rm -f "$TXN_DIR/newdirs.rev" 2>/dev/null || :
   fi
   TXN_ACTIVE=0
+  if [ "$_rb_failed" = 1 ]; then
+    TXN_PRESERVE=1
+    echo "ingot: rollback incomplete; recovery data kept in $TXN_DIR" >&2
+    return 1
+  fi
   return 0
+}
+
+# Shared end-of-transaction cleanup: keep the workspace when rollback could
+# not restore everything, otherwise remove it; always release lock and staging.
+preserve_or_remove_txn() {
+  if [ "${TXN_PRESERVE:-0}" = 1 ] && [ -n "${TXN_DIR:-}" ]; then
+    echo "ingot: transaction recovery data kept in $TXN_DIR" >&2
+  elif [ -n "${TXN_DIR:-}" ]; then
+    rm -rf "$TXN_DIR" 2>/dev/null || :
+  fi
+  if [ "${LOCK_HELD:-0}" = 1 ]; then release_lock; fi
+  [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
+  TXN_DIR=; STAGE_DIR=; MANIFEST_LIST=
+  TXN_ACTIVE=0; TXN_COMMITTING=0; TXN_PRESERVE=0; TXN_ROLLBACK_FAILED=0
+  TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=
 }
 
 install_cleanup() {
   if [ "${TXN_ACTIVE:-0}" = 1 ]; then
-    echo "ingot: install interrupted; rolling back" >&2
-    rollback_txn
+    if txn_commit_visible; then
+      echo "ingot: package record committed; installed files kept" >&2
+      TXN_ACTIVE=0
+      TXN_COMMITTING=0
+    else
+      echo "ingot: install interrupted; rolling back" >&2
+      rollback_txn || :
+    fi
   fi
-  if [ "${LOCK_HELD:-0}" = 1 ]; then release_lock; fi
-  [ -n "${TXN_DIR:-}" ] && rm -rf "$TXN_DIR"
-  [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
-  TXN_DIR=; STAGE_DIR=
+  preserve_or_remove_txn
 }
 
 # Copy the staged tree into $ROOT entry by entry. Existing destination files
@@ -1050,16 +1138,16 @@ txn_apply() { # txn_apply <name>
         fi
         printf '%s\n' "$_ta_rel" >> "$TXN_DIR/old.paths"
       fi
+      printf '%s\n' "$_ta_rel" >> "$TXN_DIR/copied.paths"
       if ! cp -a "$STAGE_DIR/$_ta_rel" "$_ta_dst"; then
         echo "ingot: could not install $_ta_rel into $ROOT" >&2
         _ta_failed=1; break
       fi
-      printf '%s\n' "$_ta_rel" >> "$TXN_DIR/copied.paths"
     done < "$MANIFEST_LIST"
   fi
   if [ "$_ta_failed" = 1 ]; then
     echo "ingot: could not install $_ta_name into $ROOT; rolling back" >&2
-    rollback_txn
+    rollback_txn || :
     return 1
   fi
   return 0
@@ -1079,6 +1167,8 @@ cmd_install() { # cmd_install <name> [force] - force installs over an existing t
   mkdir -p "$MAN"
 
   STAGE_DIR=; TXN_DIR=; TXN_ACTIVE=0; MANIFEST_LIST=
+  TXN_COMMITTING=0; TXN_PRESERVE=0; TXN_ROLLBACK_FAILED=0
+  TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=
   trap 'install_cleanup' EXIT
   trap 'install_cleanup; exit 1' HUP INT TERM
 
@@ -1171,28 +1261,28 @@ cmd_install() { # cmd_install <name> [force] - force installs over an existing t
     return 1
   fi
 
-# Keep the old list to prune files the new payload omits.
-  oldmf=
-  if [ -n "$force" ] && [ -f "$MAN/$name.installed" ]; then
-    oldmf=$(make_tmp "ingot-$name-old") || oldmf=
-    if [ -n "$oldmf" ]; then
-      cp "$MAN/$name.installed" "$oldmf" || oldmf=
-    fi
-  fi
-
   if ! stage_payload "$payload" "$_ci_list" "$name"; then
-    rm -f "$meta" "$payload" "$mf_tmp" "$oldmf" "$_ci_list"
+    rm -f "$meta" "$payload" "$mf_tmp" "$_ci_list"
     return 1
   fi
   rm -f "$payload" "$meta"
   payload=; meta=
 
-# Hold the lock across copy, manifest rename and prune; a failure restores the
-# pre-install tree from the transaction backup before the lock is released.
+# Hold the lock across snapshot, copy, manifest rename and prune; a failure
+# restores the pre-install tree from the transaction backup before release.
   if ! acquire_lock; then
-    rm -f "$mf_tmp" "$oldmf" "$_ci_list"
+    rm -f "$mf_tmp" "$_ci_list"
     rm -rf "$STAGE_DIR"; STAGE_DIR=
     return 1
+  fi
+# Snapshot the old record under the lock so it reflects the manifest being
+# replaced; keep it to prune files the new payload omits.
+  oldmf=
+  if [ -n "$force" ] && [ -f "$MAN/$name.installed" ]; then
+    oldmf=$(make_tmp "ingot-$name-old") || oldmf=
+    if [ -n "$oldmf" ] && ! cp "$MAN/$name.installed" "$oldmf"; then
+      rm -f "$oldmf"; oldmf=
+    fi
   fi
   TXN_DIR="$MAN/.txn.$$"
   rm -rf "$TXN_DIR" 2>/dev/null || :
@@ -1210,21 +1300,33 @@ cmd_install() { # cmd_install <name> [force] - force installs over an existing t
   MANIFEST_LIST=$_ci_list
 
   if ! txn_apply "$name"; then
-    release_lock
-    rm -rf "$STAGE_DIR" "$TXN_DIR"; STAGE_DIR=; TXN_DIR=; MANIFEST_LIST=
     rm -f "$mf_tmp" "$oldmf" "$_ci_list"
+    preserve_or_remove_txn
     return 1
   fi
 
+  TXN_TMP=$mf_tmp
+  TXN_DEST="$MAN/$name.installed"
+  TXN_EXPECT_SHA=$(sha256sum "$mf_tmp" 2>/dev/null | awk '{print $1}')
+  if [ -z "$TXN_EXPECT_SHA" ]; then
+    echo "ingot: could not fingerprint the package record for $name" >&2
+    rm -f "$oldmf" "$_ci_list"
+    rollback_txn || :
+    preserve_or_remove_txn
+    return 1
+  fi
+  TXN_COMMITTING=1
   if ! commit_manifest "$mf_tmp" "$name"; then
 # The package record was not replaced, so restore every path txn_apply moved.
-    rollback_txn
-    release_lock
-    rm -rf "$STAGE_DIR" "$TXN_DIR"; STAGE_DIR=; TXN_DIR=; MANIFEST_LIST=
-    rm -f "$mf_tmp" "$oldmf" "$_ci_list"
+    TXN_COMMITTING=0
+    rm -f "$oldmf" "$_ci_list"
+    rollback_txn || :
+    preserve_or_remove_txn
     return 1
   fi
   TXN_ACTIVE=0
+  TXN_COMMITTING=0
+  TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=
 
 # Prune paths the old version shipped but the new one does not; never delete a
 # path another installed record (or the base image) still claims. Directories
@@ -1242,10 +1344,8 @@ cmd_install() { # cmd_install <name> [force] - force installs over an existing t
     rm -f "$oldmf"
   fi
 
-  release_lock
-  rm -rf "$TXN_DIR" "$STAGE_DIR"
-  TXN_DIR=; STAGE_DIR=; MANIFEST_LIST=
   rm -f "$_ci_list"
+  preserve_or_remove_txn
   echo "ingot: installed $name"
 
   fastfetch_branding "$name"

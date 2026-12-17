@@ -1,7 +1,5 @@
 # Copper Linux — the seat daemon.
-# Under systemd, what copper-init's start_seatd() did: `seatd -g _seatd`, which
-# startniri finds on /run/seatd.sock. logind is the migration's eventual answer,
-# but swapping seats and PID 1 together would give one dark screen two suspects.
+# `seatd -g _seatd` exposes its socket at /run/seatd.sock for desktop sessions.
 # -g _seatd makes the socket group-owned so the wizard's session user (added to
 # _seatd by firstboot) can open it without root.
 # A boot proved PATH is not fixed: the package installs /usr/sbin/seatd while the

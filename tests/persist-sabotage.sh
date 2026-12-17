@@ -49,7 +49,7 @@ run_case() {
     fi
     # A private ROOT so concurrent/interrupted runs cannot collide.
     out=$(PERSIST_SRC="$T/iso/firstboot/copper-firstboot.c" \
-          PERSIST_ROOT="$T/root" \
+          PERSIST_ROOT="$T/root" COPPER_FIRSTBOOT_TIMEOUT=10 \
           bash "$REPO/tests/persist.sh" 2>&1); rc=$?
     if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -qE "$expect"; then
         echo "  ok    gate rejects: $label"
@@ -66,15 +66,19 @@ echo "sabotaging persistence, one decision at a time:"
 # 1. removing auto-claim sends an already-COPPER disk back to the ERASE prompt.
 run_case "already-COPPER disks are no longer auto-claimed (back to empty-only)" \
     'if (n == 1 && (disk_is_copper(disks[0]) ||
-                   (!disk_has_fs(disks[0]) && !disk_has_partitions(disks[0])))) {' \
-    'if (n == 1 && (!disk_has_fs(disks[0]) && !disk_has_partitions(disks[0]))) {' \
+                   (!is_partition_device(disks[0]) && !disk_has_fs(disks[0]) &&
+                    !disk_has_partitions(disks[0])))) {' \
+    'if (n == 1 && (!is_partition_device(disks[0]) && !disk_has_fs(disks[0]) &&
+                    !disk_has_partitions(disks[0]))) {' \
     "the already-COPPER disk was not recognised and reclaimed"
 
 # 2. treating any filesystem as Copper's would silently take someone's data.
 run_case "a foreign filesystem is taken without ERASE (label test always true)" \
     'if (n == 1 && (disk_is_copper(disks[0]) ||
-                   (!disk_has_fs(disks[0]) && !disk_has_partitions(disks[0])))) {' \
-    'if (n == 1 && (1 || (!disk_has_fs(disks[0]) && !disk_has_partitions(disks[0])))) {' \
+                   (!is_partition_device(disks[0]) && !disk_has_fs(disks[0]) &&
+                    !disk_has_partitions(disks[0])))) {' \
+    'if (n == 1 && (1 || (!is_partition_device(disks[0]) && !disk_has_fs(disks[0]) &&
+                    !disk_has_partitions(disks[0])))) {' \
     "a foreign filesystem was taken without asking|a foreign filesystem was formatted without ERASE"
 
 # 3. claiming a COPPER disk but still formatting it destroys its session.

@@ -1,8 +1,10 @@
 # Copper Linux default-deny packet filter (nftables, inet = IPv4 + IPv6).
-# Loaded by copper-firewall.service on systemd and apply_firewall() in
-# copper-init on the busybox fallback. Output stays open; inbound traffic is
-# limited to loopback, replies to local connections, ICMP diagnostics, and
-# DHCP leases. Forwarding is off entirely (this is a workstation, not a router).
+# Loaded by copper-firewall.service before copper-network.service; networking
+# requires that unit so a failed firewall load leaves the host offline.
+# Output stays open; inbound traffic is limited to loopback, replies to local
+# connections, ICMP diagnostics, DHCP leases and link-local MLD queries.
+# Forwarding is allowed only for hotspot client traffic arriving on a wireless
+# interface; everything else stays dropped (this is a workstation, not a router).
 flush ruleset
 
 table inet filter {
@@ -16,7 +18,11 @@ table inet filter {
         # Path MTU, ping, and traceroute diagnostics.
         ip protocol icmp icmp type echo-request accept
         ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
-        ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+        meta l4proto icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+
+        # MLD Listener Queries are link-local multicast diagnostics and do not
+        # match the nd-* type allowlist above or existing conntrack state.
+        ip6 saddr fe80::/10 ip6 daddr ff02::/16 meta l4proto icmpv6 icmpv6 type mld-listener-query accept
 
         # DHCPv4 and DHCPv6 replies from a local server.
         udp sport 67 udp dport 68 accept
@@ -25,6 +31,14 @@ table inet filter {
 
     chain forward {
         type filter hook forward priority 0; policy drop;
+
+        ct state established,related accept
+        ct state invalid drop
+
+        # Hotspot clients use the shared wireless interface as their gateway.
+        # Only traffic entering on a wireless interface may be forwarded.
+        iifname "wl*" oifname != "wl*" accept
+        iifname "wl*" oifname "wl*" accept
     }
 
     chain output {

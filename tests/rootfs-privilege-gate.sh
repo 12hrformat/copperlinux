@@ -28,7 +28,7 @@ fn=$(extract security_fingerprint)
 [ -n "$fn" ] || { echo "FAIL could not extract security_fingerprint()" >&2; exit 1; }
 eval "$fn"
 
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 ROOT="$TMP/root"
 FAKEBIN="$TMP/bin"
@@ -36,17 +36,24 @@ mkdir -p "$FAKEBIN"
 cat > "$FAKEBIN/getcap" <<'EOF'
 #!/bin/sh
 [ "${FAKE_GETCAP_RC:-0}" -eq 0 ] || exit "${FAKE_GETCAP_RC}"
+if [ -n "${FAKE_GETCAP_STDERR:-}" ]; then
+    printf '%s\n' "$FAKE_GETCAP_STDERR" >&2
+fi
 [ -n "${FAKE_GETCAP:-}" ] || exit 0
 printf '%s\n' "$FAKE_GETCAP"
 EOF
 chmod 0755 "$FAKEBIN/getcap"
+FAILBIN="$TMP/failbin"; mkdir -p "$FAILBIN"
+printf '#!/bin/sh\necho "find: simulated inventory failure" >&2\nexit 1\n' \
+    > "$FAILBIN/find"
+chmod 0755 "$FAILBIN/find"
 PATH="$FAKEBIN:$PATH"
-export PATH FAKE_GETCAP FAKE_GETCAP_RC
+export PATH FAKE_GETCAP FAKE_GETCAP_RC FAKE_GETCAP_STDERR
 
 # A minimal PATH with every command the function needs except getcap, so the
 # fail-closed branch is exercised even on hosts where getcap lives in /usr/bin.
 MINBIN="$TMP/minbin"; mkdir -p "$MINBIN"
-for t in find stat awk sort head sed sha256sum cut; do
+for t in find stat awk sort head sed sha256sum cut mktemp rm; do
     p=$(command -v "$t") || { echo "FAIL missing host tool $t" >&2; exit 1; }
     ln -s "$p" "$MINBIN/$t"
 done
@@ -60,7 +67,8 @@ fresh() {
     local f
     for f in usr/bin/sudo usr/bin/su usr/bin/passwd usr/bin/chsh usr/bin/chfn \
              usr/bin/newgrp usr/bin/gpasswd usr/bin/mount usr/bin/umount \
-             usr/bin/fusermount3 usr/lib/polkit-1/polkit-agent-helper-1; do
+             usr/bin/fusermount3 bin/fusermount bin/fusermount3 \
+             usr/lib/polkit-1/polkit-agent-helper-1; do
         printf '#!/bin/sh\nexit 0\n' > "$ROOT/$f"
         chown 0:0 "$ROOT/$f"
         chmod 4755 "$ROOT/$f"
@@ -90,7 +98,7 @@ fresh() {
     chown 0:0 "$ROOT/etc/group"
     chmod 1777 "$ROOT/tmp"
     chmod 0755 "$ROOT/root" "$ROOT/home"
-    FAKE_GETCAP=""; FAKE_GETCAP_RC=0
+    FAKE_GETCAP=""; FAKE_GETCAP_RC=0; FAKE_GETCAP_STDERR=""
 }
 
 check_ok() {
@@ -125,6 +133,15 @@ printf '#!/bin/sh\nexit 0\n' > "$ROOT/usr/bin/evil"
 chown 0:0 "$ROOT/usr/bin/evil"; chmod 4755 "$ROOT/usr/bin/evil"
 check_fail "unknown setuid binary rejected" "unexpected setuid/setgid file /usr/bin/evil"
 rm -f "$ROOT/usr/bin/evil"
+
+if out=$(PATH="$FAILBIN:$FAKEBIN:$PATH" verify_rootfs_privileges "$ROOT" 2>&1); then
+    bad "setuid/setgid inventory producer failure fails closed" \
+        "accepted with a failing find"
+elif printf '%s' "$out" | grep -qF "could not inventory setuid/setgid files"; then
+    ok "setuid/setgid inventory producer failure fails closed"
+else
+    bad "setuid/setgid inventory producer failure fails closed" "wrong message: $out"
+fi
 
 chmod 2755 "$ROOT/usr/bin/chsh"
 check_fail "allowlisted file with wrong mode rejected" "allowlist requires 4755"
@@ -194,6 +211,11 @@ rm -f "$ROOT/usr/bin/ping"
 FAKE_GETCAP_RC=1
 check_fail "getcap failure fails closed" "getcap -r failed"
 FAKE_GETCAP_RC=0
+
+FAKE_GETCAP_STDERR="getcap: /staged/usr/bin/foo: Function not implemented"
+check_fail "getcap stderr diagnostic fails closed" \
+    "getcap -r failed or reported diagnostics"
+FAKE_GETCAP_STDERR=""
 
 if out=$(PATH="$MINBIN" verify_rootfs_privileges "$ROOT" 2>&1); then
     bad "missing getcap fails closed" "accepted with no getcap on PATH"

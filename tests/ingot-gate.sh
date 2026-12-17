@@ -499,13 +499,16 @@ eval "$(extract_src dl_sources)"
 
 REL=https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/wine-9.0.repack-4build3-copper1.tar.gz
 first=$(dl_sources "$REL" | head -n1)
+second=$(dl_sources "$REL" | sed -n '2p')
 last=$(dl_sources "$REL" | tail -n1)
 case "$first" in
-  https://*/https://github.com/*/releases/download/*)
-    note_ok "a release asset is fetched through a mirror first" ;;
-  *)
-    note_bad "a release asset does not try a mirror first: $first" ;;
+  https://gh-proxy.com/https://github.com/*/releases/download/*)
+    note_ok "the preferred release mirror is tried first" ;;
+  *) note_bad "the preferred release mirror is not first: $first" ;;
 esac
+[ "$second" = "https://xsadwsd.kdns.fr/$REL" ] \
+  && note_ok "the backup release mirror is tried second" \
+  || note_bad "the backup release mirror is not second: $second"
 [ "$last" = "$REL" ] \
   && note_ok "the direct GitHub URL is still the last resort" \
   || note_bad "the direct GitHub URL is not last: $last"

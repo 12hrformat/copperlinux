@@ -121,16 +121,22 @@ int main(void) {
         else bad("editing the home dotfile changed /etc/skel");
     } else bad("skel copy missing, wrong owner or hardlinked");
 
-    if (create_user_direct("rex", "/usr/bin/bash") == 0) {
+    if (create_user_direct("rex", "/usr/bin/bash") != 0) {
+        int no_rex_pw, one_rex_grp;
         read_all("/etc/passwd", buf, sizeof buf);
-        const char *rex = find_line(buf, "rex:");
-        if (rex && strncmp(rex, "rex:x:1002:1234:rex:", 20) == 0)
-            ok("existing group name reuses its gid");
-        else bad("existing group gid was not reused");
+        no_rex_pw = find_line(buf, "rex:") == NULL;
         read_all("/etc/group", buf, sizeof buf);
-        if (count_prefix(buf, "rex:") == 1) ok("no duplicate rex group was appended");
-        else bad("duplicate rex group appended");
-    } else bad("create_user_direct(rex) failed");
+        one_rex_grp = count_prefix(buf, "rex:") == 1;
+        if (no_rex_pw && one_rex_grp)
+            ok("existing group name is refused instead of reusing its gid");
+        else bad("existing group name was reused or altered");
+    } else bad("create_user_direct(rex) unexpectedly succeeded");
+    if (create_user_direct("wheel", "/usr/bin/bash") != 0) {
+        read_all("/etc/passwd", buf, sizeof buf);
+        if (find_line(buf, "wheel:") == NULL)
+            ok("a username matching the wheel group is refused");
+        else bad("wheel-name account was written");
+    } else bad("create_user_direct(wheel) unexpectedly succeeded");
 
     if (add_group_member("wheel", "bo") == 0 && add_group_member("wheel", "bo") == 0) {
         read_all("/etc/group", buf, sizeof buf);
@@ -160,7 +166,7 @@ EOF
 
 if gcc -std=c11 -Wall -Wextra -Wno-unused-parameter -I "$(dirname "$SRC")" \
         "$TMP/check.c" -o "$TMP/check" 2>"$TMP/cc.log"; then
-    out=$(unshare --mount --propagation private /bin/sh -c "
+    out=$(unshare --mount --uts --propagation private /bin/sh -c "
         mount --bind '$TMP/etc' /etc || exit 90
         mount --bind '$TMP/home' /home || exit 91
         exec '$TMP/check'
@@ -176,7 +182,8 @@ fi
 echo
 echo "firstboot administrator answer (FIRSTBOOT_ADMIN=n)"
 NA="$TMP/noadmin"
-mkdir -p "$NA/etc"
+mkdir -p "$NA/etc" "$NA/home"
+cp "$DRIVER" "$TMP/driver.py"
 if gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
         -I "$(dirname "$SRC")" "$SRC" -o "$NA/wizard" 2>"$NA/cc.log"; then
     cp -a /etc/. "$NA/etc/" 2>/dev/null
@@ -187,13 +194,14 @@ if gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
         > "$NA/etc/shadow"
     printf '#!/bin/sh\nexit 1\n' > "$NA/no-busybox"
     chmod +x "$NA/no-busybox"
-    out=$(unshare --mount --propagation private /bin/sh -c "
+    out=$(unshare --mount --uts --propagation private /bin/sh -c "
         mount --bind '$NA/etc' /etc || { echo 'bind mount failed'; exit 1; }
+        mount --bind '$NA/home' /home || { echo 'home bind mount failed'; exit 1; }
         if [ -e /bin/busybox ]; then
             mount --bind '$NA/no-busybox' /bin/busybox || true
         fi
         cd /tmp
-        FIRSTBOOT_ADMIN=n exec python3 '$DRIVER' '$NA/wizard'
+        FIRSTBOOT_ADMIN=n exec python3 '$TMP/driver.py' '$NA/wizard'
     " 2>&1)
     rc=$?
     if [ $rc -ne 0 ]; then
@@ -214,6 +222,55 @@ if gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
 else
     bad "non-admin wizard did not build"
     sed 's/^/       /' "$NA/cc.log"
+fi
+
+echo
+echo "firstboot plain-mode administrator prompt (blank answer keeps default)"
+PL="$TMP/plain"
+mkdir -p "$PL/etc" "$PL/home"
+if gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
+        -I "$(dirname "$SRC")" "$SRC" -o "$PL/wizard" 2>"$PL/cc.log"; then
+    cp -a /etc/. "$PL/etc/" 2>/dev/null
+    printf 'root:x:0:0:root:/root:/bin/sh\nseeduser:x:1000:1000:Seed User:/home/seeduser:/bin/sh\n' \
+        > "$PL/etc/passwd"
+    printf 'root:x:0:\nseedgroup:x:1000:\nwheel:x:10:\n' > "$PL/etc/group"
+    printf 'root:!:19000:0:99999:7:::\nseeduser:!:19000:0:99999:7:::\n' \
+        > "$PL/etc/shadow"
+    printf '#!/bin/sh\nexit 1\n' > "$PL/no-busybox"
+    chmod +x "$PL/no-busybox"
+    out=$(unshare --mount --uts --propagation private /bin/sh -c "
+        mount --bind '$PL/etc' /etc || { echo 'bind mount failed'; exit 1; }
+        mount --bind '$PL/home' /home || { echo 'home bind mount failed'; exit 1; }
+        if [ -e /bin/busybox ]; then
+            mount --bind '$PL/no-busybox' /bin/busybox || true
+        fi
+        cd /tmp
+        FIRSTBOOT_PLAIN=1 FIRSTBOOT_ADMIN= FIRSTBOOT_USER=plainbo exec python3 '$TMP/driver.py' '$PL/wizard'
+    " 2>&1)
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        bad "plain-mode wizard run did not complete (exit $rc)"
+        printf '%s\n' "$out" | tail -n 5
+    else
+        if printf '%s' "$out" | grep -q 'Give this account administrator rights? \[Y/n\]:'; then
+            ok "plain mode asks the administrator question and offers Y as default"
+        else
+            bad "plain mode did not prompt for administrator rights"
+        fi
+        if grep -q '^plainbo:' "$PL/etc/passwd"; then
+            ok "plain-mode wizard creates the account"
+        else
+            bad "plain-mode wizard did not create the account"
+        fi
+        if awk -F: '$1=="wheel" { n=split($4,a,","); for(i=1;i<=n;i++) if(a[i]=="plainbo") found=1 } END { exit found ? 0 : 1 }' "$PL/etc/group"; then
+            ok "blank plain-mode answer keeps the default administrator grant"
+        else
+            bad "blank plain-mode answer did not grant wheel"
+        fi
+    fi
+else
+    bad "plain-mode wizard did not build"
+    sed 's/^/       /' "$PL/cc.log"
 fi
 
 echo

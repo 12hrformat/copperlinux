@@ -16,6 +16,7 @@ for tool in python3 wget tar openssl sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || { echo "ingot-hardening: need $tool" >&2; exit 1; }
 done
 REAL_MV=$(command -v mv)
+REAL_CP=$(command -v cp)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ingot-hardening.XXXXXX") || exit 1
 PORT=$(( 28000 + ($$ % 7000) ))
@@ -152,6 +153,12 @@ with new("rollbackpkg.tar.gz") as tf:
     add(tf, "usr/bin/keep", b"new\n")
     add(tf, "usr/bin/zconflict", b"file\n")
 
+with new("partialpkg.tar.gz") as tf:
+    add(tf, "usr/", typ=tarfile.DIRTYPE, mode=0o755)
+    add(tf, "usr/bin/", typ=tarfile.DIRTYPE, mode=0o755)
+    add(tf, "usr/bin/newone", b"fresh\n")
+    add(tf, "usr/bin/zconflict", b"file\n")
+
 with new("commitpkg.tar.gz") as tf:
     add(tf, "usr/", typ=tarfile.DIRTYPE, mode=0o755)
     add(tf, "usr/bin/", typ=tarfile.DIRTYPE, mode=0o755)
@@ -211,7 +218,7 @@ EOF
 
 for p in validpkg symlinkdest overwrite abs ups symabs symrel nestedlink \
          hardlink fifo chardev tabname newname dbpath dup dotpkg \
-         rollbackpkg commitpkg; do
+         rollbackpkg partialpkg commitpkg; do
   publish_tar "$p" "1.0"
 done
 
@@ -252,7 +259,7 @@ EOF
   sign_file "$PAGES/$c"
 done
 
-names="validpkg symlinkdest overwrite abs ups symabs symrel nestedlink hardlink fifo chardev tabname newname dbpath dup dotpkg rollbackpkg commitpkg sizebad sizehuge urlhttp badversion badsha baddep badsize namemismatch badcategory cycle-a cycle-b"
+names="validpkg symlinkdest overwrite abs ups symabs symrel nestedlink hardlink fifo chardev tabname newname dbpath dup dotpkg rollbackpkg partialpkg commitpkg sizebad sizehuge urlhttp badversion badsha baddep badsize namemismatch badcategory cycle-a cycle-b"
 {
   printf '{\n'
   first=1
@@ -579,6 +586,150 @@ if [ -z "$(find "$R" -maxdepth 1 -name '.ingot-stage.*' -print -quit 2>/dev/null
   ok "failed commit cleaned staging and transaction state"
 else
   bad "failed commit cleaned staging and transaction state"
+fi
+
+# ---- partial copy removes a newly created destination ---------------------
+R=$(new_root partial-copy)
+mkdir -p "$R/usr/bin/zconflict"
+printf 'keepdir\n' > "$R/usr/bin/zconflict/inside"
+out=$(run_root "$R" install partialpkg 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$R/usr/bin/newone" ] \
+   && [ "$(cat "$R/usr/bin/zconflict/inside" 2>/dev/null)" = keepdir ] \
+   && [ ! -e "$R/var/lib/ingot/partialpkg.installed" ]; then
+  ok "partial copy rolled back its recorded destination"
+else
+  bad "partial copy rolled back its recorded destination" \
+      "rc=$rc newone=$(test -e "$R/usr/bin/newone" && echo present) out=$out"
+fi
+[ ! -e "$R/var/lib/ingot/.lock" ] \
+  && ok "partial copy rollback released the lock" \
+  || bad "partial copy rollback released the lock"
+if [ -z "$(find "$R/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ] \
+   && [ -z "$(find "$R" -maxdepth 1 -name '.ingot-stage.*' -print -quit 2>/dev/null)" ]; then
+  ok "partial copy rollback cleaned transaction state"
+else
+  bad "partial copy rollback cleaned transaction state"
+fi
+
+# ---- failed rollback keeps its recovery workspace --------------------------
+R=$(new_root rollback-preserve)
+mkdir -p "$R/usr/bin/zconflict" "$WORK/failrestore-bin"
+printf 'old\n' > "$R/usr/bin/keep"
+printf 'keepdir\n' > "$R/usr/bin/zconflict/inside"
+cat > "$WORK/failrestore-bin/mv" <<EOF
+#!/bin/sh
+for last; do :; done
+case "\$last" in
+  */usr/bin/keep) exit 1 ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+chmod +x "$WORK/failrestore-bin/mv"
+out=$(PATH="$WORK/failrestore-bin:$PATH" run_root "$R" install rollbackpkg 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'rollback incomplete' \
+   && printf '%s' "$out" | grep -q 'recovery data kept in'; then
+  ok "incomplete rollback is reported and keeps the workspace"
+else
+  bad "incomplete rollback is reported and keeps the workspace" "rc=$rc out=$out"
+fi
+txn=$(find "$R/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)
+if [ -n "$txn" ] && grep -Rqs '^old$' "$txn"/old.* 2>/dev/null; then
+  ok "recovery backup survives the failed rollback"
+else
+  bad "recovery backup survives the failed rollback" "txn=${txn:-missing}"
+fi
+[ ! -e "$R/var/lib/ingot/.lock" ] \
+  && ok "failed rollback released the lock" \
+  || bad "failed rollback released the lock"
+if [ ! -e "$R/var/lib/ingot/rollbackpkg.installed" ] \
+   && [ -z "$(find "$R" -maxdepth 1 -name '.ingot-stage.*' -print -quit 2>/dev/null)" ]; then
+  ok "failed rollback left no record or staging"
+else
+  bad "failed rollback left no record or staging"
+fi
+
+# ---- signal during copy rolls back -----------------------------------------
+R=$(new_root signal-copy)
+mkdir -p "$R/usr/bin" "$WORK/sigcopy-bin"
+printf 'old\n' > "$R/usr/bin/keep"
+cat > "$WORK/sigcopy-bin/cp" <<EOF
+#!/bin/sh
+"$REAL_CP" "\$@" || exit \$?
+case "\$2" in
+  */usr/bin/keep) kill -TERM "\$PPID" 2>/dev/null || : ;;
+esac
+exit 0
+EOF
+chmod +x "$WORK/sigcopy-bin/cp"
+out=$(PATH="$WORK/sigcopy-bin:$PATH" run_root "$R" install commitpkg 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'install interrupted; rolling back'; then
+  ok "signal during copy triggers rollback"
+else
+  bad "signal during copy triggers rollback" "rc=$rc out=$out"
+fi
+if [ "$(cat "$R/usr/bin/keep" 2>/dev/null)" = old ] \
+   && [ ! -e "$R/usr/share/commitpkg/new.txt" ] \
+   && [ ! -e "$R/var/lib/ingot/commitpkg.installed" ]; then
+  ok "signal during copy restored the old tree"
+else
+  bad "signal during copy restored the old tree" \
+      "keep=$(cat "$R/usr/bin/keep" 2>/dev/null) out=$out"
+fi
+[ ! -e "$R/var/lib/ingot/.lock" ] \
+  && ok "signal during copy released the lock" \
+  || bad "signal during copy released the lock"
+if [ -z "$(find "$R/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ] \
+   && [ -z "$(find "$R" -maxdepth 1 -name '.ingot-stage.*' -print -quit 2>/dev/null)" ]; then
+  ok "signal during copy cleaned transaction state"
+else
+  bad "signal during copy cleaned transaction state"
+fi
+
+# ---- signal after the record rename keeps the installed tree --------------
+R=$(new_root signal-commit)
+mkdir -p "$R/usr/bin" "$WORK/sigcommit-bin"
+printf 'old\n' > "$R/usr/bin/keep"
+cat > "$WORK/sigcommit-bin/mv" <<EOF
+#!/bin/sh
+"$REAL_MV" "\$@" || exit \$?
+for last; do :; done
+case "\$last" in
+  *.installed) kill -TERM "\$PPID" 2>/dev/null || : ;;
+esac
+exit 0
+EOF
+chmod +x "$WORK/sigcommit-bin/mv"
+out=$(PATH="$WORK/sigcommit-bin:$PATH" run_root "$R" install commitpkg 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'package record committed; installed files kept'; then
+  ok "signal after rename keeps the committed tree"
+else
+  bad "signal after rename keeps the committed tree" "rc=$rc out=$out"
+fi
+if [ "$(cat "$R/usr/bin/keep" 2>/dev/null)" = new ] \
+   && [ "$(cat "$R/usr/share/commitpkg/new.txt" 2>/dev/null)" = 'new file' ] \
+   && [ -f "$R/var/lib/ingot/commitpkg.installed" ]; then
+  ok "committed files and record survive the signal"
+else
+  bad "committed files and record survive the signal"
+fi
+[ ! -e "$R/var/lib/ingot/.lock" ] \
+  && ok "post-rename signal released the lock" \
+  || bad "post-rename signal released the lock"
+if [ -z "$(find "$R/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ] \
+   && [ -z "$(find "$R" -maxdepth 1 -name '.ingot-stage.*' -print -quit 2>/dev/null)" ]; then
+  ok "post-rename signal cleaned transaction state"
+else
+  bad "post-rename signal cleaned transaction state"
+fi
+
+# ---- forced-install snapshot happens under the manifest lock ---------------
+if awk '/^cmd_install\(\)/,/^}/' "$INGOT" | awk '
+  /acquire_lock/ { lock = NR }
+  /make_tmp "ingot-\$name-old"/ { snap = NR }
+  END { exit (lock && snap && snap > lock) ? 0 : 1 }'; then
+  ok "forced-install snapshot is taken after acquiring the lock"
+else
+  bad "forced-install snapshot is taken after acquiring the lock"
 fi
 
 # ---- metadata size cap (last: replaces the index) -------------------------

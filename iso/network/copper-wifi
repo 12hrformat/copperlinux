@@ -78,16 +78,23 @@ while :; do
             IFS= read -r ssid || exit 0
             [ -n "$ssid" ] || continue
             printf 'Hotspot password (at least 8 characters): '
-            stty -echo
-            IFS= read -r password || { stty echo; exit 0; }
-            stty echo
+            stty -echo 2>/dev/null || true
+            IFS= read -r password || { stty echo 2>/dev/null || true; exit 0; }
+            stty echo 2>/dev/null || true
             printf '\n'
             if [ "${#password}" -lt 8 ]; then
                 echo "Password must contain at least 8 characters."
+                unset password
                 continue
             fi
-            if nmcli device wifi hotspot ifname "$dev" con-name Copper-Hotspot \
-                    ssid "$ssid" password "$password"; then
+            nmcli connection delete id Copper-Hotspot >/dev/null 2>&1 || true
+            if nmcli connection add type wifi ifname "$dev" con-name Copper-Hotspot \
+                    ssid "$ssid" 802-11-wireless.mode ap ipv4.method shared \
+                    ipv6.method ignore wifi-sec.key-mgmt wpa-psk >/dev/null 2>&1 \
+               && printf '%s\n' "$password" \
+                    | nmcli --ask connection up Copper-Hotspot >/dev/null 2>&1 \
+               && nmcli -t -f NAME connection show --active 2>/dev/null \
+                    | grep -Fxq 'Copper-Hotspot'; then
                 echo "Hotspot '$ssid' is running."
             else
                 echo "Could not start the hotspot. Check that this adapter supports AP mode."

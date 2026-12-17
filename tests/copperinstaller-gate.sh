@@ -27,23 +27,28 @@ EOF
 
 # Every fake helper records argv, environment and (where applicable) stdin in
 # separate files. That lets the gate prove secrets only ever travel on stdin.
-printf '#!/bin/sh\nprintf "ARGC=%%s\\n" "$#" >> "%s/chpasswd.args"\nenv > "%s/chpasswd.env"\ncat >> "%s/chpasswd.log"\n' \
+printf '#!/bin/sh\nprintf "ARGC=%%s\\n" "$#" >> "%s/chpasswd.args"\nenv >> "%s/chpasswd.env"\ncat >> "%s/chpasswd.log"\n' \
     "$WORK" "$WORK" "$WORK" > "$WORK/chpasswd"
 cat > "$WORK/ingot" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$WORK/ingot.log"
-env > "$WORK/ingot.env"
+env >> "$WORK/ingot.env"
+EOF
+cat > "$WORK/ingot-fail" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$WORK/ingot-fail.log"
+exit 1
 EOF
 cat > "$WORK/iwctl" <<EOF
 #!/bin/sh
 printf 'ARGS:%s\n' "\$*" >> "$WORK/iwctl.args"
-env > "$WORK/iwctl.env"
-if [ "\$#" -eq 0 ]; then
-    while IFS= read -r line; do
-        printf '%s\n' "\$line" >> "$WORK/iwctl.stdin"
-    done
-    exit 0
-fi
+env >> "$WORK/iwctl.env"
+case "\$1 \$2 \$3" in
+    'station wlan0 connect')
+        cat >> "$WORK/iwctl.stdin"
+        exit 0
+        ;;
+esac
 case "\$1 \$2" in
     'device list')
         printf 'Devices:\n  %-20s %-12s %s\n' 'wlan0' 'connected' 'Home Network'
@@ -56,7 +61,13 @@ case "\$1 \$2" in
                 printf '  %3s  %-24s %-10s %s\n' '#' 'Network name' 'Security' 'Signal'
                 printf '  %3s  %-24s %-10s %s\n' 1 'Home Network' psk 90
                 ;;
-            show) printf 'State: connected\n' ;;
+            show)
+                if [ -f "$WORK/iwctl-disconnected" ]; then
+                    printf 'State: disconnected\n'
+                else
+                    printf 'State: connected\n'
+                fi
+                ;;
         esac
         ;;
 esac
@@ -65,7 +76,7 @@ EOF
 cat > "$WORK/nmcli" <<EOF
 #!/bin/sh
 printf 'ARGS:%s\n' "\$*" >> "$WORK/nmcli.args"
-env > "$WORK/nmcli.env"
+env >> "$WORK/nmcli.env"
 case "\$*" in
     *'device status'*) printf 'wlan0:wifi:connected\n' ;;
 esac
@@ -77,17 +88,17 @@ EOF
 cat > "$WORK/systemctl" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$WORK/systemctl.log"
-env > "$WORK/systemctl.env"
+env >> "$WORK/systemctl.env"
 [ "\$1" = is-active ] && exit 1
 exit 0
 EOF
-chmod +x "$WORK/chpasswd" "$WORK/ingot" "$WORK/iwctl" "$WORK/nmcli" "$WORK/systemctl"
+chmod +x "$WORK/chpasswd" "$WORK/ingot" "$WORK/ingot-fail" "$WORK/iwctl" "$WORK/nmcli" "$WORK/systemctl"
 
 run_ci_at() {
     _rc_root=$1; shift
     COPPERINSTALLER_ROOT="$_rc_root" \
     COPPERINSTALLER_INDEX="$WORK/index.json" \
-    COPPERINSTALLER_INGOT="$WORK/ingot" \
+    COPPERINSTALLER_INGOT="${CI_INGOT_BIN:-$WORK/ingot}" \
     COPPERINSTALLER_CHPASSWD="$WORK/chpasswd" \
     COPPERINSTALLER_IWCTL="$WORK/iwctl" \
     COPPERINSTALLER_NMCLI="$WORK/nmcli" \
@@ -178,9 +189,10 @@ if run_ci add-user bob --admin </dev/null >/dev/null 2>&1; then
 else
     bad "add-user stages an account with --admin" "command failed"
 fi
-settings_has 'user|bob|yes|prompt' \
-    && ok "new user staged with admin and a prompt placeholder" \
-    || bad "new user staged with admin and a prompt placeholder"
+settings_has 'version|2' \
+    && settings_has 'user-v2|bob|yes|prompt' \
+    && ok "new user staged as a versioned secret-free record" \
+    || bad "new user staged as a versioned secret-free record"
 if grep -q '^bob:' "$ROOT/etc/passwd" 2>/dev/null; then
     bad "staging does not touch accounts" "bob reached passwd before Start"
 else
@@ -221,7 +233,7 @@ if run_ci passwd bob </dev/null >/dev/null 2>&1; then
 else
     bad "passwd marks the password for a Start prompt" "command failed"
 fi
-settings_has 'user|bob|yes|prompt' \
+settings_has 'user-v2|bob|yes|prompt' \
     && ok "staged password placeholder remains secret-free" \
     || bad "staged password placeholder remains secret-free"
 if grep -qE 'prompt.*:|none.*:|hunter2|newpw' "$SETTINGS" 2>/dev/null; then
@@ -230,19 +242,19 @@ else
     ok "settings file stores only a placeholder"
 fi
 
-if run_ci admin bob >/dev/null 2>&1 && settings_has 'user|bob|no|prompt'; then
+if run_ci admin bob >/dev/null 2>&1 && settings_has 'user-v2|bob|no|prompt'; then
     ok "admin toggles from yes to no"
 else
     bad "admin toggles from yes to no"
 fi
-if run_ci admin bob >/dev/null 2>&1 && settings_has 'user|bob|yes|prompt'; then
+if run_ci admin bob >/dev/null 2>&1 && settings_has 'user-v2|bob|yes|prompt'; then
     ok "admin toggles back to yes"
 else
     bad "admin toggles back to yes"
 fi
 
 printf 'a\ndave\nn\nq\n' | run_ci >/dev/null 2>&1 || :
-settings_has 'user|dave|no|prompt' \
+settings_has 'user-v2|dave|no|prompt' \
     && ok "interactive add-user is keyboard driven" || bad "interactive add-user is keyboard driven"
 
 if run_ci delete-user dave >/dev/null 2>&1; then
@@ -278,44 +290,66 @@ if grep -q '^ARGS:station wlan0 scan$' "$WORK/iwctl.args" 2>/dev/null; then
 else
     bad "network menu really scans with iwctl"
 fi
-if grep -Fxq 'station wlan0 connect "Home Network"' "$WORK/iwctl.stdin" 2>/dev/null \
+if grep -q '^ARGS:station wlan0 connect Home Network$' "$WORK/iwctl.args" 2>/dev/null \
    && grep -Fxq 'longpass' "$WORK/iwctl.stdin" 2>/dev/null; then
-    ok "numbered Wi-Fi choice connects over iwctl's stdin prompt"
+    ok "numbered Wi-Fi choice connects via iwctl argv with stdin passphrase"
 else
-    bad "numbered Wi-Fi choice connects over iwctl's stdin prompt"
+    bad "numbered Wi-Fi choice connects via iwctl argv with stdin passphrase"
 fi
 if grep -q -- '--passphrase' "$WORK/iwctl.args" 2>/dev/null; then
     bad "Wi-Fi passphrase is never an iwctl argument" "found --passphrase argv"
 else
     ok "Wi-Fi passphrase is never an iwctl argument"
 fi
-settings_has 'network|wifi|Home Network|prompt' \
+settings_has 'network-v2|wifi|Home Network|prompt' \
     && ok "chosen Wi-Fi is saved as a target plus prompt placeholder" \
     || bad "chosen Wi-Fi is saved as a target plus prompt placeholder"
 
 printf '2\nCopperAP\nlongpass\nlongpass\nx\n' | run_ci network >/dev/null 2>&1 || :
 if grep -q '^ARGS:device wlan0 set-property Mode ap$' "$WORK/iwctl.args" 2>/dev/null \
-   && grep -Fxq 'ap wlan0 start "CopperAP"' "$WORK/iwctl.stdin" 2>/dev/null; then
-    ok "iwctl hotspot starts interactively without an argv password"
+   && grep -q '^ARGS:ap wlan0 start-profile CopperAP$' "$WORK/iwctl.args" 2>/dev/null; then
+    ok "iwctl hotspot activates its protected AP profile by name"
 else
-    bad "iwctl hotspot starts interactively without an argv password"
+    bad "iwctl hotspot activates its protected AP profile by name"
 fi
-settings_has 'network|hotspot-iwctl|CopperAP|prompt' \
+AP_PROFILE="$ROOT/var/lib/iwd/ap/CopperAP.ap"
+if [ -f "$AP_PROFILE" ] && [ "$(file_mode "$AP_PROFILE")" = 600 ] \
+   && grep -Fxq '[General]' "$AP_PROFILE" \
+   && grep -Fxq 'Enable=true' "$AP_PROFILE" \
+   && grep -Fxq '[Security]' "$AP_PROFILE" \
+   && grep -Fxq 'Passphrase=longpass' "$AP_PROFILE"; then
+    ok "iwd AP profile is mode 0600 with the passphrase"
+else
+    bad "iwd AP profile is mode 0600 with the passphrase" \
+        "mode=$(file_mode "$AP_PROFILE") content=$(cat "$AP_PROFILE" 2>/dev/null | tr '\n' ' ')"
+fi
+if grep -qE '^ARGS:.*longpass' "$WORK/iwctl.args" 2>/dev/null; then
+    bad "iwctl hotspot password is never in argv" "found passphrase argv"
+else
+    ok "iwctl hotspot password is never in argv"
+fi
+settings_has 'network-v2|hotspot-iwctl|CopperAP|prompt' \
     && ok "iwctl hotspot is saved for Start" || bad "iwctl hotspot is saved for Start"
 
 printf '3\nCopperDHCP\nlongpass\nx\n' | run_ci network >/dev/null 2>&1 || :
-if grep -q '^ARGS:--ask device wifi hotspot.*ssid CopperDHCP$' "$WORK/nmcli.args" 2>/dev/null \
+if grep -q '^ARGS:--ask connection up Copper-Hotspot$' "$WORK/nmcli.args" 2>/dev/null \
+   && grep -q '^ARGS:connection add type wifi .*802-11-wireless.mode ap .*ipv4.method shared .*ipv6.method ignore .*wifi-sec.key-mgmt wpa-psk$' "$WORK/nmcli.args" 2>/dev/null \
    && grep -Fxq 'longpass' "$WORK/nmcli.stdin" 2>/dev/null; then
-    ok "NetworkManager hotspot fallback uses --ask with stdin password"
+    ok "NetworkManager hotspot activates a WPA-PSK AP profile with --ask stdin"
 else
-    bad "NetworkManager hotspot fallback uses --ask with stdin password"
+    bad "NetworkManager hotspot activates a WPA-PSK AP profile with --ask stdin"
 fi
-if grep -qE '^ARGS:.*password' "$WORK/nmcli.args" 2>/dev/null; then
+if grep -q 'device wifi hotspot' "$WORK/nmcli.args" 2>/dev/null; then
+    bad "NetworkManager hotspot no longer uses the one-shot command" "found device wifi hotspot"
+else
+    ok "NetworkManager hotspot no longer uses the one-shot command"
+fi
+if grep -qE '^ARGS:.*password|^ARGS:.*longpass' "$WORK/nmcli.args" 2>/dev/null; then
     bad "hotspot password is never an nmcli argument" "found password argv"
 else
     ok "hotspot password is never an nmcli argument"
 fi
-settings_has 'network|hotspot-nmcli|CopperDHCP|prompt' \
+settings_has 'network-v2|hotspot-nmcli|CopperDHCP|prompt' \
     && ok "latest hotspot choice replaces the old one" || bad "latest hotspot choice replaces the old one"
 if ! grep -q 'hotspot-iwctl' "$SETTINGS" 2>/dev/null; then
     ok "old hotspot backend is cleared"
@@ -329,7 +363,7 @@ if grep -q '^restart copper-network.service$' "$WORK/systemctl.log" 2>/dev/null;
 else
     bad "Ethernet uses copper-network.service"
 fi
-settings_has 'network|ethernet|auto|none' \
+settings_has 'network-v2|ethernet|auto|none' \
     && ok "Ethernet choice is saved for Start" || bad "Ethernet choice is saved for Start"
 
 net_out=$(run_ci users 2>&1)
@@ -400,6 +434,14 @@ if find "$ROOT/etc" -maxdepth 1 -name '.copperinstaller.*' -print -quit 2>/dev/n
 else
     ok "atomic save leaves no temp beside settings"
 fi
+if grep -Fxq 'version|2' "$SETTINGS" \
+   && grep -Fxq 'user-v2|bob|yes|prompt' "$SETTINGS" \
+   && ! grep -qE '^(user|network)\|' "$SETTINGS"; then
+    ok "saved settings use versioned records older readers ignore"
+else
+    bad "saved settings use versioned records older readers ignore" \
+        "$(cat "$SETTINGS" 2>/dev/null)"
+fi
 check_tmp_clean "save"
 
 # ---- Start: cancel first, then confirm ------------------------------------
@@ -463,7 +505,8 @@ else
 fi
 grep -q '^install curl git hyprland$' "$WORK/ingot.log" 2>/dev/null \
     && ok "Start installed packages with Ingot" || bad "Start installed packages with Ingot"
-if [ "$(grep -Fxc 'station wlan0 connect "Home Network"' "$WORK/iwctl.stdin" 2>/dev/null || echo 0)" -ge 2 ] \
+if [ "$(grep -Fxc 'ARGS:station wlan0 connect Home Network' "$WORK/iwctl.args" 2>/dev/null || echo 0)" -ge 2 ] \
+   && [ "$(grep -Fxc 'longpass' "$WORK/iwctl.stdin" 2>/dev/null || echo 0)" -ge 2 ] \
    && ! grep -q -- '--passphrase' "$WORK/iwctl.args" 2>/dev/null; then
     ok "Start reapplied the saved Wi-Fi choice using stdin"
 else
@@ -474,7 +517,7 @@ if printf '%s' "$start_out" | grep -q 'Restarting wired DHCP (auto).'; then
 else
     bad "Start reapplied the saved Ethernet choice"
 fi
-if [ "$(grep -c '^ARGS:--ask device wifi hotspot.*ssid CopperDHCP$' "$WORK/nmcli.args" 2>/dev/null || echo 0)" -ge 2 ]; then
+if [ "$(grep -Fxc 'ARGS:--ask connection up Copper-Hotspot' "$WORK/nmcli.args" 2>/dev/null || echo 0)" -ge 2 ]; then
     ok "Start reapplied the saved NetworkManager hotspot"
 else
     bad "Start reapplied the saved NetworkManager hotspot"
@@ -486,13 +529,15 @@ if grep -qE 'newpw|longpass' "$SETTINGS" "$WORK/iwctl.args" "$WORK/iwctl.env" \
 else
     ok "no secret is saved or exposed in argv/env"
 fi
-if settings_has 'user|bob|yes|prompt' \
-   && settings_has 'network|wifi|Home Network|prompt' \
-   && settings_has 'network|hotspot-nmcli|CopperDHCP|prompt' \
-   && settings_has 'network|ethernet|auto|none'; then
-    ok "post-Start settings keep only placeholders and targets"
+if settings_has 'version|2' \
+   && settings_has 'user-v2|bob|yes|prompt' \
+   && settings_has 'network-v2|wifi|Home Network|prompt' \
+   && settings_has 'network-v2|hotspot-nmcli|CopperDHCP|prompt' \
+   && settings_has 'network-v2|ethernet|auto|none' \
+   && ! grep -qE '^(user|network)\|' "$SETTINGS"; then
+    ok "post-Start settings keep only versioned placeholders and targets"
 else
-    bad "post-Start settings keep only placeholders and targets"
+    bad "post-Start settings keep only versioned placeholders and targets"
 fi
 mode=$(file_mode "$SETTINGS")
 [ "$mode" = 600 ] && ok "settings stay mode 0600 after Start" \
@@ -519,14 +564,85 @@ if grep -qE 'oldsecret|oldpass' "$LEG/etc/copperinstaller.conf" 2>/dev/null; the
 else
     ok "legacy plaintext secrets are scrubbed on load"
 fi
-if grep -Fxq 'user|legacy|yes|prompt' "$LEG/etc/copperinstaller.conf" \
-   && grep -Fxq 'user|keepnone|no|none' "$LEG/etc/copperinstaller.conf" \
-   && grep -Fxq 'network|wifi|OldNet|prompt' "$LEG/etc/copperinstaller.conf" \
-   && grep -Fxq 'network|ethernet|auto|none' "$LEG/etc/copperinstaller.conf"; then
-    ok "legacy entries become prompt/none placeholders"
+if grep -Fxq 'version|2' "$LEG/etc/copperinstaller.conf" \
+   && grep -Fxq 'user-v2|legacy|yes|prompt' "$LEG/etc/copperinstaller.conf" \
+   && grep -Fxq 'user-v2|keepnone|no|none' "$LEG/etc/copperinstaller.conf" \
+   && grep -Fxq 'network-v2|wifi|OldNet|prompt' "$LEG/etc/copperinstaller.conf" \
+   && grep -Fxq 'network-v2|ethernet|auto|none' "$LEG/etc/copperinstaller.conf" \
+   && ! grep -qE '^(user|network)\|' "$LEG/etc/copperinstaller.conf"; then
+    ok "legacy entries migrate to versioned prompt/none placeholders"
 else
-    bad "legacy entries become prompt/none placeholders" \
+    bad "legacy entries migrate to versioned prompt/none placeholders" \
         "$(cat "$LEG/etc/copperinstaller.conf" 2>/dev/null)"
+fi
+if run_ci_at "$LEG" users >/dev/null 2>&1; then
+    ok "versioned settings load back cleanly"
+else
+    bad "versioned settings load back cleanly"
+fi
+
+# ---- settings path and version rejection ----------------------------------
+BADV="$WORK/badversion"
+mkdir -p "$BADV/etc"
+printf 'version|3\nuser-v2|alice|yes|prompt\n' > "$BADV/etc/copperinstaller.conf"
+out=$(run_ci_at "$BADV" users 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'unsupported settings version'; then
+    ok "unsupported settings version is refused"
+else
+    bad "unsupported settings version is refused" "rc=$rc out=$out"
+fi
+printf 'version|2|extra\nkeyboard|us\n' > "$BADV/etc/copperinstaller.conf"
+out=$(run_ci_at "$BADV" users 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'unsupported settings version'; then
+    ok "malformed version record is refused"
+else
+    bad "malformed version record is refused" "rc=$rc out=$out"
+fi
+DIRSET="$WORK/dirsettings"
+mkdir -p "$DIRSET/etc/copperinstaller.conf"
+out=$(run_ci_at "$DIRSET" users 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'refusing non-regular settings path'; then
+    ok "directory settings path is refused"
+else
+    bad "directory settings path is refused" "rc=$rc out=$out"
+fi
+
+# ---- iwctl must confirm the station really connected ----------------------
+DISC="$WORK/disconnected"
+mkdir -p "$DISC/etc"
+: > "$WORK/iwctl-disconnected"
+out=$(printf '1\n1\nlongpass\nx\n' | run_ci_at "$DISC" network 2>&1) || :
+rm -f "$WORK/iwctl-disconnected"
+if printf '%s' "$out" | grep -q 'iwctl could not confirm Home Network is connected on wlan0' \
+   && ! grep -q '^network-v2|wifi|' "$DISC/etc/copperinstaller.conf" 2>/dev/null; then
+    ok "iwctl connection fails when the station is not connected"
+else
+    bad "iwctl connection fails when the station is not connected" "$out"
+fi
+
+# ---- failed Ingot install is reported and does not claim completion -------
+FAILR="$WORK/ingotfail"
+mkdir -p "$FAILR/etc"
+cat > "$FAILR/etc/copperinstaller.conf" <<'EOF'
+version|2
+keyboard|us
+package|curl
+EOF
+out=$(printf 'yes\n' | CI_INGOT_BIN="$WORK/ingot-fail" run_ci_at "$FAILR" start 2>&1); rc=$?
+if [ "$rc" -ne 0 ] \
+   && printf '%s' "$out" | grep -q 'Ingot install failed' \
+   && printf '%s' "$out" | grep -q 'Settings were saved, but the selected Ingot packages were not installed.' \
+   && ! printf '%s' "$out" | grep -q 'Start complete.'; then
+    ok "failed Ingot install returns nonzero without Start complete"
+else
+    bad "failed Ingot install returns nonzero without Start complete" "rc=$rc out=$out"
+fi
+if grep -Fxq 'version|2' "$FAILR/etc/copperinstaller.conf" \
+   && grep -Fxq 'package|curl' "$FAILR/etc/copperinstaller.conf" \
+   && grep -Fxq 'install curl' "$WORK/ingot-fail.log" 2>/dev/null; then
+    ok "failed Ingot install still saves versioned settings"
+else
+    bad "failed Ingot install still saves versioned settings"
 fi
 
 SYM="$WORK/symlink"

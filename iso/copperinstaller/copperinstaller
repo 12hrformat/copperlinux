@@ -7,12 +7,17 @@
 # tool stages users, a keyboard layout and Ingot packages in a small settings
 # file, then applies them when Start is confirmed.
 #
-# The settings file is one-field-per-line and tab-free:
+# The settings file is one-field-per-line and tab-free. It is versioned and
+# keeps secret-bearing records under keys that older readers ignore, so a
+# settings file written by this build cannot be misread as literal passwords
+# if an older image reads it after a rollback:
+#   version|2
 #   keyboard|us
-#   user|alice|yes|prompt       (password requested at Start, never stored)
-#   network|wifi|Home|prompt    (or |none for no secret; requested at Start)
+#   user-v2|alice|yes|prompt    (password requested at Start, never stored)
+#   network-v2|wifi|Home|prompt (or |none for no secret; requested at Start)
 #   package|curl
-# The file only records that a secret is needed; passwords and passphrases are
+# Legacy unversioned user|/network| files are migrated on load and rewritten
+# in the versioned form on the next save. Passwords and passphrases are
 # requested at Start and handed to helpers over stdin, never argv or the
 # environment. The file is created mode 0600 and replaced atomically.
 #
@@ -106,8 +111,19 @@ tmp_in_dir() { # tmp_in_dir <dir>; prints a private temp file in a directory
     if command -v mktemp >/dev/null 2>&1; then
         _td_file=$(mktemp "$_td_dir/.copperinstaller.XXXXXX") || return 1
     else
-        _td_file="$_td_dir/.copperinstaller.$$.$TMP_SEQ"
-        ( set -C; : > "$_td_file" ) 2>/dev/null || return 1
+        _td_n=$((TMP_SEQ + 1))
+        _td_tries=0
+        _td_file=
+        while [ "$_td_tries" -lt 1000 ]; do
+            _td_cand="$_td_dir/.copperinstaller.$$.$_td_n"
+            if ( set -C; : > "$_td_cand" ) 2>/dev/null; then
+                _td_file=$_td_cand
+                break
+            fi
+            _td_n=$((_td_n + 1))
+            _td_tries=$((_td_tries + 1))
+        done
+        [ -n "$_td_file" ] || return 1
     fi
     chmod 0600 "$_td_file" 2>/dev/null || :
     printf '%s' "$_td_file"
@@ -142,25 +158,68 @@ load_settings() {
     if [ -L "$SETTINGS" ]; then
         die "refusing symlinked settings file: $SETTINGS"
     fi
+    if [ -e "$SETTINGS" ] && [ ! -f "$SETTINGS" ]; then
+        die "refusing non-regular settings path: $SETTINGS"
+    fi
     if [ -f "$SETTINGS" ]; then
         _ls_tmp=$(tmp_for loaded) || die "cannot create a temporary file"
-        # Drop anything that looks like a stored secret: old files may carry
-        # plaintext passwords, which become "prompt" placeholders immediately.
-        awk -F'|' -v OFS='|' '
-            $1 == "keyboard" && $2 != "" { print "keyboard|" $2; next }
-            $1 == "user" && $2 ~ /^[a-z_][a-z0-9_-]*$/ && length($2) <= 32 {
-                a = ($3 == "yes") ? "yes" : "no"
-                p = ($4 == "none") ? "none" : "prompt"
-                print "user|" $2 "|" a "|" p; next
+        if ! _ls_mode=$(awk -F'|' '
+            $1 == "version" {
+                if ($2 == "2" && NF == 2) ok = 1
+                else bad = 1
             }
-            $1 == "network" && ($2 == "wifi" || $2 == "hotspot-iwctl" ||
-                                $2 == "hotspot-nmcli" || $2 == "ethernet") && $3 != "" {
-                s = ($4 == "none" || $4 == "") ? "none" : "prompt"
-                if ($2 == "ethernet") s = "none"
-                print "network|" $2 "|" $3 "|" s; next
+            END { if (bad) exit 2; print ok ? "v2" : "legacy" }
+        ' "$SETTINGS"); then
+            rm -f "$_ls_tmp"
+            die "unsupported settings version in $SETTINGS (expected version|2)"
+        fi
+        # Versioned files carry secret-free user-v2/network-v2 records; legacy
+        # files carry user|/network| records whose fourth field may be a
+        # plaintext secret. Normalise both into the internal scratch form and
+        # immediately replace any stored secret with a prompt/none placeholder.
+        if ! awk -F'|' -v mode="$_ls_mode" '
+            function valid_user(u) {
+                return u ~ /^[a-z_][a-z0-9_-]*$/ && length(u) <= 32
             }
-            $1 == "package" && $2 != "" { print "package|" $2; next }
-        ' "$SETTINGS" > "$_ls_tmp" || { rm -f "$_ls_tmp"; die "cannot read $SETTINGS"; }
+            function valid_kind(k) {
+                return k == "wifi" || k == "hotspot-iwctl" ||
+                       k == "hotspot-nmcli" || k == "ethernet"
+            }
+            {
+                if (mode == "v2") {
+                    if ($1 == "keyboard" && $2 != "") {
+                        print "keyboard|" $2
+                    } else if ($1 == "user-v2" && valid_user($2)) {
+                        a = ($3 == "yes") ? "yes" : "no"
+                        p = ($4 == "none") ? "none" : "prompt"
+                        print "user|" $2 "|" a "|" p
+                    } else if ($1 == "network-v2" && valid_kind($2) && $3 != "") {
+                        s = ($4 == "none") ? "none" : "prompt"
+                        if ($2 == "ethernet") s = "none"
+                        print "network|" $2 "|" $3 "|" s
+                    } else if ($1 == "package" && $2 != "") {
+                        print "package|" $2
+                    }
+                    next
+                }
+                if ($1 == "keyboard" && $2 != "") {
+                    print "keyboard|" $2
+                } else if ($1 == "user" && valid_user($2)) {
+                    a = ($3 == "yes") ? "yes" : "no"
+                    p = ($4 == "none") ? "none" : "prompt"
+                    print "user|" $2 "|" a "|" p
+                } else if ($1 == "network" && valid_kind($2) && $3 != "") {
+                    s = ($4 == "none" || $4 == "") ? "none" : "prompt"
+                    if ($2 == "ethernet") s = "none"
+                    print "network|" $2 "|" $3 "|" s
+                } else if ($1 == "package" && $2 != "") {
+                    print "package|" $2
+                }
+            }
+        ' "$SETTINGS" > "$_ls_tmp"; then
+            rm -f "$_ls_tmp"
+            die "cannot read $SETTINGS"
+        fi
         cat "$_ls_tmp" > "$WORK_SETTINGS" || { rm -f "$_ls_tmp"; die "cannot read $SETTINGS"; }
         rm -f "$_ls_tmp"
     else
@@ -174,9 +233,30 @@ load_settings() {
 persist_settings() {
     _ps_dir=${SETTINGS%/*}
     [ "$_ps_dir" = "$SETTINGS" ] && _ps_dir=.
+    if [ -L "$SETTINGS" ] || [ -d "$SETTINGS" ]; then
+        die "refusing to replace non-regular settings path: $SETTINGS"
+    fi
     [ -d "$_ps_dir" ] || mkdir -p "$_ps_dir" || die "cannot create $_ps_dir"
     _ps_tmp=$(tmp_in_dir "$_ps_dir") || die "cannot create a temporary file in $_ps_dir"
-    if ! cat "$WORK_SETTINGS" > "$_ps_tmp" || ! chmod 0600 "$_ps_tmp" 2>/dev/null; then
+    if ! awk -F'|' '
+        BEGIN { OFS="|"; print "version|2" }
+        $1 == "keyboard" && $2 != "" { print "keyboard|" $2; next }
+        $1 == "user" && $2 != "" {
+            a = ($3 == "yes") ? "yes" : "no"
+            p = ($4 == "none") ? "none" : "prompt"
+            print "user-v2|" $2 "|" a "|" p; next
+        }
+        $1 == "network" && $2 != "" && $3 != "" {
+            s = ($4 == "none") ? "none" : "prompt"
+            if ($2 == "ethernet") s = "none"
+            print "network-v2|" $2 "|" $3 "|" s; next
+        }
+        $1 == "package" && $2 != "" { print "package|" $2; next }
+    ' "$WORK_SETTINGS" > "$_ps_tmp"; then
+        rm -f "$_ps_tmp"
+        die "cannot write $SETTINGS"
+    fi
+    if ! chmod 0600 "$_ps_tmp" 2>/dev/null; then
         rm -f "$_ps_tmp"
         die "cannot write $SETTINGS"
     fi
@@ -527,15 +607,24 @@ apply_settings() {
 
     ap_pkgs=
     for ap_p in $(package_names); do ap_pkgs="$ap_pkgs $ap_p"; done
+    ap_ingot_ok=1
     if [ -n "$ap_pkgs" ]; then
         set -- $ap_pkgs
         printf 'Installing with Ingot: %s\n' "$*"
-        "$INGOT_BIN" install "$@" || echo "copperinstaller: Ingot install failed" >&2
+        if ! "$INGOT_BIN" install "$@"; then
+            ap_ingot_ok=0
+            echo "copperinstaller: Ingot install failed" >&2
+        fi
     else
         printf 'No Ingot packages selected.\n'
     fi
-    save_settings
-    printf 'Start complete.\n'
+    save_settings || die "could not save $SETTINGS"
+    if [ "$ap_ingot_ok" = 1 ]; then
+        printf 'Start complete.\n'
+    else
+        printf 'Settings were saved, but the selected Ingot packages were not installed.\n' >&2
+        return 1
+    fi
 }
 
 confirm_start() {
@@ -747,43 +836,83 @@ wifi_device() {
         | awk '$1 ~ /^(wlan|wlp|wi)/ { print $1; exit }'
 }
 
-# iwctl and nmcli only offer passphrases on argv or an interactive prompt.
-# Send the command plus the secret over stdin to interactive mode, so no
-# credential ever appears in a process argument or the environment.
-iwctl_quote() {
-    printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"]/\\&/g')"
-}
-
+# iwctl reads connection passphrases from the prompt on stdin, and AP profiles
+# carry their secret in a mode-0600 file. nmcli gets the hotspot passphrase only
+# through `--ask connection up` on stdin. Nothing secret is passed on argv or
+# exported in the environment.
 iwctl_connect() { # iwctl_connect <device> <ssid> [passphrase]
     iwc_dev=$1; iwc_ssid=$2; iwc_pw=${3:-}
-    iwc_qssid=$(iwctl_quote "$iwc_ssid")
     if [ -n "$iwc_pw" ]; then
-        printf 'station %s connect %s\n%s\n' "$iwc_dev" "$iwc_qssid" "$iwc_pw" \
-            | "$IWCTL_BIN" >/dev/null 2>&1
+        printf '%s\n' "$iwc_pw" \
+            | "$IWCTL_BIN" station "$iwc_dev" connect "$iwc_ssid" >/dev/null 2>&1
     else
-        printf 'station %s connect %s\n' "$iwc_dev" "$iwc_qssid" \
-            | "$IWCTL_BIN" >/dev/null 2>&1
+        "$IWCTL_BIN" station "$iwc_dev" connect "$iwc_ssid" </dev/null >/dev/null 2>&1
     fi
     iwc_rc=$?
     iwc_pw=
-    return $iwc_rc
+    [ "$iwc_rc" -eq 0 ] || return "$iwc_rc"
+    if "$IWCTL_BIN" station "$iwc_dev" show 2>/dev/null \
+        | grep -qE '^[[:space:]]*State:[[:space:]]+connected[[:space:]]*$'; then
+        return 0
+    fi
+    echo "iwctl could not confirm $iwc_ssid is connected on $iwc_dev." >&2
+    return 1
+}
+
+valid_iwctl_profile_name() { # safe filename (without .ap) for iwd AP profiles
+    case "$1" in
+        ''|.*|*..*|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 64 ]
 }
 
 iwctl_ap_start() { # iwctl_ap_start <device> <ssid> <passphrase>
     iap_dev=$1; iap_ssid=$2; iap_pw=$3
-    iap_qssid=$(iwctl_quote "$iap_ssid")
-    printf 'ap %s start %s\n%s\n' "$iap_dev" "$iap_qssid" "$iap_pw" \
-        | "$IWCTL_BIN" >/dev/null 2>&1
-    iap_rc=$?
+    if ! valid_iwctl_profile_name "$iap_ssid"; then
+        iap_pw=
+        echo "The iwctl hotspot name may only use letters, digits, '.', '_' and '-'." >&2
+        return 1
+    fi
+    iap_dir=$(root_path var/lib/iwd/ap)
+    if ! mkdir -p "$iap_dir" || ! chmod 0700 "$iap_dir" 2>/dev/null; then
+        iap_pw=
+        echo "Could not prepare the iwd AP profile directory." >&2
+        return 1
+    fi
+    iap_tmp=$(tmp_in_dir "$iap_dir") || { iap_pw=; return 1; }
+    if ! {
+        printf '[General]\nEnable=true\n\n[Security]\nPassphrase=%s\n' "$iap_pw"
+    } > "$iap_tmp" || ! chmod 0600 "$iap_tmp" 2>/dev/null; then
+        rm -f "$iap_tmp"
+        iap_pw=
+        echo "Could not write the iwd AP profile for $iap_ssid." >&2
+        return 1
+    fi
+    iap_profile="$iap_dir/$iap_ssid.ap"
+    if ! mv -f "$iap_tmp" "$iap_profile"; then
+        rm -f "$iap_tmp"
+        iap_pw=
+        echo "Could not save the iwd AP profile for $iap_ssid." >&2
+        return 1
+    fi
     iap_pw=
+    "$IWCTL_BIN" ap "$iap_dev" start-profile "$iap_ssid" >/dev/null 2>&1
+    iap_rc=$?
     return $iap_rc
 }
 
 nmcli_hotspot_start() { # nmcli_hotspot_start <device> <ssid> <password>
     nhs_dev=$1; nhs_ssid=$2; nhs_pw=$3
+    "$NMCLI_BIN" connection delete id Copper-Hotspot >/dev/null 2>&1 || :
+    if ! "$NMCLI_BIN" connection add type wifi ifname "$nhs_dev" \
+            con-name Copper-Hotspot ssid "$nhs_ssid" \
+            802-11-wireless.mode ap ipv4.method shared ipv6.method ignore \
+            wifi-sec.key-mgmt wpa-psk >/dev/null 2>&1; then
+        nhs_pw=
+        return 1
+    fi
     printf '%s\n' "$nhs_pw" \
-        | "$NMCLI_BIN" --ask device wifi hotspot ifname "$nhs_dev" \
-            con-name Copper-Hotspot ssid "$nhs_ssid" >/dev/null 2>&1
+        | "$NMCLI_BIN" --ask connection up Copper-Hotspot >/dev/null 2>&1
     nhs_rc=$?
     nhs_pw=
     return $nhs_rc

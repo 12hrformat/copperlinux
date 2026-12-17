@@ -3,7 +3,7 @@
 #   - per-unit systemd sandbox directives and their deliberate exceptions
 #   - default-deny nftables ruleset, helper, unit and build wiring
 #   - sysctl hardening drop-in values and syntax
-#   - copper-init apply_sysctl/apply_firewall hooks and order before DHCP
+#   - systemd-only firewall/network ordering and removal of copper-init fallback
 #   - kernel hardening symbols both enabled and asserted in build.sh
 # Run: bash tests/unit-hardening-gate.sh
 
@@ -13,7 +13,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 UNITS="$REPO/iso/systemd"
 OVERLAY="$REPO/iso/rootfs-overlay"
 BUILD="$REPO/iso/build.sh"
-INIT_C="$REPO/iso/src-init/copper-init.c"
+NET_UNIT="$UNITS/copper-network.service"
 NFT_RULES="$OVERLAY/etc/copper/firewall.nft"
 SYSCTL="$OVERLAY/etc/sysctl.d/99-copper-security.conf"
 FW_HELPER="$UNITS/copper-firewall"
@@ -24,7 +24,7 @@ ok()   { echo "  ok    $1"; pass=$((pass + 1)); }
 bad()  { echo "  FAIL  $1${2:+ -- $2}"; fail=$((fail + 1)); }
 skipn(){ echo "  skip  $1"; skip=$((skip + 1)); }
 
-for f in "$BUILD" "$INIT_C" "$NFT_RULES" "$SYSCTL" "$FW_HELPER" "$FW_UNIT"; do
+for f in "$BUILD" "$NET_UNIT" "$NFT_RULES" "$SYSCTL" "$FW_HELPER" "$FW_UNIT"; do
     [ -f "$f" ] || { echo "FAIL missing $f" >&2; exit 1; }
 done
 
@@ -130,7 +130,10 @@ has_line() { grep -qF -- "$2" "$1"; }
 for pat in 'flush ruleset' 'table inet filter' 'chain input' 'policy drop' 'chain forward' \
            'chain output' 'policy accept' 'iifname "lo" accept' \
            'ct state established,related accept' 'ct state invalid drop' \
-           'ip protocol icmp icmp type echo-request accept' 'ip6 nexthdr icmpv6' \
+           'ip protocol icmp icmp type echo-request accept' \
+           'meta l4proto icmpv6 icmpv6 type {' \
+           'ip6 saddr fe80::/10 ip6 daddr ff02::/16 meta l4proto icmpv6 icmpv6 type mld-listener-query accept' \
+           'iifname "wl*" oifname != "wl*" accept' \
            'udp sport 67 udp dport 68 accept' 'udp sport 547 udp dport 546 accept'; do
     if has_line "$NFT_RULES" "$pat"; then
         ok "firewall ruleset contains: $pat"
@@ -142,6 +145,12 @@ if [ "$(grep -c 'policy drop' "$NFT_RULES")" -ge 2 ]; then
     ok "input and forward chains both default to drop"
 else
     bad "input and forward chains both default to drop" "fewer than two drop policies"
+fi
+if grep -qF 'ip6 nexthdr icmpv6' "$NFT_RULES"; then
+    bad "firewall matches ICMPv6 through the transport-protocol expression" \
+        "ip6 nexthdr skips extension headers"
+else
+    ok "firewall matches ICMPv6 through the transport-protocol expression"
 fi
 if grep -qF 'RULES=/etc/copper/firewall.nft' "$FW_HELPER" \
    && grep -qF 'exec "$NFT" -f "$RULES"' "$FW_HELPER" \
@@ -180,6 +189,17 @@ if grep -qE '^Before=.*copper-network\.service' "$FW_UNIT" \
     ok "firewall unit is ordered before network, wizard and console"
 else
     bad "firewall unit is ordered before network, wizard and console" "missing Before= edge"
+fi
+if grep -qx 'Requires=copper-firewall.service' "$NET_UNIT" \
+   && grep -qE '^After=.*copper-firewall\.service' "$NET_UNIT"; then
+    ok "copper-network requires and starts after copper-firewall"
+else
+    bad "copper-network requires and starts after copper-firewall" "missing Requires=/After= edge"
+fi
+if grep -qE '^After=.*copper-firewall\.service' "$BUILD"; then
+    ok "NetworkManager drop-in starts after copper-firewall"
+else
+    bad "NetworkManager drop-in starts after copper-firewall" "missing After= edge in build.sh"
 fi
 
 for pat in 'install -D -m 0755 "$ROOT/systemd/copper-firewall"' \
@@ -273,45 +293,25 @@ else
     ok "sysctl drop-in keeps every expected key"
 fi
 
-# ---- 4. copper-init hooks ------------------------------------------------
-ln_def_sysctl=$(grep -n '^static void apply_sysctl(void)' "$INIT_C" | cut -d: -f1)
-ln_def_fw=$(grep -n '^static void apply_firewall(void)' "$INIT_C" | cut -d: -f1)
-ln_call_sysctl=$(grep -n '^    apply_sysctl();$' "$INIT_C" | cut -d: -f1)
-ln_call_fw=$(grep -n '^    apply_firewall();$' "$INIT_C" | cut -d: -f1)
-ln_net=$(grep -n '^    bring_up_network();$' "$INIT_C" | cut -d: -f1)
-if [ -n "$ln_def_sysctl" ] && [ -n "$ln_def_fw" ] \
-   && [ -n "$ln_call_sysctl" ] && [ -n "$ln_call_fw" ] && [ -n "$ln_net" ] \
-   && [ "$ln_def_sysctl" -lt "$ln_call_sysctl" ] \
-   && [ "$ln_def_fw" -lt "$ln_call_fw" ] \
-   && [ "$ln_call_sysctl" -lt "$ln_call_fw" ] \
-   && [ "$ln_call_fw" -lt "$ln_net" ]; then
-    ok "copper-init applies sysctl then firewall before bring_up_network()"
+# ---- 4. systemd-only hardening wiring ------------------------------------
+if grep -rniE 'copper-init|apply_sysctl|apply_firewall|src-init' \
+       "$NFT_RULES" "$SYSCTL" "$FW_HELPER" "$FW_UNIT" "$NET_UNIT" >/dev/null 2>&1; then
+    bad "hardening files no longer reference the removed copper-init fallback" \
+        "$(grep -rniE 'copper-init|apply_sysctl|apply_firewall|src-init' "$NFT_RULES" "$SYSCTL" "$FW_HELPER" "$FW_UNIT" "$NET_UNIT" | head -4 | tr '\n' '|')"
 else
-    bad "copper-init applies sysctl then firewall before bring_up_network()" \
-        "defs=$ln_def_sysctl,$ln_def_fw calls=$ln_call_sysctl,$ln_call_fw net=$ln_net"
+    ok "hardening files no longer reference the removed copper-init fallback"
 fi
-for pat in '/etc/sysctl.d' 'strstr(key, "..")' '"/proc/sys/%s"' \
-           'execl(nft, "nft", "-f", rules' '/etc/copper/firewall.nft' '/usr/sbin/nft'; do
-    if grep -qF -- "$pat" "$INIT_C"; then
-        ok "copper-init contains: $pat"
-    else
-        bad "copper-init contains: $pat" "missing from copper-init.c"
-    fi
-done
-if grep -qF 'snprintf(path, sizeof path, "/proc/sys/%s", key)' "$INIT_C"; then
-    ok "copper-init writes sysctl keys under /proc/sys only"
+if [ ! -e "$REPO/iso/src-init/copper-init.c" ]; then
+    ok "deleted copper-init.c is not resurrected"
 else
-    bad "copper-init writes sysctl keys under /proc/sys only" "missing /proc/sys path construction"
+    bad "deleted copper-init.c is not resurrected" "iso/src-init/copper-init.c exists"
 fi
-if command -v gcc >/dev/null 2>&1; then
-    if gout=$(gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only "$INIT_C" 2>&1); then
-        ok "copper-init.c compiles warning-free with -Wall -Wextra -Werror"
-    else
-        bad "copper-init.c compiles warning-free with -Wall -Wextra -Werror" \
-            "$(printf '%s' "$gout" | head -3 | tr '\n' '|')"
-    fi
+if grep -qE '^ExecStart=/usr/bin/copper-firewall$' "$FW_UNIT" \
+   && grep -qE '^RemainAfterExit=yes$' "$FW_UNIT" \
+   && grep -qF 'etc/sysctl.d/99-copper-security.conf' "$BUILD"; then
+    ok "systemd loads the firewall unit and stages the sysctl drop-in"
 else
-    skipn "no gcc on host; copper-init.c compile check skipped"
+    bad "systemd loads the firewall unit and stages the sysctl drop-in" "missing oneshot unit or staged sysctl file"
 fi
 
 # ---- 5. kernel hardening symbols enabled and asserted --------------------

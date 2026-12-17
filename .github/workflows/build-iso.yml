@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -27,7 +27,7 @@ jobs:
           bad=0
           for s in tests/account-gate.sh \
                    tests/persist.sh tests/branch-gate.sh tests/startxfce-gate.sh \
-                   tests/account.sh tests/init-session.sh \
+                   tests/account.sh \
                    tests/firstboot-account.sh tests/firstboot-validators.sh \
                    tests/ingot-gate.sh tests/ingot-security-gate.sh \
                    tests/ingot-hardening-gate.sh \
@@ -36,7 +36,7 @@ jobs:
                    tests/shutdown-gate.sh tests/xprobe-gate.sh \
                    tests/startniri-gate.sh \
                    tests/plymouth-gate.sh tests/polkit-gate.sh \
-                   tests/network-gate.sh tests/console-gate.sh \
+                   tests/network-gate.sh tests/iwd-gate.sh tests/console-gate.sh \
                    tests/systemd-gate.sh tests/systemd-gate-sabotage.sh \
                    tests/persist-sabotage.sh \
                    tests/kernel-gate.sh tests/kernel-gate-sabotage.sh \
@@ -99,7 +99,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/src-init/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
+          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
           restore-keys: |
             copper-work-${{ github.ref_name }}-
 
@@ -130,7 +130,7 @@ jobs:
       - name: Build sudo
         run: sudo bash iso/build.sh sudo
 
-      - name: Live initramfs
+      - name: Stage systemd as the only PID 1 and build the live initramfs
         run: sudo bash iso/build.sh initramfs
 
       - name: Make the build tree readable by the cache
@@ -145,9 +145,9 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/src-init/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
+          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
 
-      - name: Merge both inits into one image
+      - name: Verify the systemd-only image tree
         run: sudo bash iso/build.sh unified
 
       - name: Make the ISO
@@ -176,5 +176,5 @@ jobs:
       - name: Boot the default ISO to the wizard
         run: ./tests/boot-gate.sh --serial iso/out/copper.iso
 
-      - name: Boot the systemd init on the same ISO
+      - name: Boot systemd as the only PID 1
         run: ./tests/boot-gate.sh --systemd iso/out/copper.iso

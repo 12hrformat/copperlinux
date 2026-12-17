@@ -126,22 +126,25 @@ for fs in iso9660 squashfs ntfs ntfs3 udf; do
     fi
 done
 
-# No TYPE= from blkid: fallbacks may only try with rw,nosuid,nodev.
+# No TYPE= from blkid: the device is refused, never mounted by guessing.
 reset_logs; FAKE_BLKID=""; FAKE_FAIL_ALL=0; export FAKE_BLKID FAKE_FAIL_ALL
-if _upper_mount /dev/fake && grep -qF -- "-o rw,nosuid,nodev /dev/fake $TMP/upper" "$MOUNT_LOG"; then
-    ok "blkid-less device mounts with rw,nosuid,nodev"
+if _upper_mount /dev/fake; then
+    bad "untyped device is refused as persistence" "accepted it"
+elif [ -s "$MOUNT_LOG" ]; then
+    bad "untyped device is refused as persistence" "attempted mount: $(cat "$MOUNT_LOG")"
+elif grep -qF "no filesystem type" "$NOTICE_LOG"; then
+    ok "untyped device is refused as persistence"
 else
-    bad "blkid-less device mounts with rw,nosuid,nodev" "$(cat "$MOUNT_LOG" 2>/dev/null)"
+    bad "untyped device is refused as persistence" "no notice naming the missing type"
 fi
 
 reset_logs; FAKE_BLKID=""; FAKE_FAIL_ALL=1; export FAKE_BLKID FAKE_FAIL_ALL
 if _upper_mount /dev/fake; then
-    bad "failing fallbacks return nonzero" "returned success"
-elif [ "$(wc -l < "$MOUNT_LOG")" -eq 3 ] \
-     && ! grep -qv -- '-o rw,nosuid,nodev' "$MOUNT_LOG"; then
-    ok "every fallback mount carries rw,nosuid,nodev"
+    bad "untyped device under failing mounts returns nonzero" "returned success"
+elif [ -s "$MOUNT_LOG" ]; then
+    bad "untyped device under failing mounts returns nonzero" "attempted mount: $(cat "$MOUNT_LOG")"
 else
-    bad "every fallback mount carries rw,nosuid,nodev" "$(cat "$MOUNT_LOG")"
+    ok "untyped device under failing mounts returns nonzero without mounting"
 fi
 FAKE_BLKID=""; FAKE_FAIL_ALL=0; export FAKE_BLKID FAKE_FAIL_ALL
 

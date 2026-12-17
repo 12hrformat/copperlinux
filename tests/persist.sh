@@ -38,7 +38,8 @@ command -v unshare >/dev/null 2>&1 || { echo "FAIL : unshare not available" >&2;
 rm -rf "$ROOT"
 mkdir -p "$ROOT/etc" "$ROOT/home" "$ROOT/mnt" "$ROOT/bin" "$ROOT/calls" \
          "$ROOT/var/lib/copper" \
-         "$ROOT/sys/block/sdy" "$ROOT/sys/block/sdz" "$ROOT/sys/block/sr0"
+         "$ROOT/sys/block/sdy" "$ROOT/sys/block/sdz" "$ROOT/sys/block/sr0" \
+         "$ROOT/sys/block/mmcblk0boot0" "$ROOT/sys/block/mmcblk0rpmb"
 
 # Build the wizard from the real source, so the test tracks shipped code.
 if ! gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
@@ -65,6 +66,9 @@ printf 'media=/dev/sdz1\nupper=ram\n' > "$ROOT/var/lib/copper/live-boot"
 echo 41943040 > "$ROOT/sys/block/sdy/size"   # 20 GiB, spare: the one to offer
 echo 83886080 > "$ROOT/sys/block/sdz/size"   # 40 GiB, but it is the medium
 echo 1048576  > "$ROOT/sys/block/sr0/size"   # the disc; never a disk to offer
+# eMMC hardware partitions: whole block devices in sysfs, never wipeable disks.
+echo 4194304  > "$ROOT/sys/block/mmcblk0boot0/size"
+echo 4194304  > "$ROOT/sys/block/mmcblk0rpmb/size"
 
 # Stub mkfs records its command line; no device is ever formatted.
 cat > "$ROOT/bin/mkfs.ext4" <<EOF
@@ -75,13 +79,10 @@ EOF
 chmod +x "$ROOT/bin/mkfs.ext4"
 
 # Stub blkid distinguishes "has a filesystem" from "is Copper's": case 9 needs
-# a disk that answers yes to one and no to the other. A probe that fails (exit
-# 1) stands in for an unreadable disk or a broken blkid; the wizard must treat
-# that as "unknown", never as "blank".
+# a disk that answers yes to one and no to the other.
 cat > "$ROOT/bin/blkid" <<EOF
 #!/bin/sh
-if [ -f "$ROOT/blkid-fails" ]; then
-    echo "blkid: cannot open \$1" >&2
+if [ -f "$ROOT/fail-probe" ] && grep -qx "\$1" "$ROOT/fail-probe"; then
     exit 1
 fi
 if [ -f "$ROOT/is-copper" ] && grep -qx "\$1" "$ROOT/is-copper"; then
@@ -116,6 +117,7 @@ run_wizard() {
     cp "$ROOT/group.base"  "$ROOT/etc/group"
     cp "$ROOT/shadow.base" "$ROOT/etc/shadow"
     rm -rf "$ROOT/home"/* "$ROOT/etc/copper-firstboot.done"
+    firstboot_timeout=${COPPER_FIRSTBOOT_TIMEOUT:-15}
     out=$(unshare --mount --uts --propagation private /bin/sh -c "
         mount --bind '$ROOT/var'  /var  || exit 1
         mount --bind '$ROOT/sys'  /sys  || exit 1
@@ -128,6 +130,7 @@ run_wizard() {
         export COPPER_PERSIST_NO_REBOOT=1
         export COPPER_PERSIST_CARRY_ROOT='$CARRY_ROOT'
         export COPPER_BUSYBOX='$ROOT/bin/busybox'
+        export COPPER_FIRSTBOOT_TIMEOUT='$firstboot_timeout'
         exec python3 '$ROOT/driver.py' '$WIZ' \"\$@\"
     " sh "$@" 2>&1)
     rc=$?
@@ -181,6 +184,12 @@ if printf '%s' "$out" | grep -q 'sr0'; then
     show
 else
     ok "the disc sr0 was never offered"
+fi
+if printf '%s' "$out" | grep -q 'mmcblk0boot0\|mmcblk0rpmb'; then
+    bad "an eMMC hardware partition was offered as a disk to erase"
+    show
+else
+    ok "eMMC hardware partitions were never offered"
 fi
 
 if grep -q -- '-q -F -L COPPER /dev/sdy' "$ROOT/calls/mkfs"; then
@@ -486,68 +495,40 @@ fi
 rm -rf "$ROOT/sys/block/xvda" "$ROOT/sys/block/pmem0" \
        "$ROOT/sys/block/dasda" "$ROOT/sys/block/zram0"
 
-# 12b. eMMC exposes mmcblk0boot0/mmcblk0rpmb as whole devices. Neither is
-# storage: boot0 holds the bootloader area and rpmb is replay-protected.
-# Formatting either can leave the board unbootable, so with only the real
-# blank sdy left the wizard must take sdy and never name the hardware areas.
-mkdir -p "$ROOT/sys/block/mmcblk0boot0" "$ROOT/sys/block/mmcblk0rpmb"
-echo 1048576 > "$ROOT/sys/block/mmcblk0boot0/size"
-echo 524288  > "$ROOT/sys/block/mmcblk0rpmb/size"
-run_wizard "Press Enter to continue|"
-if printf '%s' "$out" | grep -q 'mmcblk0boot0\|mmcblk0rpmb'; then
-    bad "an eMMC hardware partition was offered as a disk to erase"
-    show
-else
-    ok "eMMC boot and rpmb hardware partitions were never offered"
-fi
-if grep -q -- '-q -F -L COPPER /dev/sdy' "$ROOT/calls/mkfs"; then
-    ok "with only the hardware partitions hidden, the real spare was still taken"
-else
-    bad "the eMMC hardware partitions made the wizard skip the real spare"
-    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
-fi
-if printf '%s' "$out" | grep -q 'Disk to keep files on'; then
-    bad "the eMMC hardware partitions forced a pointless disk list"
-    show
-else
-    ok "no disk list from devices that are not storage"
-fi
-rm -rf "$ROOT/sys/block/mmcblk0boot0" "$ROOT/sys/block/mmcblk0rpmb"
-
-# 12c. the real eMMC/SD whole disk is still a candidate: mmcblk<digits> is
-# storage, and the hardware-partition guard must not reject it too.
-mv "$ROOT/sys/block/sdy" "$ROOT/sdy.off"
-mkdir -p "$ROOT/sys/block/mmcblk0"
-echo 20971520 > "$ROOT/sys/block/mmcblk0/size"
-run_wizard "Press Enter to continue|"
-if grep -q -- '-q -F -L COPPER /dev/mmcblk0' "$ROOT/calls/mkfs"; then
-    ok "a real eMMC whole disk was offered and formatted"
-else
-    bad "the eMMC guard also rejected the real eMMC disk"
-    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
-    show
-fi
-rm -rf "$ROOT/sys/block/mmcblk0"
-mv "$ROOT/sdy.off" "$ROOT/sys/block/sdy"
-
-# 12d. a filesystem probe that fails is not an empty disk. An unreadable disk
-# or a broken blkid once read as "no filesystem" and the single-disk path
-# formatted it without a question. Unknown must go to the ERASE list.
-: > "$ROOT/blkid-fails"
-run_wizard "Disk to keep files on|" \
+# 12b. A second partition on the boot USB can hold persistence. The ISO
+# partition itself remains excluded and choosing the sibling still requires
+# typing ERASE because it is an existing partition.
+mkdir -p "$ROOT/sys/block/sdz/sdz1" "$ROOT/sys/block/sdz/sdz2" \
+         "$ROOT/sys/class/block/sdz1" "$ROOT/sys/class/block/sdz2"
+echo 1 > "$ROOT/sys/block/sdz/sdz1/partition"
+echo 2 > "$ROOT/sys/block/sdz/sdz2/partition"
+echo 1 > "$ROOT/sys/class/block/sdz1/partition"
+echo 2 > "$ROOT/sys/class/block/sdz2/partition"
+echo 1048576 > "$ROOT/sys/class/block/sdz1/size"
+echo 20971520 > "$ROOT/sys/class/block/sdz2/size"
+run_wizard "Disk to keep files on|sdz2" \
+           "Type ERASE (capital letters) to go ahead|ERASE" \
            "Press Enter to continue|"
-if printf '%s' "$out" | grep -q 'Disk to keep files on'; then
-    ok "a disk whose filesystem probe failed was listed, not taken"
+if printf '%s' "$out" | grep -q 'sdz2'; then
+    ok "the unused sibling partition on the boot USB was offered"
 else
-    bad "a failed filesystem probe was read as an empty disk"
+    bad "the unused sibling partition on the boot USB was not offered"
     show
 fi
-if [ -s "$ROOT/calls/mkfs" ]; then
-    bad "a disk was formatted after its filesystem probe failed: $(cat "$ROOT/calls/mkfs")"
+if grep -q -- '-q -F -L COPPER /dev/sdz2' "$ROOT/calls/mkfs"; then
+    ok "USB persistence formatted only the selected sibling partition"
 else
-    ok "nothing was formatted when the filesystem probe failed"
+    bad "USB persistence did not format the selected sibling partition"
+    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
 fi
-rm -f "$ROOT/blkid-fails"
+if grep -q -- '-q -F -L COPPER /dev/sdz1' "$ROOT/calls/mkfs" || \
+   grep -q -- '-q -F -L COPPER /dev/sdz ' "$ROOT/calls/mkfs"; then
+    bad "USB persistence touched the boot partition or whole boot device"
+else
+    ok "USB persistence left the boot partition and whole device untouched"
+fi
+rm -rf "$ROOT/sys/block/sdz/sdz1" "$ROOT/sys/block/sdz/sdz2" \
+       "$ROOT/sys/class/block/sdz1" "$ROOT/sys/class/block/sdz2"
 
 # 13. the answers must be carried into the disk's upper/ directory, which is the
 # overlay upperdir /init points at on the next boot. The disk root is never read
@@ -591,6 +572,59 @@ else
     show
 fi
 
+# 13b. eMMC: a whole card (mmcblk<digits>) is a legitimate disk to offer, but
+# the hardware boot/RPMB partitions (mmcblk0boot0, mmcblk0rpmb) must never be
+# listed or chosen. They are present in the baseline fake sysfs above.
+mkdir -p "$ROOT/sys/block/mmcblk0"
+echo 41943040 > "$ROOT/sys/block/mmcblk0/size"
+run_wizard "Disk to keep files on|mmcblk0" \
+           "Type ERASE (capital letters) to go ahead|ERASE" \
+           "Press Enter to continue|"
+if printf '%s' "$out" | grep -q 'mmcblk0boot0\|mmcblk0rpmb'; then
+    bad "an eMMC hardware partition was offered as a disk to erase"
+    show
+else
+    ok "eMMC hardware partitions were excluded from the disk list"
+fi
+if printf '%s' "$out" | grep -q 'mmcblk0 '; then
+    ok "the whole eMMC card mmcblk0 was offered"
+else
+    bad "the whole eMMC card mmcblk0 was not offered"
+    show
+fi
+if grep -q -- '-q -F -L COPPER /dev/mmcblk0' "$ROOT/calls/mkfs"; then
+    ok "the chosen whole eMMC card was formatted"
+else
+    bad "the chosen whole eMMC card was not formatted"
+    printf '      calls recorded: %s\n' "$(cat "$ROOT/calls/mkfs" 2>/dev/null || echo none)"
+fi
+if grep -q -- 'mmcblk0boot0\|mmcblk0rpmb' "$ROOT/calls/mkfs"; then
+    bad "an eMMC hardware partition was offered as a disk to erase"
+else
+    ok "no eMMC hardware partition was formatted"
+fi
+rm -rf "$ROOT/sys/block/mmcblk0"
+
+# 13c. a failed filesystem probe must never look like an empty disk. Status 2
+# means "no filesystem"; any other nonzero status is inconclusive and must
+# require the explicit ERASE path.
+echo /dev/sdy > "$ROOT/fail-probe"
+run_wizard "Disk to keep files on|" \
+           "Press Enter to continue|"
+rm -f "$ROOT/fail-probe"
+if printf '%s' "$out" | grep -q 'Disk to keep files on'; then
+    ok "a failed filesystem probe was treated as present data"
+else
+    bad "a failed filesystem probe was read as an empty disk"
+    show
+fi
+if [ -s "$ROOT/calls/mkfs" ]; then
+    bad "the disk was formatted after its filesystem probe failed"
+    show
+else
+    ok "nothing was formatted when the filesystem probe failed"
+fi
+
 # 14. The boot device itself is never a writable upper, but a deliberately
 # pre-labelled COPPER partition beside the ISO on the same USB stick is safe.
 # Exercise /init's real candidate predicate against a fake sysfs device tree.
@@ -610,14 +644,8 @@ mknod "$INIT_TREE/dev/sda" b 8 0
 mknod "$INIT_TREE/dev/sda1" b 8 1
 mknod "$INIT_TREE/dev/sda2" b 8 2
 mknod "$INIT_TREE/dev/sdb" b 8 16
-# Example: /init resolves a by-label link with busybox readlink before deciding
-# whether a device is the boot medium. The image always has /bin/busybox; a
-# test host may not, so the shim created above stands in for it, the same way
-# the carry case does. Without that, readlink fails and every candidate is
-# rejected, which is safe in the image but proves nothing here.
 sed -n '/^_upper_use_candidate() {/,/^}/p' "$REPO/iso/live/init" \
-    | sed "s#/sys/class/block#$BLOCK_TREE#g; s#/bin/busybox#$ROOT/bin/busybox#g" \
-    > "$INIT_TREE/candidate.sh"
+    | sed "s#/sys/class/block#$BLOCK_TREE#g" > "$INIT_TREE/candidate.sh"
 if [ ! -s "$INIT_TREE/candidate.sh" ]; then
     bad "could not load /init's live-media protection predicate"
 else

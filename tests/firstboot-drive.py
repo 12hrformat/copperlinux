@@ -52,6 +52,12 @@ if _admin_answer is not None:
     STEPS = [(p, _admin_answer if p.startswith("Give this account") else a)
              for p, a in STEPS]
 
+# Tests can choose the login name too (plain-mode prompt runs).
+_login_name = os.environ.get("FIRSTBOOT_USER")
+if _login_name is not None:
+    STEPS = [(p, _login_name if p.startswith("Pick a login name") else a)
+             for p, a in STEPS]
+
 # Extra prompts to answer after the form, each "prompt|answer". account.sh
 # passes none and gets exactly the old run; tests/persist.sh uses them to drive
 # the persistence page, whose prompts differ from run to run (a disk may or may
@@ -59,6 +65,35 @@ if _admin_answer is not None:
 for _arg in sys.argv[2:]:
     _prompt, _, _answer = _arg.partition("|")
     STEPS.append((_prompt, _answer))
+
+try:
+    _timeout = float(os.environ.get("COPPER_FIRSTBOOT_TIMEOUT", "120"))
+except ValueError:
+    _timeout = 120.0
+if _timeout <= 0:
+    _timeout = 120.0
+
+# Plain mode: same ordered answers, no pty. Used to exercise prompts shown when
+# stdin/stdout is not a terminal (for example the administrator y/n question).
+if os.environ.get("FIRSTBOOT_PLAIN"):
+    import subprocess
+    payload = "\n".join(answer for _, answer in STEPS) + "\n"
+    try:
+        proc = subprocess.run([BIN], input=payload, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True,
+                              start_new_session=True, timeout=_timeout)
+    except subprocess.TimeoutExpired as exc:
+        print("=== plain run timed out")
+        if exc.stdout:
+            print(exc.stdout if isinstance(exc.stdout, str)
+                  else exc.stdout.decode("utf-8", "replace"))
+        sys.exit(3)
+    print("=== transcript ===")
+    for line in proc.stdout.splitlines():
+        if line.rstrip():
+            print(f"  | {line.rstrip()}")
+    print(f"\n=== plain run exit {proc.returncode}")
+    sys.exit(proc.returncode)
 
 master, slave = pty.openpty()
 
@@ -85,7 +120,7 @@ out = bytearray()
 step = 0
 search_from = 0
 sent_at = 0.0
-deadline = time.time() + 120
+deadline = time.time() + _timeout
 exited = False
 
 while time.time() < deadline:

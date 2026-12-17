@@ -1,0 +1,41 @@
+#!/bin/sh
+# Copper Linux tty1 console launcher.
+#
+# The first-boot wizard writes /etc/copper-firstboot.done (login name on the
+# first line) and is ordered before this service. Once that marker names a
+# real account, autologin it: the user asked for a shell, not another prompt.
+# Before the wizard, or if it failed, there is no account to autologin, so
+# fall back to a plain login prompt instead of looping on a bad agetty.
+#
+# --noclear is deliberate: boot and systemd messages stay visible on tty1.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+user=
+marker=${COPPER_USER_MARKER:-/etc/copper-firstboot.done}
+
+if [ -r "$marker" ]; then
+    user=$(sed -n '1p' "$marker" 2>/dev/null | tr -d '[:space:]')
+fi
+
+if [ -n "$user" ] && [ "$user" != root ] && id "$user" >/dev/null 2>&1; then
+    # The login is autologged in without PAM, so no session manager creates
+    # XDG_RUNTIME_DIR. Prepare a root-owned parent and a private user directory
+    # before agetty drops privileges; profile scripts export it to the session.
+    uid=$(id -u "$user") || uid=
+    gid=$(id -g "$user") || gid=
+    case "$uid:$gid" in
+        *[!0-9:]*|:*) ;;
+        *)
+            runtime=/run/user/$uid
+            if [ ! -L /run/user ] && [ ! -L "$runtime" ]; then
+                install -d -o 0 -g 0 -m 0755 /run/user 2>/dev/null || :
+                install -d -o "$uid" -g "$gid" -m 0700 "$runtime" 2>/dev/null || :
+            fi
+            ;;
+    esac
+    exec /sbin/agetty --noclear --autologin "$user" tty1 linux
+fi
+
+exec /sbin/agetty --noclear tty1 linux

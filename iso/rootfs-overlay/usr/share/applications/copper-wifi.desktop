@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Copper Wi-Fi
+Comment=Scan, connect, or create a Wi-Fi hotspot
+Exec=xfce4-terminal --title=Copper-Wi-Fi --command="sudo /usr/bin/copper-wifi"
+Icon=network-wireless
+Terminal=false
+Categories=Network;Settings;

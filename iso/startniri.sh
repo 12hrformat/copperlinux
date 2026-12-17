@@ -68,8 +68,8 @@ if [ "$(id -u)" = 0 ]; then SUDO=; fi
 
 say() { printf 'startniri: %s\n' "$1"; }
 
-# libseat serves only clients in _seatd. The niri stage creates the group,
-# copper-init recreates it at boot, and both it and the wizard add the user;
+# libseat serves only clients in _seatd. The image creates the group and the
+# first-boot wizard adds the user;
 # a session already logged in without it gets a dead pointer and no keyboard.
 if ! id -nG 2>/dev/null | grep -qw _seatd; then
     say "warning: this account is not in the _seatd group, so input may not work"
@@ -78,8 +78,8 @@ fi
 
 # seatd access alone is not enough: libinput drops devices libudev calls
 # uninitialized, and drops ones whose only tag is ID_INPUT, not ID_INPUT_*.
-# No udev daemon here, so PID 1 writes one record per input device at boot
-# (seed_udev_input_db in copper-init.c); name which device and half failed.
+# systemd-udevd populates the records libinput uses; name a missing device or
+# record so the service failure can be diagnosed.
 if [ -d "$INPUT_SYS" ] && ! ls "$UDEV_DATA"/c* >/dev/null 2>&1; then
     say "warning: no libudev records under $UDEV_DATA, so libinput will"
     say "  take no input device and the session will have a dead pointer and no"
@@ -121,10 +121,8 @@ elif [ -d "$INPUT_SYS" ]; then
 '
         for line in $listed; do say "$line"; done
         IFS=$oldifs
-        say "  PID 1 writes each record from the device's sysfs capabilities"
-        say "  (seed_udev_input_db in copper-init.c), so a line above with no"
-        say "  ID_INPUT_* is a device it read no capabilities out of, and a"
-        say "  device that is not listed at all had no event node to write."
+    say "  systemd-udevd creates these records from sysfs; check"
+    say "  systemd-udevd.service and the device's udev properties."
     fi
 fi
 
