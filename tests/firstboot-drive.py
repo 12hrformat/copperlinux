@@ -42,8 +42,15 @@ STEPS = [
     ("Type it once more to be sure",  "rootpw1"),
     ("Set your own password",         "userpw1"),
     ("Type it once more to be sure",  "userpw1"),
+    ("Give this account administrator rights?", "y"),
     ("Timezone, e.g. Europe/London",  "UTC"),
 ]
+
+# Tests can drive a non-administrator account (FIRSTBOOT_ADMIN=n or y).
+_admin_answer = os.environ.get("FIRSTBOOT_ADMIN")
+if _admin_answer is not None:
+    STEPS = [(p, _admin_answer if p.startswith("Give this account") else a)
+             for p, a in STEPS]
 
 # Extra prompts to answer after the form, each "prompt|answer". account.sh
 # passes none and gets exactly the old run; tests/persist.sh uses them to drive

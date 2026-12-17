@@ -2486,8 +2486,15 @@ build_sudo() {
 # bring the tree back as uid 1000, making setuid elevate to that user instead of root.
   chown 0:0 "$TGT/usr/bin/sudo"
   chmod 4755 "$TGT/usr/bin/sudo"
-  mkdir -p "$TGT/run/sudo" "$TGT/etc/sudoers.d"
-  install -m 0440 "$ROOT/sudo/sudoers" "$TGT/etc/sudoers"
+  mkdir -p "$TGT/run/sudo" "$TGT/etc/sudoers.d" "$TGT/var/log"
+  chown 0:0 "$TGT/etc/sudoers.d" "$TGT/var/log"
+  chmod 0750 "$TGT/etc/sudoers.d"
+  chmod 0755 "$TGT/var/log"
+  install -m 0440 -o 0 -g 0 "$ROOT/sudo/sudoers" "$TGT/etc/sudoers"
+  # The sudoers Defaults logfile=... target; create it root-only so a
+  # pre-existing file or symlink cannot redirect sudo's audit log.
+  rm -f "$TGT/var/log/sudo.log"
+  install -m 0600 -o 0 -g 0 /dev/null "$TGT/var/log/sudo.log"
 
   # ---- gates -------------------------------------------------------------
   # The chroot gate is the honest test: the loader resolves, the glibc

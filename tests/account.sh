@@ -72,8 +72,16 @@ cp -a /etc/. "$ROOT/etc/" 2>/dev/null
 # no terminating newline -- the condition that caused the original bug.
 printf 'root:x:0:0:root:/root:/bin/sh\nseeduser:x:1000:1000:Seed User:/home/seeduser:/bin/sh\n' \
     > "$ROOT/etc/passwd"
-printf 'root:x:0:\nseedgroup:x:1000:\n' > "$ROOT/etc/group"
+printf 'root:x:0:\nseedgroup:x:1000:\nwheel:x:10:\n' > "$ROOT/etc/group"
 printf 'root:!:19000:0:99999:7:::\nseeduser:!:19000:0:99999:7:::\n' > "$ROOT/etc/shadow"
+
+# The assertions below target create_user_direct(), the fallback used when
+# busybox adduser fails. On a host with a working /bin/busybox, adduser would
+# take the other path (and chpasswd would replace the locked shadow field), so
+# hide busybox inside this private mount namespace to exercise the fallback
+# deterministically on every host.
+printf '#!/bin/sh\nexit 1\n' > "$ROOT/no-busybox"
+chmod +x "$ROOT/no-busybox"
 
 # Guarantee it: the writes above end with newlines, which is the *healthy* state,
 # so strip the final byte to create the fault we are testing for.
@@ -87,6 +95,9 @@ echo
 # ---------------------------------------------------------------- run it
 out=$(unshare --mount --propagation private /bin/sh -c "
     mount --bind '$ROOT/etc' /etc || { echo 'bind mount failed'; exit 1; }
+    if [ -e /bin/busybox ]; then
+        mount --bind '$ROOT/no-busybox' /bin/busybox || true
+    fi
     cd /tmp
     exec python3 '$DRIVER' '$WIZ'
 " 2>&1)
@@ -177,6 +188,12 @@ if [ -n "$bo_uid" ]; then
         ok "/etc/shadow has a locked bo entry"
     else
         bad "/etc/shadow has no bo entry"
+    fi
+
+    if grep -Eq '^wheel:x:10(:|.*[:,])bo([,:]|$)' "$ROOT/etc/group"; then
+        ok "administrator answer put bo in the wheel group"
+    else
+        bad "administrator answer did not put bo in the wheel group"
     fi
 
     home=$(printf '%s' "$bo_line" | cut -d: -f6)
