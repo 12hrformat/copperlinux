@@ -2,18 +2,73 @@
  * uid 0 with a user's HOME made Firefox refuse to start. Requires root, uses an
  * existing account. tests/init-session.sh compiles this with copper-init.c. */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <grp.h>
+#include <unistd.h>
+
+/* Failure-injection hooks: copper-init.c calls initgroups/setgid/setuid
+   through these wrappers so the test can force each transition to fail or to
+   report success without actually changing the process credentials. */
+extern int initgroups(const char *user, gid_t group);
+extern int setgid(gid_t gid);
+extern int setuid(uid_t uid);
+
+static int hook_fail_initgroups;
+static int hook_fail_setgid;
+static int hook_fail_setuid;
+static int hook_noop_setuid;
+static int hook_keep_group0;
+
+static int hook_initgroups(const char *user, gid_t group);
+static int hook_setgid(gid_t gid);
+static int hook_setuid(uid_t uid);
+
+#define initgroups hook_initgroups
+#define setgid hook_setgid
+#define setuid hook_setuid
 #define main copper_init_main
 /* reboot(2) is faked so failure tests cannot reboot the host. updated by farcrowx, bug 33, tests/init-session.c */
 #define reboot fake_reboot
 #include "copper-init.c"
 #undef reboot
 #undef main
+#undef setuid
+#undef setgid
+#undef initgroups
 
 static int fails;
 
 /* Stub reboot returns EPERM, as a real refusal would. */
 static int fake_reboot_how = -1;
 int fake_reboot(int how) { fake_reboot_how = how; errno = EPERM; return -1; }
+
+int hook_initgroups(const char *user, gid_t group) {
+    if (hook_fail_initgroups) { errno = EPERM; return -1; }
+    if (initgroups(user, group) != 0) return -1;
+    if (hook_keep_group0) {
+        int n = getgroups(0, NULL);
+        if (n < 0) return -1;
+        gid_t *g = calloc((size_t)n + 1, sizeof *g);
+        if (!g) { errno = ENOMEM; return -1; }
+        if (n > 0 && getgroups(n, g) != n) { free(g); errno = EINVAL; return -1; }
+        g[n] = 0;
+        int rc = setgroups(n + 1, g);
+        free(g);
+        if (rc != 0) return -1;
+    }
+    return 0;
+}
+int hook_setgid(gid_t gid) {
+    if (hook_fail_setgid) { errno = EPERM; return -1; }
+    return setgid(gid);
+}
+int hook_setuid(uid_t uid) {
+    if (hook_fail_setuid) { errno = EPERM; return -1; }
+    if (hook_noop_setuid) return 0;
+    return setuid(uid);
+}
 
 static void ok(const char *what) { printf("ok   %s\n", what); }
 static void bad(const char *what) { printf("FAIL %s\n", what); fails++; }
@@ -224,6 +279,92 @@ int main(void) {
     }
     unlink(marker);
 
+    /* The console session must never be root, even if the marker names it. */
+    fd = open(marker, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd >= 0) {
+        dprintf(fd, "root\n");
+        close(fd);
+        if (!session_from_marker(marker, &n)) {
+            printf("ok   a marker naming root is rejected\n");
+        } else {
+            printf("FAIL a marker naming root was accepted (root session)\n");
+            fails++;
+        }
+        unlink(marker);
+    }
+
+    /* Login names are single tokens: no dash/plus lead, no paths or spaces. */
+    {
+        static const char *const bad_names[] = {
+            "-root", "+root", "../root", "root/../nobody", "bob smith",
+            "root:x", "", NULL
+        };
+        int all_rejected = 1;
+        for (int i = 0; bad_names[i]; i++) {
+            char content[128];
+            snprintf(content, sizeof content, "%s\n", bad_names[i]);
+            fd = open(marker, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+            if (fd < 0) { all_rejected = 0; break; }
+            dprintf(fd, "%s", content);
+            close(fd);
+            if (session_from_marker(marker, &n)) all_rejected = 0;
+            unlink(marker);
+        }
+        if (all_rejected) {
+            printf("ok   path-like, option-like, spaced and empty marker names are rejected\n");
+        } else {
+            printf("FAIL a malformed marker name was accepted\n");
+            fails++;
+        }
+    }
+
+    /* The marker must be a root-owned regular file with no group/other write. */
+    if (s.ok) {
+        fd = open(marker, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd >= 0) {
+            dprintf(fd, "%s\n", name);
+            close(fd);
+            chmod(marker, 0666);
+            int loose_ok = session_from_marker(marker, &n);
+            chmod(marker, 0600);
+            int tight_ok = session_from_marker(marker, &n);
+            if (!loose_ok && tight_ok) {
+                printf("ok   a group/other-writable marker is rejected\n");
+            } else {
+                printf("FAIL marker mode check (loose=%d tight=%d)\n",
+                       loose_ok, tight_ok);
+                fails++;
+            }
+
+            char linkpath[320];
+            snprintf(linkpath, sizeof linkpath, "%s.link", marker);
+            unlink(linkpath);
+            if (symlink(marker, linkpath) == 0) {
+                if (!session_from_marker(linkpath, &n)) {
+                    printf("ok   a symlinked marker is rejected\n");
+                } else {
+                    printf("FAIL a symlinked marker was accepted\n");
+                    fails++;
+                }
+                unlink(linkpath);
+            }
+
+            if (chown(marker, pw->pw_uid, pw->pw_gid) == 0) {
+                if (!session_from_marker(marker, &n)) {
+                    printf("ok   a marker owned by a non-root account is rejected\n");
+                } else {
+                    printf("FAIL a non-root-owned marker was accepted\n");
+                    fails++;
+                }
+                (void)chown(marker, 0, 0);
+            } else {
+                printf("skip non-root-owned marker check: chown: %s\n",
+                       strerror(errno));
+            }
+            unlink(marker);
+        }
+    }
+
     /* dbus-daemon --system refuses to start without the messagebus account
        its system.conf names, and polkitd drops to polkitd. The package
        postinsts that would create them do not run in this build, so
@@ -315,7 +456,7 @@ int main(void) {
     if (s.ok) {
         pid_t pid = fork();
         if (pid == 0) {
-            drop_to_session(&s);
+            if (drop_to_session(&s) != 0)                       _exit(10);
             if (getuid() != s.uid || geteuid() != s.uid)        _exit(11);
             if (getgid() != s.gid || getegid() != s.gid)        _exit(12);
             const char *h = getenv("HOME");
@@ -334,6 +475,109 @@ int main(void) {
             printf("FAIL drop_to_session lands the child on the session user "
                    "(exit %d)\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
             fails++;
+        }
+    }
+
+    /* Fail closed: each failed or ineffective transition must return nonzero.
+       Each case runs in its own child because a partial drop cannot be undone. */
+    if (s.ok) {
+        struct {
+            const char *what;
+            int *flag;
+        } drops[] = {
+            { "a failed initgroups()", &hook_fail_initgroups },
+            { "a failed setgid()", &hook_fail_setgid },
+            { "a failed setuid()", &hook_fail_setuid },
+            { "a setuid() that reports success without taking effect", &hook_noop_setuid },
+            { "a supplementary group 0 surviving the drop", &hook_keep_group0 },
+        };
+        for (size_t i = 0; i < sizeof drops / sizeof drops[0]; i++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                hook_fail_initgroups = hook_fail_setgid = hook_fail_setuid = 0;
+                hook_noop_setuid = hook_keep_group0 = 0;
+                *drops[i].flag = 1;
+                int rc = drop_to_session(&s);
+                _exit(rc == 0 ? 0 : 7);
+            }
+            int st = 0;
+            if (pid > 0) waitpid(pid, &st, 0);
+            if (pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 7) {
+                printf("ok   drop_to_session refuses %s\n", drops[i].what);
+            } else {
+                printf("FAIL drop_to_session did not refuse %s (exit %d)\n",
+                       drops[i].what, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+                fails++;
+            }
+        }
+
+        /* An invalid session (s.ok == 0) must also be refused. */
+        {
+            pid_t pid = fork();
+            if (pid == 0) {
+                struct session bad = s;
+                bad.ok = 0;
+                _exit(drop_to_session(&bad) == 0 ? 0 : 7);
+            }
+            int st = 0;
+            if (pid > 0) waitpid(pid, &st, 0);
+            if (pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 7) {
+                printf("ok   drop_to_session refuses an unmarked session\n");
+            } else {
+                printf("FAIL drop_to_session did not refuse an unmarked session\n");
+                fails++;
+            }
+        }
+
+        /* spawn_tty must exit with SESSION_DROP_FAILED instead of exec'ing a
+           root shell when the drop fails. No /dev/tty1 needed: the child exits
+           before it reaches execl(). */
+        {
+            hook_fail_setuid = 1;
+            pid_t pid = spawn_tty(1);
+            hook_fail_setuid = 0;
+            int st = 0;
+            if (pid > 0) waitpid(pid, &st, 0);
+            if (pid > 0 && WIFEXITED(st) &&
+                WEXITSTATUS(st) == SESSION_DROP_FAILED) {
+                printf("ok   spawn_tty refuses a root shell when setuid fails\n");
+            } else {
+                printf("FAIL spawn_tty did not exit %d after a failed drop "
+                       "(exit %d)\n", SESSION_DROP_FAILED,
+                       WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+                fails++;
+            }
+        }
+
+        /* The failure path must also be visible to the user. */
+        {
+            int pfd[2];
+            if (pipe(pfd) == 0) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    dup2(pfd[1], STDERR_FILENO);
+                    close(pfd[0]);
+                    close(pfd[1]);
+                    hook_fail_initgroups = 1;
+                    drop_to_session(&s);
+                    _exit(0);
+                }
+                close(pfd[1]);
+                char msg[512];
+                ssize_t r = read(pfd[0], msg, sizeof msg - 1);
+                if (r < 0) r = 0;
+                msg[r] = '\0';
+                close(pfd[0]);
+                int st = 0;
+                if (pid > 0) waitpid(pid, &st, 0);
+                if (strstr(msg, "initgroups") != NULL &&
+                    strstr(msg, "failed") != NULL) {
+                    printf("ok   a failed drop explains itself on stderr\n");
+                } else {
+                    printf("FAIL no diagnostic for a failed drop (got '%s')\n", msg);
+                    fails++;
+                }
+            }
         }
     }
 

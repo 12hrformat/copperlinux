@@ -231,7 +231,8 @@ static void bring_up_network(void) {
 }
 
 /* The shell runs as the wizard's user, not uid 0 with HOME=/home/<user> --
-   Firefox refuses that mismatch. Without a marker user it stays root. */
+   Firefox refuses that mismatch. Without a valid non-root marker account the
+   console does not start a shell at all; see await_session() and run_session(). */
 struct session {
     char name[64];
     char home[160];
@@ -242,19 +243,66 @@ struct session {
 
 static struct session g_session;
 
+#define COPPER_MARKER "/etc/copper-firstboot.done"
+#define SESSION_DROP_FAILED 125
+
+/* The marker names a login account. The wizard allows [a-z_][a-z0-9_-]*, but
+   system accounts such as "nobody" and names with a dot must still resolve;
+   reject a leading dash/plus/dot and every byte a shell or parser dislikes. */
+static int valid_login_name(const char *who) {
+    size_t n = strlen(who);
+    if (n == 0 || n >= sizeof g_session.name) return 0;
+    if (who[0] == '-' || who[0] == '.' || who[0] == '+') return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)who[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
+            continue;
+        return 0;
+    }
+    return 1;
+}
+
+/* An absolute home path below "/" with no "." or ".." component. */
+static int valid_session_home(const char *home, size_t cap) {
+    size_t n = home ? strlen(home) : 0;
+    if (n < 2 || n >= cap || home[0] != '/') return 0;
+    const char *p = home;
+    while (*p) {
+        const char *slash = strchr(p + 1, '/');
+        size_t len = slash ? (size_t)(slash - (p + 1)) : strlen(p + 1);
+        if (len == 0) return 0;              /* "//" or trailing "/" */
+        if ((len == 1 && p[1] == '.') ||
+            (len == 2 && p[1] == '.' && p[2] == '.'))
+            return 0;
+        if (!slash) break;
+        p = slash;
+    }
+    return 1;
+}
+
 static int session_from_marker(const char *path, struct session *s) {
     memset(s, 0, sizeof *s);
+    /* Only root writes the marker. A symlink or a group/other-writable file
+       would let any local user choose which account the console logs in as. */
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022) != 0)
+        return 0;
     FILE *m = fopen(path, "r");
     if (!m) return 0;
     char who[64] = "";
     if (fgets(who, sizeof who, m)) {
-        char *nl = strchr(who, '\n');
+        char *nl = strpbrk(who, "\r\n");
         if (nl) *nl = '\0';
     }
     fclose(m);
-    if (!who[0]) return 0;
+    if (!valid_login_name(who)) return 0;
     struct passwd *pw = getpwnam(who);
     if (!pw) return 0;
+    /* An interactive session is never root and never in group 0. */
+    if (pw->pw_uid == 0 || pw->pw_gid == 0) return 0;
+    if (!valid_session_home(pw->pw_dir, sizeof s->home)) return 0;
     snprintf(s->name, sizeof s->name, "%s", pw->pw_name);
     snprintf(s->home, sizeof s->home, "%s", pw->pw_dir);
     s->uid = pw->pw_uid;
@@ -287,23 +335,72 @@ static const char *configured_shell(void) {
     return NULL;
 }
 
-/* Fail open: a failed drop leaves a root shell rather than no session at all. */
-static void drop_to_session(const struct session *s) {
-    if (!s->ok) return;
+/* Fail closed: any failed or ineffective transition returns -1. The caller
+   exits without executing a shell; it never falls back to the root identity.
+   The checks after setuid() catch a libc/kernel that reported success while
+   leaving the process privileged, and a supplementary group 0 from a bad
+   /etc/group entry. */
+static int drop_to_session(const struct session *s) {
+    if (!s->ok) {
+        fprintf(stderr, "copper: no valid session account; refusing a shell\n");
+        return -1;
+    }
+    if (s->uid == 0 || s->gid == 0) {
+        fprintf(stderr, "copper: refusing session %s with root uid/gid\n",
+                s->name);
+        return -1;
+    }
     if (initgroups(s->name, s->gid) != 0) {
         fprintf(stderr, "copper: initgroups(%s) failed: %s\n",
                 s->name, strerror(errno));
-        return;
+        return -1;
     }
     if (setgid(s->gid) != 0) {
         fprintf(stderr, "copper: setgid(%d) failed: %s\n",
                 (int)s->gid, strerror(errno));
-        return;
+        return -1;
     }
     if (setuid(s->uid) != 0) {
         fprintf(stderr, "copper: setuid(%d) failed: %s\n",
                 (int)s->uid, strerror(errno));
-        return;
+        return -1;
+    }
+    if (getuid() != s->uid || geteuid() != s->uid ||
+        getgid() != s->gid || getegid() != s->gid) {
+        fprintf(stderr, "copper: privilege drop for %s did not take effect "
+                "(uid %d/%d gid %d/%d)\n", s->name,
+                (int)getuid(), (int)geteuid(), (int)getgid(), (int)getegid());
+        return -1;
+    }
+    int ng = getgroups(0, NULL);
+    if (ng < 0) {
+        fprintf(stderr, "copper: getgroups after drop failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (ng > 0) {
+        gid_t *groups = calloc((size_t)ng, sizeof *groups);
+        if (!groups) {
+            fprintf(stderr, "copper: out of memory checking groups for %s\n",
+                    s->name);
+            return -1;
+        }
+        ng = getgroups(ng, groups);
+        if (ng < 0) {
+            fprintf(stderr, "copper: getgroups after drop failed: %s\n",
+                    strerror(errno));
+            free(groups);
+            return -1;
+        }
+        for (int i = 0; i < ng; i++) {
+            if (groups[i] == 0) {
+                fprintf(stderr, "copper: %s retained supplementary group 0; "
+                        "refusing shell\n", s->name);
+                free(groups);
+                return -1;
+            }
+        }
+        free(groups);
     }
     setenv("HOME", s->home, 1);
     setenv("USER", s->name, 1);
@@ -316,6 +413,7 @@ static void drop_to_session(const struct session *s) {
         if (pw && pw->pw_shell && *pw->pw_shell) sh = pw->pw_shell;
     }
     setenv("SHELL", sh ? sh : "/usr/bin/bash", 1);
+    return 0;
 }
 
 /* Xorg runs as the session user but no udev exists, so hand that user the
@@ -1011,7 +1109,11 @@ static pid_t spawn_tty(int tty) {
         acquire_ctty(fd);
         if (fd > 2) close(fd);
     }
-    drop_to_session(&g_session);
+    if (drop_to_session(&g_session) != 0) {
+        fprintf(stderr, "copper: session privilege drop failed; "
+                "refusing to start a shell\n");
+        _exit(SESSION_DROP_FAILED);
+    }
     const char *sh = getenv("SHELL");
     if (sh && *sh) execl(sh, sh, (char *)NULL);
     execl("/usr/bin/bash", "-bash", (char *)NULL);
@@ -1443,6 +1545,83 @@ static void print_welcome(const char *os_release) {
     fflush(stdout);
 }
 
+static void report_console(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fflush(stderr);
+}
+
+static void run_firstboot_wizard(void) {
+    pid_t wiz = fork();
+    if (wiz == 0) {
+/* The wizard needs its own session and tty for getpass()/dev/tty; under
+   --console the unit's tty1 is already the service's controlling terminal. */
+        setsid();
+        int cfd = g_console_only ? dup(0) : open("/dev/console", O_RDWR);
+        if (cfd >= 0) {
+            acquire_ctty(cfd);
+            if (cfd > 2) close(cfd);
+        }
+        execl("/usr/bin/copper-firstboot", "copper-firstboot",
+              (char *)NULL);
+        _exit(1);
+    }
+    if (wiz > 0) {
+        int wst;
+        while (waitpid(wiz, &wst, 0) < 0 && errno == EINTR)
+            ;
+    }
+}
+
+/* Keep the password-protected tty3 login alive without waiting on unrelated
+   children such as udhcpc's short-lived parent. */
+static pid_t keep_rescue_alive(pid_t rescue) {
+    if (rescue <= 0) return rescue;
+    int rst;
+    pid_t got;
+    do {
+        got = waitpid(rescue, &rst, WNOHANG);
+    } while (got < 0 && errno == EINTR);
+    if (got == rescue || (got < 0 && errno == ECHILD)) {
+        rescue = spawn_getty(3);
+        if (rescue < 0)
+            say("could not restart the tty3 login prompt");
+    }
+    return rescue;
+}
+
+/* Block until the marker names a valid, non-root account. The wizard is rerun
+   while the marker is missing, so an interrupted first boot simply asks again.
+   A marker that exists but names no usable account is never turned into a
+   root shell: the console waits, says why, and keeps tty3 available for an
+   administrator to repair the marker/account. */
+static void await_session(pid_t *rescue) {
+    int announced = 0;
+    for (;;) {
+        struct stat st_done;
+        if (lstat(COPPER_MARKER, &st_done) != 0) {
+            report_console("copper: first-boot setup is incomplete; "
+                           "running copper-firstboot\n");
+            run_firstboot_wizard();
+        }
+        if (session_from_marker(COPPER_MARKER, &g_session))
+            return;
+        if (!announced) {
+            report_console(
+                "copper: refusing to start a shell: no valid session account "
+                "is configured.\n"
+                "copper: %s does not name a usable non-root account.\n"
+                "copper: repair it from the password-protected login on tty3 "
+                "(Ctrl-Alt-F3).\n", COPPER_MARKER);
+            announced = 1;
+        }
+        if (rescue) *rescue = keep_rescue_alive(*rescue);
+        sleep(5);
+    }
+}
+
 static void run_session(void) {
 /* Set LANG=C.UTF-8 before anything draws: otherwise setlocale("") gave C
    and tools painted a box per byte of their own art. C.UTF-8 needs no
@@ -1465,122 +1644,124 @@ static void run_session(void) {
         start_wifi_services();
     }
 
-    struct stat st_done;
-    if (stat("/etc/copper-firstboot.done", &st_done) != 0) {
-        pid_t wiz = fork();
-        if (wiz == 0) {
-/* The wizard needs its own session and tty for getpass()/dev/tty; under
-   --console the unit's tty1 is already the service's controlling terminal. */
-            setsid();
-            int cfd = g_console_only ? dup(0) : open("/dev/console", O_RDWR);
-            if (cfd >= 0) {
-                acquire_ctty(cfd);
-                if (cfd > 2) close(cfd);
-            }
-            execl("/usr/bin/copper-firstboot", "copper-firstboot",
-                  (char *)NULL);
-            _exit(1);
-        }
-        int wst;
-        waitpid(wiz, &wst, 0);
-    }
+/* The tty3 login is the controlled recovery path: it is password-protected
+   and exists under both inits (spawn_getty here for copper-init, getty@tty3
+   under systemd). Start it before waiting on the session account. */
+    pid_t rescue = g_console_only ? -1 : spawn_getty(3);
+    if (rescue > 0)
+        say("getty running on tty3 (Ctrl-Alt-F3 for a login prompt)");
+    else if (!g_console_only)
+        say("could not start the tty3 login; the session stays blocked until the account is valid");
+
+    int services_started = 0;
+    for (;;) {
+        await_session(&rescue);
 
 /* Resolve the marker after the wizard wrote it; one read drives both cwd and
    the privilege drop. Root's cwd would otherwise be /, next to /boot and
    the block devices. */
-    session_from_marker("/etc/copper-firstboot.done", &g_session);
-    if (g_session.ok) {
         if (access(g_session.home, X_OK) == 0 && chdir(g_session.home) == 0) {
             setenv("HOME", g_session.home, 1);
             setenv("USER", g_session.name, 1);
             setenv("LOGNAME", g_session.name, 1);
         } else {
-            printf("copper: no home directory at %s -- staying in /\n",
-                   g_session.home);
+            report_console("copper: no home directory at %s -- staying in /\n",
+                           g_session.home);
         }
-    }
 
 /* The shell comes first: the X stack is not in the image yet, so auto-start
    would mean a blank screen with no way back. A shell also contains an X
    failure instead of losing the machine. */
 
-    const char *hint;
-    switch (chose_desktop("/etc/copper-desktop")) {
-    case NIRI:
-        hint = "startniri for niri (or startxfce for XFCE)";
-        break;
-    case HYPERRAND:
+        const char *hint;
+        switch (chose_desktop("/etc/copper-desktop")) {
+        case NIRI:
+            hint = "startniri for niri (or startxfce for XFCE)";
+            break;
+        case HYPERRAND:
 /* Name the install command too: starthyprland does not exist until the
    Hyprland payload is installed. */
-        hint = "sudo ingot install hyprland, then starthyprland (or startxfce for XFCE)";
-        break;
-    default:
-        hint = "startxfce for XFCE (or startniri for niri)";
-        break;
-    }
-    say("type %s", hint);
-    if (!g_console_only)
-        say("Ctrl-Alt-F3 opens a password-protected login shell");
+            hint = "sudo ingot install hyprland, then starthyprland (or startxfce for XFCE)";
+            break;
+        default:
+            hint = "startxfce for XFCE (or startniri for niri)";
+            break;
+        }
+        say("type %s", hint);
+        if (!g_console_only)
+            say("Ctrl-Alt-F3 opens a password-protected login shell");
 
 /* Start the seat before the shell so niri and the polkit agent never wait on
    it; the bus and the Wi-Fi daemons were already started before the wizard.
    Under --console units already own all of them. */
-    if (!g_console_only) {
-        start_seatd();
-        start_vmtools();
-    }
+        if (!g_console_only && !services_started) {
+            start_seatd();
+            start_vmtools();
+            services_started = 1;
+        }
 
 /* Wait on this specific child: waitpid(-1) also catches udhcpc's short-lived
-   parent and would start a second shell fighting over the same tty. */
-    pid_t rescue = g_console_only ? -1 : spawn_getty(3);
-    if (rescue > 0)
-        say("getty running on tty3 (Ctrl-Alt-F3 for a login prompt)");
-    else if (!g_console_only)
-        say("could not start the tty3 login; the main shell remains on tty1");
+   parent and would start a second shell fighting over the same tty. Every
+   pass re-reads the marker so removing/changing the account takes effect on
+   the next login, and a failed privilege drop backs off instead of spinning. */
+        int leave_session = 0;
+        while (!leave_session) {
+            struct session fresh;
+            if (!session_from_marker(COPPER_MARKER, &fresh) ||
+                strcmp(fresh.name, g_session.name) != 0 ||
+                fresh.uid != g_session.uid || fresh.gid != g_session.gid) {
+                report_console("copper: session account is no longer valid; "
+                               "refusing to start a shell\n");
+                memset(&g_session, 0, sizeof g_session);
+                break;
+            }
+            g_session = fresh;
 
-    for (;;) {
 /* Seed libudev records on every pass so a logout or late keyboard still gets
    them; skip under --console where systemd-udevd owns /run/udev. */
-        if (!g_console_only) {
-            mkdir("/run/udev", 0755);
-            int typed = 0;
-            int seeded = seed_udev_input_db("/sys/class/input",
-                                            "/run/udev/data", &typed);
-            if (seeded > 0) {
-                say("input: wrote %d libudev record(s), %d naming a device type",
-                    seeded, typed);
-                if (typed == 0)
-                    say("input: none names a type, so libinput will ignore every device");
-            } else {
-                say("input: no /sys/class/input/event* node to seed yet");
-            }
-        }
-        grant_devices(&g_session);
-        prepare_session_dirs(&g_session);
-        print_welcome("/etc/os-release");
-        pid_t session = spawn_tty(1);
-        int session_status, rescue_status;
-        while (session > 0) {
-            pid_t got;
-            do {
-                got = waitpid(session, &session_status, WNOHANG);
-            } while (got < 0 && errno == EINTR);
-            if (got == session || (got < 0 && errno != ECHILD))
-                break;
-            if (got < 0 && errno == ECHILD)
-                break;
-
-            if (rescue > 0) {
-                do {
-                    got = waitpid(rescue, &rescue_status, WNOHANG);
-                } while (got < 0 && errno == EINTR);
-                if (got == rescue || (got < 0 && errno == ECHILD)) {
-                    rescue = spawn_getty(3);
-                    if (rescue < 0)
-                        say("could not restart the tty3 login prompt");
+            if (!g_console_only) {
+                mkdir("/run/udev", 0755);
+                int typed = 0;
+                int seeded = seed_udev_input_db("/sys/class/input",
+                                                "/run/udev/data", &typed);
+                if (seeded > 0) {
+                    say("input: wrote %d libudev record(s), %d naming a device type",
+                        seeded, typed);
+                    if (typed == 0)
+                        say("input: none names a type, so libinput will ignore every device");
+                } else {
+                    say("input: no /sys/class/input/event* node to seed yet");
                 }
             }
-            usleep(100 * 1000);
+            grant_devices(&g_session);
+            prepare_session_dirs(&g_session);
+            print_welcome("/etc/os-release");
+            pid_t session = spawn_tty(1);
+            if (session < 0) {
+                report_console("copper: could not fork the session shell: %s\n",
+                               strerror(errno));
+                if (rescue) rescue = keep_rescue_alive(rescue);
+                sleep(2);
+                continue;
+            }
+            int session_status = 0;
+            for (;;) {
+                pid_t got;
+                do {
+                    got = waitpid(session, &session_status, WNOHANG);
+                } while (got < 0 && errno == EINTR);
+                if (got == session || got < 0)
+                    break;
+                if (rescue) rescue = keep_rescue_alive(rescue);
+                usleep(100 * 1000);
+            }
+            if (WIFEXITED(session_status) &&
+                WEXITSTATUS(session_status) == SESSION_DROP_FAILED) {
+                report_console("copper: session privilege drop failed; "
+                               "refusing a root shell, retrying in 5s\n");
+                if (rescue) rescue = keep_rescue_alive(rescue);
+                sleep(5);
+            }
         }
     }
 }
