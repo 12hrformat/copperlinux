@@ -160,17 +160,47 @@ tree_hash() {      # tree_hash <dir>
     } ) | sha256sum | cut -d' ' -f1
 }
 
-fetch() {                   # fetch url -> prints tarball path (stdout only)
-  local url="$1"
-  local f="$DL/${1##*/}"
+# fetch url -> prints tarball path (stdout only)
+# Release hosts (musl.libc.org, busybox.net) intermittently drop GitHub
+# runners. Each URL gets short retries; for those two assets a GitHub mirror
+# archive of the same release tag is the fallback, and GNU tarballs fall back
+# to ftp.gnu.org/ftpmirror when mirrors.kernel.org stalls.
+fetch() {
+  local url="$1" name f alt try
+  name="${url##*/}"
+  f="$DL/$name"
   [ -s "$f" ] && { echo "$f"; return; }
-  echo "  < $url" >&2
-  # Download to the side and rename: an interrupted wget leaves a partial
-  # file, and the existence test above would trust that file forever after.
-  wget -t 3 -O "$f.part" "$url"
-  [ -s "$f.part" ] || { echo "fetch failed: $url" >&2; exit 1; }
-  mv "$f.part" "$f"
-  echo "$f"
+  case "$url" in
+    https://mirrors.kernel.org/gnu/*)
+      set -- "$url" \
+             "https://ftp.gnu.org/gnu/${url#https://mirrors.kernel.org/gnu/}" \
+             "https://ftpmirror.gnu.org/${url#https://mirrors.kernel.org/gnu/}" ;;
+    */musl-1.2.5.tar.gz)
+      set -- "$url" \
+             "https://github.com/ifduyue/musl/archive/refs/tags/v1.2.5.tar.gz" \
+             "https://github.com/kraj/musl/archive/refs/tags/v1.2.5.tar.gz" ;;
+    */busybox-1.36.1.tar.bz2)
+      set -- "$url" "https://github.com/mirror/busybox/archive/refs/tags/1_36_1.tar.gz" ;;
+    *) set -- "$url" ;;
+  esac
+  for alt in "$@"; do
+    echo "  < $alt" >&2
+    for try in 1 2 3; do
+      rm -f "$f.part"
+      # Download to the side and rename: an interrupted wget leaves a partial
+      # file, and the existence test above would trust that file forever after.
+      if wget -t 1 -T 60 --connect-timeout=20 -O "$f.part" "$alt" && [ -s "$f.part" ]; then
+        mv "$f.part" "$f"
+        echo "$f"
+        return
+      fi
+      echo "  fetch attempt $try failed: $alt" >&2
+      [ "$try" -lt 3 ] && sleep $((try * 5))
+    done
+  done
+  rm -f "$f.part"
+  echo "fetch failed: $name" >&2
+  exit 1
 }
 
 unpack() {                  # unpack tarball -> prints its dir
@@ -183,7 +213,18 @@ unpack() {                  # unpack tarball -> prints its dir
   # Throw it away and unpack it again instead.
   if [ ! -f "$d/.unpacked" ]; then
     if [ -d "$d" ]; then rm -rf "$d"; fi
+    # GitHub mirror archives unpack to <repo>-<tag> (busybox-1_36_1) instead
+    # of the release archive name; clear any stale partial and normalise it.
+    local top
+    top=$(tar -tf "$f" | sed -n '1s|/.*||p')
+    if [ -n "$top" ] && [ "$top" != "${d##*/}" ] && [ -d "$DL/$top" ]; then
+      rm -rf "$DL/$top"
+    fi
     tar -xf "$f" -C "$DL"
+    if [ ! -d "$d" ] && [ -n "$top" ] && [ -d "$DL/$top" ]; then
+      mv "$DL/$top" "$d"
+    fi
+    [ -d "$d" ] || { echo "build.sh: $f did not unpack to ${d##*/}" >&2; exit 1; }
     touch "$d/.unpacked"
   fi
   echo "$d"
