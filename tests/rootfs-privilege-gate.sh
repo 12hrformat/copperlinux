@@ -203,6 +203,11 @@ chown 0:0 "$ROOT/usr/bin/ping"; chmod 0755 "$ROOT/usr/bin/ping"
 FAKE_GETCAP="$ROOT/usr/bin/ping cap_net_raw=ep"
 check_ok "ping with cap_net_raw capability passes"
 
+FAKE_GETCAP="$ROOT/usr/bin/ping cap_net_raw=ep cap_sys_admin=ep"
+check_fail "mixed ping capability rejected" "unexpected capability form"
+FAKE_GETCAP="$ROOT/usr/bin/ping cap_net_raw=ep"
+chmod 0755 "$ROOT/usr/bin/ping"
+
 FAKE_GETCAP="$ROOT/usr/bin/ping cap_sys_admin=ep"
 check_fail "non-allowlisted capability rejected" "unexpected file capability"
 FAKE_GETCAP=""

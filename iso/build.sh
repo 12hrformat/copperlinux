@@ -160,46 +160,117 @@ tree_hash() {      # tree_hash <dir>
     } ) | sha256sum | cut -d' ' -f1
 }
 
+# Pinned SHA-256 for every release archive this build accepts. A download is
+# published to the cache only after its bytes match one of these values, so a
+# mirror, proxy, or compromised release host cannot substitute a different
+# archive. The musl value was checked against the upstream musl-1.2.5.tar.gz.asc
+# signature (key 836489290BB6B70F99FFDA0556BCDB593020450F); the others come
+# from the exact archives downloaded over HTTPS from their official publishers
+# (or from the publishers' own checksum manifests where provided).
+# Bumping a version means adding its new hash here in the same commit.
+fetch_sha256() { # fetch_sha256 <archive-basename> -> expected lowercase sha256
+  case "$1" in
+    linux-6.12.10.tar.xz)
+      echo 4a516e5ed748537a73cb42ec47fbbeb6df8b1298e8892c29c0e91de79095b297 ;;
+    musl-1.2.5.tar.gz)
+      echo a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 ;;
+    busybox-1.36.1.tar.bz2)
+      echo b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 ;;
+    sudo-1.9.15p5.tar.gz)
+      echo 558d10b9a1991fb3b9fa7fa7b07ec4405b7aefb5b3cb0b0871dbc81e3a88e558 ;;
+    coreutils-9.5.tar.xz)
+      echo cd328edeac92f6a665de9f323c93b712af1858bc2e0d88f3f7100469470a1b8a ;;
+    grep-3.11.tar.xz)
+      echo 1db2aedde89d0dea42b16d9528f894c8d15dae4e190b59aecc78f5a951276eab ;;
+    sed-4.9.tar.xz)
+      echo 6e226b732e1cd739464ad6862bd1a1aba42d7982922da7a53519631d24975181 ;;
+    findutils-4.9.0.tar.xz)
+      echo a2bfb8c09d436770edc59f50fa483e785b161a3b7b9d547573cb08065fd462fe ;;
+    diffutils-3.10.tar.xz)
+      echo 90e5e93cc724e4ebe12ede80df1634063c7a855692685919bfe60b556c9bd09e ;;
+    tar-1.35.tar.xz)
+      echo 4d62ff37342ec7aed748535323930c7cf94acf71c3591882b26a7ea50f3edc16 ;;
+    gzip-1.13.tar.xz)
+      echo 7454eb6935db17c6655576c2e1b0fabefd38b4d0936e0f87f48cd062ce91a057 ;;
+    xz-5.4.6.tar.xz)
+      echo b92d4e3a438affcf13362a1305cd9d94ed47ddda22e456a42791e630a5644f5c ;;
+    *) return 1 ;;
+  esac
+}
+
 # fetch url -> prints tarball path (stdout only)
-# Release hosts (musl.libc.org, busybox.net) intermittently drop GitHub
-# runners. Each URL gets short retries; for those two assets a GitHub mirror
-# archive of the same release tag is the fallback, and GNU tarballs fall back
-# to ftp.gnu.org/ftpmirror when mirrors.kernel.org stalls.
+# Only official HTTPS publishers and GNU's own mirrors are tried. GitHub's
+# generated archive endpoints are deliberately not fallbacks: they are not the
+# release tarball and have no publisher checksum to verify against. Each
+# attempt is bounded by FETCH_TIMEOUT wall-clock seconds, not just wget's
+# per-read timeout, and the archive is hashed before it becomes visible in the
+# cache.
+FETCH_TIMEOUT=${FETCH_TIMEOUT:-900}
 fetch() {
-  local url="$1" name f alt try
+  local url="$1" name f part alt try want rc empty
+  case "$url" in
+    https://*) ;;
+    *) echo "fetch: refusing a non-HTTPS URL: $url" >&2; exit 1 ;;
+  esac
   name="${url##*/}"
+  want=$(fetch_sha256 "$name") || {
+    echo "fetch: no pinned SHA-256 for '$name'; add it to fetch_sha256() before shipping" >&2
+    exit 1
+  }
   f="$DL/$name"
-  [ -s "$f" ] && { echo "$f"; return; }
+  if [ -e "$f" ]; then
+    if [ -s "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$want" ]; then
+      echo "$f"
+      return
+    fi
+    echo "fetch: cached $name does not match the pinned SHA-256; discarding it" >&2
+    rm -f "$f"
+  fi
   case "$url" in
     https://mirrors.kernel.org/gnu/*)
       set -- "$url" \
              "https://ftp.gnu.org/gnu/${url#https://mirrors.kernel.org/gnu/}" \
-             "https://ftpmirror.gnu.org/${url#https://mirrors.kernel.org/gnu/}" ;;
-    */musl-1.2.5.tar.gz)
-      set -- "$url" \
-             "https://github.com/ifduyue/musl/archive/refs/tags/v1.2.5.tar.gz" \
-             "https://github.com/kraj/musl/archive/refs/tags/v1.2.5.tar.gz" ;;
-    */busybox-1.36.1.tar.bz2)
-      set -- "$url" "https://github.com/mirror/busybox/archive/refs/tags/1_36_1.tar.gz" ;;
+             "https://ftpmirror.gnu.org/gnu/${url#https://mirrors.kernel.org/gnu/}" ;;
     *) set -- "$url" ;;
   esac
   for alt in "$@"; do
     echo "  < $alt" >&2
     for try in 1 2 3; do
-      rm -f "$f.part"
+      part="$f.part.$$"
+      rm -f "$part"
       # Download to the side and rename: an interrupted wget leaves a partial
-      # file, and the existence test above would trust that file forever after.
-      if wget -t 1 -T 60 --connect-timeout=20 -O "$f.part" "$alt" && [ -s "$f.part" ]; then
-        mv "$f.part" "$f"
+      # file, and the cache test above would trust that file forever after.
+      rc=0
+      if command -v timeout >/dev/null 2>&1; then
+        timeout --kill-after=10 "$FETCH_TIMEOUT" \
+          wget -t 1 -T 60 --connect-timeout=20 -O "$part" "$alt" || rc=$?
+      else
+        # No coreutils timeout: fall back to wget's own limits, and say so.
+        echo "fetch: timeout(1) is unavailable; wget per-read limit only" >&2
+        wget -t 1 -T 60 --connect-timeout=20 -O "$part" "$alt" || rc=$?
+      fi
+      if [ "$rc" -eq 0 ] && [ -s "$part" ] \
+         && [ "$(sha256sum "$part" | cut -d' ' -f1)" = "$want" ]; then
+        mv -f "$part" "$f"
         echo "$f"
         return
       fi
-      echo "  fetch attempt $try failed: $alt" >&2
+      empty=0
+      [ "$rc" -eq 0 ] && [ ! -s "$part" ] && empty=1
+      rm -f "$part"
+      if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+        echo "  fetch attempt $try timed out after ${FETCH_TIMEOUT}s: $alt" >&2
+      elif [ "$rc" -eq 0 ] && [ "$empty" -eq 1 ]; then
+        echo "  fetch attempt $try returned an empty response (wget exit 0): $alt" >&2
+      elif [ "$rc" -eq 0 ]; then
+        echo "  fetch attempt $try produced bytes that do not match the pinned SHA-256: $alt" >&2
+      else
+        echo "  fetch attempt $try failed (wget exit $rc): $alt" >&2
+      fi
       [ "$try" -lt 3 ] && sleep $((try * 5))
     done
   done
-  rm -f "$f.part"
-  echo "fetch failed: $name" >&2
+  echo "fetch failed: $name (pinned SHA-256 $want)" >&2
   exit 1
 }
 
@@ -701,7 +772,7 @@ require_bb_config() {
   for sym in \
       STATIC ASH ID FEATURE_INSTALLER \
       CAT LS CP MV RM MKDIR FIND STAT DF DU FREE PS TOP KILL UNAME DMESG \
-      HEXDUMP MORE TAIL WC \
+      HEXDUMP MORE TAIL WC DD \
       UDHCPC FEATURE_UDHCPC_ARPING IP IFCONFIG ROUTE PING \
       WGET FEATURE_WGET_HTTPS FEATURE_WGET_OPENSSL NSLOOKUP \
       MOUNT UMOUNT SWITCH_ROOT HOSTNAME \
@@ -737,7 +808,7 @@ build_busybox() {
     # be found or the overlay cannot be mounted. Keep common inspection and
     # recovery applets available there, and assert them after oldconfig.
     for applet in CAT LS CP MV RM MKDIR FIND STAT DF DU FREE PS TOP KILL \
-                  UNAME DMESG HEXDUMP MORE TAIL WC; do
+                  UNAME DMESG HEXDUMP MORE TAIL WC DD; do
       set_bb_config "$applet"
     done
     set_bb_config ADDUSER
@@ -1324,7 +1395,7 @@ assert_shell_scripts_parse() {
              iso/systemd/copper-dhcp
              iso/systemd/copper-zram iso/systemd/copper-zram-stop
              iso/systemd/copper-splash-show iso/systemd/copper-splash-quit
-             iso/systemd/copper-firewall"
+             iso/systemd/copper-firewall iso/systemd/copper-hotspot-auth"
     posix_want=$(printf '%s\n' $posix_files | wc -w)
     for f in $posix_files; do
       [ -f "$REPO/$f" ] || {
@@ -2544,6 +2615,7 @@ build_systemd() {
            "$ROOT/systemd/copper-zram" "$ROOT/systemd/copper-zram-stop" \
            "$ROOT/systemd/system.conf.d"/*.conf \
            "$ROOT/systemd/copper-firewall" \
+           "$ROOT/systemd/copper-hotspot-auth" \
            "$ROOT/systemd/copper-splash-show" \
            "$ROOT/systemd/copper-splash-quit"; do
     [ -e "$p" ] && sdin+=("$p")
@@ -2727,6 +2799,8 @@ build_systemd() {
           "$TGT/usr/bin/copper-splash-quit"
   install -D -m 0755 "$ROOT/systemd/copper-firewall" \
           "$TGT/usr/bin/copper-firewall"
+  install -D -m 0755 "$ROOT/systemd/copper-hotspot-auth" \
+          "$TGT/usr/bin/copper-hotspot-auth"
   for f in "$ROOT/systemd"/*.conf; do
     [ -e "$f" ] || continue
     install -m 0644 "$f" "$TGT/etc/systemd/"
@@ -2765,6 +2839,7 @@ build_systemd() {
     cat > "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" <<'EOF'
 [Unit]
 Wants=dbus.service iwd.service
+Requires=copper-firewall.service
 After=dbus.service iwd.service copper-firstboot.service copper-firewall.service
 EOF
   fi
@@ -3103,7 +3178,7 @@ EOF
       exit 1
     fi
   done
-  for cmd in usr/sbin/nft usr/bin/copper-firewall; do
+  for cmd in usr/sbin/nft usr/bin/copper-firewall usr/bin/copper-hotspot-auth; do
     if [ ! -x "$TGT/$cmd" ]; then
       echo "systemd: $cmd is missing or not executable; the packet filter unit needs it" >&2
       exit 1
@@ -3431,7 +3506,13 @@ EOF
     rel=${capfile#"$root"/}
     rel=${rel#./}
     case "$rel:$capval" in
-      usr/bin/ping:cap_net_raw=*) ;;
+      # Only ping may carry a file capability, and only the complete, exact
+      # form setcap(8) installs for it. A wildcard here used to accept
+      # "cap_net_raw=ep cap_sys_admin=ep" and every other trailing clause.
+      usr/bin/ping:cap_net_raw=ep) ;;
+      usr/bin/ping:cap_net_raw=*)
+        echo "iso: /$rel has an unexpected capability form ($capval); only cap_net_raw=ep is allowed" >&2
+        return 1 ;;
       *)
         echo "iso: unexpected file capability on /$rel ($capval); refusing to ship it" >&2
         return 1 ;;
@@ -3745,7 +3826,7 @@ build_iso() {
                 usr/share/dbus-1/system-services/net.connman.iwd.service \
                 usr/share/dbus-1/system.d/iwd-dbus.conf \
                 usr/sbin/dnsmasq usr/sbin/nft \
-                usr/bin/copper-wifi \
+                usr/bin/copper-wifi usr/bin/copper-hotspot-auth \
                 etc/NetworkManager/conf.d/10-copper.conf \
                 etc/iwd/main.conf usr/bin/systemctl usr/bin/ping \
                 etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \
@@ -3770,6 +3851,8 @@ build_iso() {
     exit 1
   fi
   if ! grep -qx 'Wants=dbus.service iwd.service' \
+          "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" ||
+     ! grep -qx 'Requires=copper-firewall.service' \
           "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" ||
      ! grep -qx 'After=dbus.service iwd.service copper-firstboot.service copper-firewall.service' \
           "$TGT/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" ||
