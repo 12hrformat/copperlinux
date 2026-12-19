@@ -32,6 +32,7 @@ jobs:
                    tests/ingot-gate.sh tests/ingot-security-gate.sh \
                    tests/ingot-hardening-gate.sh \
                    tests/copperinstaller-gate.sh \
+                   tests/fetch-gate.sh tests/hotspot-gate.sh \
                    tests/rootfs-privilege-gate.sh \
                    tests/shutdown-gate.sh tests/xprobe-gate.sh \
                    tests/startniri-gate.sh \

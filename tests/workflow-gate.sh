@@ -122,13 +122,17 @@ if grep -qF 'copper-work-${{ github.ref_name }}-${{ hashFiles' "$BUILD" \
 else
     bad "build-iso cache key and restore key are scoped per ref" "unscoped or missing ref_name"
 fi
-if grep -qF 'copper-docker-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles' "$DOCKER" \
-   && [ "$(grep -cF 'github.ref_name' "$DOCKER")" -ge 3 ] \
+if grep -qF 'REF_NAME: ${{ github.ref_name }}' "$DOCKER" \
+   && grep -qF 'key: copper-docker-${{ runner.os }}-${{ env.REF_NAME }}-${{ hashFiles' "$DOCKER" \
+   && grep -qF 'copper-docker-${{ runner.os }}-${{ env.REF_NAME }}-' "$DOCKER" \
+   && grep -qF 'copper-work-${{ env.REF_NAME }}-' "$DOCKER" \
+   && grep -qF 'key: ${{ steps.copper-cache.outputs.cache-primary-key }}' "$DOCKER" \
+   && [ "$(grep -cF 'github.ref_name' "$DOCKER")" -eq 1 ] \
    && ! grep -qF 'copper-docker-${{ runner.os }}-${{ hashFiles' "$DOCKER" \
-   && ! grep -qE '^[[:space:]]+copper-work-[[:space:]]*$' "$DOCKER"; then
-    ok "copper-to-docker cache key and restore keys are scoped per ref"
+   && ! grep -qF "key: copper-docker-\${{ runner.os }}-\${{ env.REF_NAME }}-\${{ hashFiles" <(sed -n '/name: Save completed Copper build cache/,/^$/p' "$DOCKER"); then
+    ok "copper-to-docker cache key, save reuse and restore keys are scoped per ref"
 else
-    bad "copper-to-docker cache key and restore keys are scoped per ref" "unscoped or missing ref_name"
+    bad "copper-to-docker cache key, save reuse and restore keys are scoped per ref" "unscoped, recomputed or missing env.REF_NAME"
 fi
 for f in "$BUILD" "$DOCKER"; do
     block=$(grep -B4 'uses: actions/cache/save@' "$f")
@@ -205,7 +209,9 @@ if grep -qF 'tests/workflow-gate.sh' "$BUILD" \
    && grep -qF 'tests/live-init-gate.sh' "$BUILD" \
    && grep -qF 'tests/ingot-hardening-gate.sh' "$BUILD" \
    && grep -qF 'tests/firstboot-account.sh' "$BUILD" \
-   && grep -qF 'tests/copperinstaller-gate.sh' "$BUILD"; then
+   && grep -qF 'tests/copperinstaller-gate.sh' "$BUILD" \
+   && grep -qF 'tests/fetch-gate.sh' "$BUILD" \
+   && grep -qF 'tests/hotspot-gate.sh' "$BUILD"; then
     ok "build-iso checks every new security gate is present and executable"
 else
     bad "build-iso checks every new security gate is present and executable" "missing test entry"

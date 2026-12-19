@@ -29,6 +29,7 @@ jobs:
       JOBS: "2"
       DOCKERHUB_USERNAME: 12hrformat
       DOCKER_TAG: ${{ inputs.docker_tag }}
+      REF_NAME: ${{ github.ref_name }}
 
     steps:
       - name: Check out Copper Linux
@@ -71,10 +72,10 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-docker-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('iso/**') }}
+          key: copper-docker-${{ runner.os }}-${{ env.REF_NAME }}-${{ hashFiles('iso/**') }}
           restore-keys: |
-            copper-docker-${{ runner.os }}-${{ github.ref_name }}-
-            copper-work-${{ github.ref_name }}-
+            copper-docker-${{ runner.os }}-${{ env.REF_NAME }}-
+            copper-work-${{ env.REF_NAME }}-
       
       - name: Build Copper base (musl and BusyBox)
         run: sudo env JOBS="$JOBS" bash iso/build.sh base
@@ -111,7 +112,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-docker-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('iso/**') }}
+          key: ${{ steps.copper-cache.outputs.cache-primary-key }}
 
       - name: Verify the complete staged userspace
         shell: bash
