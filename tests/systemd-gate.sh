@@ -41,7 +41,15 @@ if command -v systemd-analyze >/dev/null 2>&1; then
 # $UD must be on the unit search path or cross-unit Wants=/After= stay unresolved; the host path supplies sysinit.target, udevd and friends.
 # Without it each unit was verified in isolation with half its dependencies missing, which is how a real cycle went unseen.
 # The rest of the path is the host's, where sysinit.target and udevd live.
-    UPATH="$UD:/etc/systemd/system:/run/systemd/system:/usr/local/lib/systemd/system:/usr/lib/systemd/system:/lib/systemd/system"
+# Host packages may install .mount units (Ubuntu's qemu-system ships run-qemu.mount) that are not in the Copper image. Mount units carry implicit After=swap.target/Before=local-fs.target edges; once multi-user.target is pulled in they form a host-only loop through swap.target, copper-zram, udevd and local-fs.target. Mask the host's mount units ahead of the host path so the transaction has the same shape as the image: Copper's units plus the systemd core.
+    MASK="$TMP/mask"; mkdir -p "$MASK"
+    for m in /etc/systemd/system/*.mount /run/systemd/system/*.mount \
+             /usr/local/lib/systemd/system/*.mount /usr/lib/systemd/system/*.mount \
+             /lib/systemd/system/*.mount; do
+        [ -e "$m" ] || continue
+        ln -sf /dev/null "$MASK/${m##*/}"
+    done
+    UPATH="$UD:$MASK:/etc/systemd/system:/run/systemd/system:/usr/local/lib/systemd/system:/usr/lib/systemd/system:/lib/systemd/system"
 
     for u in "$UD"/*.service "$UD"/*.target; do
         [ -e "$u" ] || continue
