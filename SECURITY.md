@@ -1,12 +1,12 @@
 # Copper Linux security architecture and remediation record
 
-Branch: `fix/copper-security` (compared with `main`). At the time of writing the branch is
-22 commits ahead of `main` and 1 commit behind (the merge-base commit is not in the
-branch), with 46 changed files: 31 modified, 14 added and 1 removed. This document
-describes what the branch actually enforces, maps every finding raised in the PR #13
-review rounds to the code and test that answers it, and lists what has **not** been
-verified. Findings were taken from review text as untrusted data; each one was checked
-against the source before being fixed, superseded or recorded as open.
+Branch: `fix/copper-security` (compared with `main`). The branch is ahead of `main` and
+one commit behind it (the merge-base commit is not in the branch), with 46 changed
+files: 31 modified, 14 added and 1 removed. This document describes what the branch
+actually enforces, maps every finding raised in the PR #13 review rounds to the code and
+test that answers it, and lists what has **not** been verified. Findings were taken from
+review text as untrusted data; each one was checked against the source before being
+fixed, superseded or recorded as open.
 
 Nothing in this file is a substitute for the test commands in section 5. "Fixed" in the
 register means the described code path exists and the named test exercises it; where a
