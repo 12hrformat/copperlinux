@@ -17,6 +17,7 @@ NET_UNIT="$UNITS/copper-network.service"
 NFT_RULES="$OVERLAY/etc/copper/firewall.nft"
 SYSCTL="$OVERLAY/etc/sysctl.d/99-copper-security.conf"
 FW_HELPER="$UNITS/copper-firewall"
+FW_AUTH="$UNITS/copper-hotspot-auth"
 FW_UNIT="$UNITS/copper-firewall.service"
 
 pass=0; fail=0; skip=0
@@ -24,7 +25,7 @@ ok()   { echo "  ok    $1"; pass=$((pass + 1)); }
 bad()  { echo "  FAIL  $1${2:+ -- $2}"; fail=$((fail + 1)); }
 skipn(){ echo "  skip  $1"; skip=$((skip + 1)); }
 
-for f in "$BUILD" "$NET_UNIT" "$NFT_RULES" "$SYSCTL" "$FW_HELPER" "$FW_UNIT"; do
+for f in "$BUILD" "$NET_UNIT" "$NFT_RULES" "$SYSCTL" "$FW_HELPER" "$FW_AUTH" "$FW_UNIT"; do
     [ -f "$f" ] || { echo "FAIL missing $f" >&2; exit 1; }
 done
 
@@ -127,13 +128,26 @@ fi
 
 # ---- 2. firewall ruleset, helper, unit, build wiring ---------------------
 has_line() { grep -qF -- "$2" "$1"; }
-for pat in 'flush ruleset' 'table inet filter' 'chain input' 'policy drop' 'chain forward' \
-           'chain output' 'policy accept' 'iifname "lo" accept' \
+has_not_line() {
+    if has_line "$1" "$2"; then
+        bad "$3" "found forbidden '$2' in $1"
+    else
+        ok "$3"
+    fi
+}
+for pat in 'add table inet copper' 'delete table inet copper' 'table inet copper {' \
+           'set hotspot_ifaces {' 'type ifname' 'size 8' \
+           'chain input' 'policy drop' 'chain forward' 'chain output' 'policy accept' \
+           'iifname "lo" accept' \
            'ct state established,related accept' 'ct state invalid drop' \
            'ip protocol icmp icmp type echo-request accept' \
            'meta l4proto icmpv6 icmpv6 type {' \
            'ip6 saddr fe80::/10 ip6 daddr ff02::/16 meta l4proto icmpv6 icmpv6 type mld-listener-query accept' \
-           'iifname "wl*" oifname != "wl*" accept' \
+           'iifname @hotspot_ifaces accept' \
+           'iifname @hotspot_ifaces udp sport 68 udp dport 67 accept' \
+           'iifname @hotspot_ifaces udp sport 546 udp dport 547 accept' \
+           'iifname @hotspot_ifaces udp dport 53 accept' \
+           'iifname @hotspot_ifaces tcp dport 53 accept' \
            'udp sport 67 udp dport 68 accept' 'udp sport 547 udp dport 546 accept'; do
     if has_line "$NFT_RULES" "$pat"; then
         ok "firewall ruleset contains: $pat"
@@ -141,17 +155,43 @@ for pat in 'flush ruleset' 'table inet filter' 'chain input' 'policy drop' 'chai
         bad "firewall ruleset contains: $pat" "missing from $NFT_RULES"
     fi
 done
+has_not_line "$NFT_RULES" 'flush ruleset' "firewall never flushes another owner's ruleset"
+has_not_line "$NFT_RULES" 'table inet filter' "firewall does not take over an inet filter table"
+has_not_line "$NFT_RULES" 'iifname "wl*"' "firewall does not grant forwarding by wireless name pattern"
+has_not_line "$NFT_RULES" 'ip6 nexthdr icmpv6' "firewall matches ICMPv6 through the transport-protocol expression"
+if [ "$(grep -c '^table ' "$NFT_RULES")" -eq 1 ]; then
+    ok "firewall defines only the Copper-owned table"
+else
+    bad "firewall defines only the Copper-owned table" "found $(grep -c '^table ' "$NFT_RULES") table declarations"
+fi
+add_line=$(grep -n '^add table inet copper$' "$NFT_RULES" | cut -d: -f1)
+del_line=$(grep -n '^delete table inet copper$' "$NFT_RULES" | cut -d: -f1)
+tbl_line=$(grep -n '^table inet copper {' "$NFT_RULES" | cut -d: -f1)
+if [ -n "$add_line" ] && [ -n "$del_line" ] && [ -n "$tbl_line" ] \
+   && [ "$add_line" -lt "$del_line" ] && [ "$del_line" -lt "$tbl_line" ]; then
+    ok "firewall atomically replaces only table inet copper"
+else
+    bad "firewall atomically replaces only table inet copper" "add/delete/table ordering is wrong"
+fi
 if [ "$(grep -c 'policy drop' "$NFT_RULES")" -ge 2 ]; then
     ok "input and forward chains both default to drop"
 else
     bad "input and forward chains both default to drop" "fewer than two drop policies"
 fi
-if grep -qF 'ip6 nexthdr icmpv6' "$NFT_RULES"; then
-    bad "firewall matches ICMPv6 through the transport-protocol expression" \
-        "ip6 nexthdr skips extension headers"
+if [ -x "$FW_AUTH" ]; then
+    ok "hotspot authorization helper is executable"
 else
-    ok "firewall matches ICMPv6 through the transport-protocol expression"
+    bad "hotspot authorization helper is executable" "$FW_AUTH is not executable"
 fi
+for pat in '[ "$(id -u)" -eq 0 ]' 'table inet copper' \
+           'add element inet copper hotspot_ifaces' \
+           'flush set inet copper hotspot_ifaces'; do
+    if has_line "$FW_AUTH" "$pat"; then
+        ok "hotspot helper contains: $pat"
+    else
+        bad "hotspot helper contains: $pat" "missing from $FW_AUTH"
+    fi
+done
 if grep -qF 'RULES=/etc/copper/firewall.nft' "$FW_HELPER" \
    && grep -qF 'exec "$NFT" -f "$RULES"' "$FW_HELPER" \
    && grep -qF '/usr/sbin/nft' "$FW_HELPER"; then
@@ -196,16 +236,34 @@ if grep -qx 'Requires=copper-firewall.service' "$NET_UNIT" \
 else
     bad "copper-network requires and starts after copper-firewall" "missing Requires=/After= edge"
 fi
-if grep -qE '^After=.*copper-firewall\.service' "$BUILD"; then
-    ok "NetworkManager drop-in starts after copper-firewall"
+heredoc() { # heredoc <marker> -- print the generated block that names marker
+    awk -v marker="$1" '
+        index($0, marker) { inside = 1; next }
+        inside && /^EOF$/   { exit }
+        inside               { print }
+    ' "$BUILD"
+}
+nm_dropin=$(heredoc 'NetworkManager.service.d/10-copper-iwd.conf')
+if printf '%s\n' "$nm_dropin" | grep -qx 'Wants=dbus.service iwd.service' \
+   && printf '%s\n' "$nm_dropin" | grep -qx 'Requires=copper-firewall.service' \
+   && printf '%s\n' "$nm_dropin" | grep -qx 'After=dbus.service iwd.service copper-firstboot.service copper-firewall.service'; then
+    ok "generated NetworkManager drop-in requires and starts after copper-firewall"
 else
-    bad "NetworkManager drop-in starts after copper-firewall" "missing After= edge in build.sh"
+    bad "generated NetworkManager drop-in requires and starts after copper-firewall" \
+        "missing Wants/Requires/After lines in generated drop-in"
+fi
+if grep -qF "grep -qx 'Requires=copper-firewall.service'" "$BUILD"; then
+    ok "build asserts the NetworkManager firewall dependency"
+else
+    bad "build asserts the NetworkManager firewall dependency" "no Requires= assertion in iso/build.sh"
 fi
 
 for pat in 'install -D -m 0755 "$ROOT/systemd/copper-firewall"' \
+           'install -D -m 0755 "$ROOT/systemd/copper-hotspot-auth"' \
            '"$TGT/usr/bin/copper-firewall"' \
-           'etc/sysctl.d/99-copper-security.conf etc/copper/firewall.nft' \
-           'for cmd in usr/sbin/nft usr/bin/copper-firewall; do' \
+           '"$TGT/usr/bin/copper-hotspot-auth"' \
+           'etc/sysctl.d/99-copper-security.conf etc/copper/firewall.nft; do' \
+           'for cmd in usr/sbin/nft usr/bin/copper-firewall usr/bin/copper-hotspot-auth; do' \
            'copper-firewall.service; do' \
            'copper.target.wants/copper-firewall.service'; do
     if grep -qF -- "$pat" "$BUILD"; then
@@ -215,10 +273,14 @@ for pat in 'install -D -m 0755 "$ROOT/systemd/copper-firewall"' \
     fi
 done
 if grep -qF '"$ROOT/systemd/copper-firewall"' "$BUILD" \
-   && grep -qF 'iso/systemd/copper-firewall"' "$BUILD"; then
-    ok "firewall helper is in the systemd stamp and POSIX parse lists"
+   && grep -qF 'iso/systemd/copper-firewall' "$BUILD" \
+   && grep -qF '"$ROOT/systemd/copper-hotspot-auth"' "$BUILD" \
+   && grep -qF 'iso/systemd/copper-hotspot-auth' "$BUILD" \
+   && grep -qF 'usr/bin/copper-hotspot-auth' "$BUILD"; then
+    ok "firewall and hotspot helpers are in the stamp, POSIX parse and ISO assertion lists"
 else
-    bad "firewall helper is in the systemd stamp and POSIX parse lists" "missing stamp or POSIX list entry"
+    bad "firewall and hotspot helpers are in the stamp, POSIX parse and ISO assertion lists" \
+        "missing stamp, POSIX or ISO assertion entry"
 fi
 
 # ---- 3. sysctl hardening drop-in -----------------------------------------

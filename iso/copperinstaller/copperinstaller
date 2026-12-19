@@ -7,30 +7,35 @@
 # tool stages users, a keyboard layout and Ingot packages in a small settings
 # file, then applies them when Start is confirmed.
 #
-# The settings file is one-field-per-line and tab-free. It is versioned and
-# keeps secret-bearing records under keys that older readers ignore, so a
-# settings file written by this build cannot be misread as literal passwords
-# if an older image reads it after a rollback:
+# The settings file is one-field-per-line and tab-free. It is versioned
+# (written to /etc/copperinstaller-v2.conf, a pathname the older installer
+# never reads) and keeps secret-bearing records under keys that older readers
+# ignore, so a settings file written by this build cannot be misread as literal
+# passwords or silently half-applied if an older image takes over after a
+# rollback:
 #   version|2
 #   keyboard|us
 #   user-v2|alice|yes|prompt    (password requested at Start, never stored)
 #   network-v2|wifi|Home|prompt (or |none for no secret; requested at Start)
 #   package|curl
-# Legacy unversioned user|/network| files are migrated on load and rewritten
-# in the versioned form on the next save. Passwords and passphrases are
-# requested at Start and handed to helpers over stdin, never argv or the
-# environment. The file is created mode 0600 and replaced atomically.
+# Legacy unversioned user|/network| files in etc/copperinstaller.conf are
+# migrated into the working copy on load; their plaintext stays on disk until
+# the next save atomically writes the v2 file and removes the legacy file.
+# Passwords and passphrases are requested at Start and handed to helpers over
+# stdin, never argv or the environment. The file is created mode 0600 and
+# replaced atomically.
 #
 # Environment (mostly for gates):
 #   COPPERINSTALLER_ROOT      scratch target root instead of /
-#   COPPERINSTALLER_SETTINGS  settings file override
-#   COPPERINSTALLER_INDEX     read this index file instead of fetching the repo
+#   COPPERINSTALLER_SETTINGS  settings file override (treated as the v2 path)
+#   COPPERINSTALLER_INDEX     read this index file instead of asking Ingot
 #   COPPERINSTALLER_REPO      override the repo URL (INGOT_REPO also works)
 #   COPPERINSTALLER_INGOT     ingot binary to call (default: ingot from PATH)
 #   COPPERINSTALLER_CHPASSWD  password-setting helper (default: busybox chpasswd)
 #   COPPERINSTALLER_IWCTL     iwctl binary for the default Wi-Fi flow
 #   COPPERINSTALLER_NMCLI     nmcli fallback for hotspot DHCP/DNS
 #   COPPERINSTALLER_SYSTEMCTL systemctl for iwd/wired DHCP (default: systemctl)
+#   COPPERINSTALLER_HOTSPOT_AUTH copper-hotspot-auth helper (default from PATH)
 #
 # Run: copperinstaller                 interactive menu
 #      copperinstaller users           print the staged settings table
@@ -65,11 +70,17 @@ GROUP=$(root_path etc/group)
 SHADOW=$(root_path etc/shadow)
 SKEL=$(root_path etc/skel)
 VCONSOLE=$(root_path etc/vconsole.conf)
-SETTINGS=${COPPERINSTALLER_SETTINGS:-$(root_path etc/copperinstaller.conf)}
+SETTINGS=${COPPERINSTALLER_SETTINGS:-$(root_path etc/copperinstaller-v2.conf)}
+if [ -n "${COPPERINSTALLER_SETTINGS:-}" ]; then
+    LEGACY_SETTINGS=
+else
+    LEGACY_SETTINGS=$(root_path etc/copperinstaller.conf)
+fi
 INGOT_BIN=${COPPERINSTALLER_INGOT:-ingot}
 IWCTL_BIN=${COPPERINSTALLER_IWCTL:-iwctl}
 NMCLI_BIN=${COPPERINSTALLER_NMCLI:-nmcli}
 SYSTEMCTL_BIN=${COPPERINSTALLER_SYSTEMCTL:-systemctl}
+HOTSPOT_AUTH_BIN=${COPPERINSTALLER_HOTSPOT_AUTH:-copper-hotspot-auth}
 
 if [ "$ROOT_PREFIX" = "/" ] && [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ]; then
     echo "copperinstaller: run as root (sudo copperinstaller)" >&2
@@ -100,6 +111,11 @@ chmod 0700 "$WORK_DIR" || { rm -rf "$WORK_DIR"; exit 1; }
 WORK_SETTINGS="$WORK_DIR/settings"
 : > "$WORK_SETTINGS" || { rm -rf "$WORK_DIR"; exit 1; }
 chmod 0600 "$WORK_SETTINGS" 2>/dev/null || :
+SEC_DIR="$WORK_DIR/secrets"
+mkdir "$SEC_DIR" && chmod 0700 "$SEC_DIR" || {
+    rm -rf "$WORK_DIR"
+    exit 1
+}
 trap 'cleanup' EXIT
 trap 'cleanup; exit 1' HUP INT TERM
 
@@ -133,6 +149,29 @@ tmp_for() { # temp inside the private work directory; name is internal
     tmp_in_dir "$WORK_DIR"
 }
 
+store_secret() { # store_secret <key> (secret bytes on stdin)
+    ss_key=$1
+    case "$ss_key" in
+        ''|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    ss_tmp=$(tmp_in_dir "$SEC_DIR") || return 1
+    if ! cat > "$ss_tmp" || ! chmod 0600 "$ss_tmp" 2>/dev/null \
+       || ! mv -f "$ss_tmp" "$SEC_DIR/$ss_key"; then
+        rm -f "$ss_tmp"
+        return 1
+    fi
+    return 0
+}
+
+read_stored_secret() { # read_stored_secret <key>; prints the collected secret
+    rss_key=$1
+    case "$rss_key" in
+        ''|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    [ -f "$SEC_DIR/$rss_key" ] && [ ! -L "$SEC_DIR/$rss_key" ] || return 1
+    cat "$SEC_DIR/$rss_key" || return 1
+}
+
 rewrite() { # rewrite <file> <awk args...>
     _rf_file=$1; shift
     _rf_tmp=$(tmp_for "$_rf_file") || return 1
@@ -154,77 +193,150 @@ init_files() {
     chmod 0600 "$SHADOW" 2>/dev/null || :
 }
 
-load_settings() {
-    if [ -L "$SETTINGS" ]; then
-        die "refusing symlinked settings file: $SETTINGS"
-    fi
-    if [ -e "$SETTINGS" ] && [ ! -f "$SETTINGS" ]; then
-        die "refusing non-regular settings path: $SETTINGS"
-    fi
-    if [ -f "$SETTINGS" ]; then
-        _ls_tmp=$(tmp_for loaded) || die "cannot create a temporary file"
-        if ! _ls_mode=$(awk -F'|' '
-            $1 == "version" {
-                if ($2 == "2" && NF == 2) ok = 1
-                else bad = 1
+validate_settings_version() { # validate_settings_version <file> <v2|legacy>
+    awk -F'|' -v require="$2" '
+        $1 == "version" {
+            if ($2 == "2" && NF == 2 && !ok) ok = 1
+            else bad = 1
+        }
+        END {
+            if (bad) exit 2
+            if (require == "v2" && !ok) exit 2
+            exit 0
+        }
+    ' "$1"
+}
+
+normalize_settings() { # normalize_settings <file> <v2|legacy> <outfile>
+    awk -F'|' -v mode="$2" '
+        function valid_user(u) {
+            return u ~ /^[a-z_][a-z0-9_-]*$/ && length(u) <= 32
+        }
+        function valid_kind(k) {
+            return k == "wifi" || k == "hotspot-iwctl" ||
+                   k == "hotspot-nmcli" || k == "ethernet"
+        }
+        $1 == "version" { next }
+        mode == "v2" {
+            if ($1 == "keyboard" && $2 != "") {
+                print "keyboard|" $2
+            } else if ($1 == "user-v2" && valid_user($2)) {
+                a = ($3 == "yes") ? "yes" : "no"
+                p = ($4 == "none") ? "none" : "prompt"
+                print "user|" $2 "|" a "|" p
+            } else if ($1 == "network-v2" && valid_kind($2) && $3 != "") {
+                s = ($4 == "none") ? "none" : "prompt"
+                if ($2 == "ethernet") s = "none"
+                print "network|" $2 "|" $3 "|" s
+            } else if ($1 == "package" && $2 != "") {
+                print "package|" $2
             }
-            END { if (bad) exit 2; print ok ? "v2" : "legacy" }
-        ' "$SETTINGS"); then
-            rm -f "$_ls_tmp"
+            next
+        }
+        {
+            if ($1 == "keyboard" && $2 != "") {
+                print "keyboard|" $2
+            } else if ($1 == "user" && valid_user($2)) {
+                a = ($3 == "yes") ? "yes" : "no"
+                # Legacy user records hold an actual password (or a blank/
+                # absent field). Every nonempty legacy value, including the
+                # literal word "none", is a secret to request again; only the
+                # version-2 user-v2 record may reserve "none" as a state.
+                p = ($4 == "") ? "none" : "prompt"
+                print "user|" $2 "|" a "|" p
+            } else if ($1 == "network" && valid_kind($2) && $3 != "") {
+                s = ($4 == "") ? "none" : "prompt"
+                if ($2 == "ethernet") s = "none"
+                print "network|" $2 "|" $3 "|" s
+            } else if ($1 == "package" && $2 != "") {
+                print "package|" $2
+            }
+        }
+    ' "$1" > "$3"
+}
+
+merge_normalized() { # merge_normalized <primary> <legacy> <outfile>
+    awk -F'|' '
+        function key(line, a) {
+            split(line, a, "|")
+            if (a[1] == "keyboard") return "k"
+            if (a[1] == "user") return "u:" a[2]
+            if (a[1] == "network") return "n:" a[2]
+            if (a[1] == "package") return "p:" a[2]
+            return ""
+        }
+        FILENAME == ARGV[1] {
+            k = key($0)
+            if (k != "") seen[k] = 1
+            print
+            next
+        }
+        {
+            k = key($0)
+            if (k != "" && seen[k]) next
+            if (k != "") seen[k] = 1
+            print
+        }
+    ' "$1" "$2" > "$3"
+}
+
+load_settings() {
+    for _ls_path in "$SETTINGS" "$LEGACY_SETTINGS"; do
+        [ -n "$_ls_path" ] || continue
+        _ls_label=settings
+        [ "$_ls_path" = "$LEGACY_SETTINGS" ] && _ls_label="legacy settings"
+        if [ -L "$_ls_path" ]; then
+            die "refusing symlinked $_ls_label file: $_ls_path"
+        fi
+        if [ -e "$_ls_path" ] && [ ! -f "$_ls_path" ]; then
+            die "refusing non-regular $_ls_label path: $_ls_path"
+        fi
+    done
+    _ls_v2_ok=0
+    _ls_legacy_ok=0
+    _ls_legacy_mode=legacy
+    if [ -f "$SETTINGS" ]; then
+        if ! validate_settings_version "$SETTINGS" v2; then
             die "unsupported settings version in $SETTINGS (expected version|2)"
         fi
-        # Versioned files carry secret-free user-v2/network-v2 records; legacy
-        # files carry user|/network| records whose fourth field may be a
-        # plaintext secret. Normalise both into the internal scratch form and
-        # immediately replace any stored secret with a prompt/none placeholder.
-        if ! awk -F'|' -v mode="$_ls_mode" '
-            function valid_user(u) {
-                return u ~ /^[a-z_][a-z0-9_-]*$/ && length(u) <= 32
-            }
-            function valid_kind(k) {
-                return k == "wifi" || k == "hotspot-iwctl" ||
-                       k == "hotspot-nmcli" || k == "ethernet"
-            }
-            {
-                if (mode == "v2") {
-                    if ($1 == "keyboard" && $2 != "") {
-                        print "keyboard|" $2
-                    } else if ($1 == "user-v2" && valid_user($2)) {
-                        a = ($3 == "yes") ? "yes" : "no"
-                        p = ($4 == "none") ? "none" : "prompt"
-                        print "user|" $2 "|" a "|" p
-                    } else if ($1 == "network-v2" && valid_kind($2) && $3 != "") {
-                        s = ($4 == "none") ? "none" : "prompt"
-                        if ($2 == "ethernet") s = "none"
-                        print "network|" $2 "|" $3 "|" s
-                    } else if ($1 == "package" && $2 != "") {
-                        print "package|" $2
-                    }
-                    next
-                }
-                if ($1 == "keyboard" && $2 != "") {
-                    print "keyboard|" $2
-                } else if ($1 == "user" && valid_user($2)) {
-                    a = ($3 == "yes") ? "yes" : "no"
-                    p = ($4 == "none") ? "none" : "prompt"
-                    print "user|" $2 "|" a "|" p
-                } else if ($1 == "network" && valid_kind($2) && $3 != "") {
-                    s = ($4 == "none" || $4 == "") ? "none" : "prompt"
-                    if ($2 == "ethernet") s = "none"
-                    print "network|" $2 "|" $3 "|" s
-                } else if ($1 == "package" && $2 != "") {
-                    print "package|" $2
-                }
-            }
-        ' "$SETTINGS" > "$_ls_tmp"; then
-            rm -f "$_ls_tmp"
+        _ls_v2_ok=1
+    fi
+    if [ -n "$LEGACY_SETTINGS" ] && [ -f "$LEGACY_SETTINGS" ]; then
+        if grep -q '^version|' "$LEGACY_SETTINGS" 2>/dev/null; then
+            if ! validate_settings_version "$LEGACY_SETTINGS" v2; then
+                die "unsupported settings version in $LEGACY_SETTINGS (expected version|2)"
+            fi
+            _ls_legacy_mode=v2
+        fi
+        _ls_legacy_ok=1
+    fi
+
+    # Versioned files carry secret-free user-v2/network-v2 records; legacy
+    # files carry user|/network| records whose fourth field may be a
+    # plaintext secret. Normalise both into the internal scratch form (secrets
+    # replaced with prompt/none) without rewriting the legacy file on disk.
+    # The legacy plaintext is purged only when persist_settings() succeeds.
+    : > "$WORK_SETTINGS" || die "cannot prepare $WORK_SETTINGS"
+    if [ "$_ls_v2_ok" -eq 1 ]; then
+        if ! normalize_settings "$SETTINGS" v2 "$WORK_DIR/load_v2"; then
             die "cannot read $SETTINGS"
         fi
-        cat "$_ls_tmp" > "$WORK_SETTINGS" || { rm -f "$_ls_tmp"; die "cannot read $SETTINGS"; }
-        rm -f "$_ls_tmp"
-    else
-        printf 'keyboard|us\n' > "$WORK_SETTINGS"
+        cat "$WORK_DIR/load_v2" > "$WORK_SETTINGS" || die "cannot read $SETTINGS"
     fi
+    if [ "$_ls_legacy_ok" -eq 1 ]; then
+        if ! normalize_settings "$LEGACY_SETTINGS" "$_ls_legacy_mode" "$WORK_DIR/load_legacy"; then
+            die "cannot read $LEGACY_SETTINGS"
+        fi
+        if [ "$_ls_v2_ok" -eq 1 ]; then
+            if ! merge_normalized "$WORK_SETTINGS" "$WORK_DIR/load_legacy" "$WORK_DIR/load_merged"; then
+                die "cannot read $LEGACY_SETTINGS"
+            fi
+            cat "$WORK_DIR/load_merged" > "$WORK_SETTINGS" || die "cannot read $WORK_SETTINGS"
+        else
+            cat "$WORK_DIR/load_legacy" > "$WORK_SETTINGS" || die "cannot read $LEGACY_SETTINGS"
+        fi
+    fi
+    rm -f "$WORK_DIR/load_v2" "$WORK_DIR/load_legacy" "$WORK_DIR/load_merged"
     if ! awk -F'|' '$1 == "keyboard" { found=1 } END { exit found ? 0 : 1 }' "$WORK_SETTINGS"; then
         printf 'keyboard|us\n' >> "$WORK_SETTINGS"
     fi
@@ -263,6 +375,11 @@ persist_settings() {
     if ! mv -f "$_ps_tmp" "$SETTINGS"; then
         rm -f "$_ps_tmp"
         die "cannot write $SETTINGS"
+    fi
+    if [ -n "$LEGACY_SETTINGS" ] && { [ -e "$LEGACY_SETTINGS" ] || [ -L "$LEGACY_SETTINGS" ]; }; then
+        if ! rm -f "$LEGACY_SETTINGS"; then
+            die "cannot remove legacy settings $LEGACY_SETTINGS"
+        fi
     fi
 }
 
@@ -483,49 +600,107 @@ set_password() {
     return 1
 }
 
-create_user() { # create_user <name> <password> <admin>
+create_user() { # create_user <name> <password|""> <admin>
     cu_name=$1; cu_pw=$2; cu_admin=$3
-    valid_user "$cu_name" || die "invalid username: $cu_name"
-    user_exists "$cu_name" && return 0
+    if ! valid_user "$cu_name"; then
+        printf 'copperinstaller: invalid username: %s\n' "$cu_name" >&2
+        cu_pw=
+        return 1
+    fi
+    if user_exists "$cu_name"; then
+        cu_pw=
+        return 0
+    fi
 
     cu_uid=$(next_id "$PASSWD")
-    cu_gid=$(group_gid "$cu_name")
-    [ -n "$cu_gid" ] || cu_gid=$(next_id "$GROUP")
-    ensure_group "$cu_name" "$cu_gid" || die "cannot create group $cu_name"
-
-    printf '%s:x:%s:%s:%s:%s:%s\n' \
-        "$cu_name" "$cu_uid" "$cu_gid" "$cu_name" \
-        "/home/$cu_name" "$(root_path usr/bin/bash)" >> "$PASSWD" \
-        || die "cannot write $PASSWD"
-    printf '%s:!:0:0:99999:7:::\n' "$cu_name" >> "$SHADOW" \
-        || die "cannot write $SHADOW"
-
+    cu_gid=$(next_id "$GROUP")
     cu_home=$(root_path "home/$cu_name")
-    mkdir -p "$cu_home" || die "cannot create $cu_home"
+    if [ -L "$cu_home" ] || [ -L "$(root_path home)" ]; then
+        printf 'copperinstaller: refusing symlinked home directory: %s\n' "$cu_home" >&2
+        cu_pw=
+        return 1
+    fi
+    if [ -e "$cu_home" ] && [ ! -d "$cu_home" ]; then
+        printf 'copperinstaller: refusing non-directory home: %s\n' "$cu_home" >&2
+        cu_pw=
+        return 1
+    fi
+    if ! mkdir -p "$cu_home"; then
+        printf 'copperinstaller: cannot create %s\n' "$cu_home" >&2
+        cu_pw=
+        return 1
+    fi
     if [ -d "$SKEL" ]; then
         cp -a "$SKEL/." "$cu_home/" 2>/dev/null || :
     fi
-    chmod 0755 "$cu_home" 2>/dev/null || :
-    chown -R "$cu_uid:$cu_gid" "$cu_home" 2>/dev/null || :
+    if ! chmod 0755 "$cu_home" 2>/dev/null \
+       || ! chown -R "$cu_uid:$cu_gid" "$cu_home" 2>/dev/null; then
+        printf 'copperinstaller: could not set ownership on %s\n' "$cu_home" >&2
+        cu_pw=
+        return 1
+    fi
+
+    # Give every account a dedicated private primary group. Reusing an
+    # existing group named after the account could silently make a
+    # non-administrator a member of a privileged group referenced by sudoers.
+    cu_group=$cu_name
+    cu_suffix=1
+    while group_exists "$cu_group"; do
+        cu_group="${cu_name}-priv${cu_suffix}"
+        cu_suffix=$((cu_suffix + 1))
+    done
+    if ! ensure_group "$cu_group" "$cu_gid"; then
+        printf 'copperinstaller: cannot create primary group for %s\n' "$cu_name" >&2
+        cu_pw=
+        return 1
+    fi
+
+    if ! printf '%s:x:%s:%s:%s:%s:%s\n' \
+        "$cu_name" "$cu_uid" "$cu_gid" "$cu_name" \
+        "/home/$cu_name" "$(root_path usr/bin/bash)" >> "$PASSWD"; then
+        printf 'copperinstaller: cannot write %s\n' "$PASSWD" >&2
+        cu_pw=
+        return 1
+    fi
+    if ! printf '%s:!:0:0:99999:7:::\n' "$cu_name" >> "$SHADOW"; then
+        printf 'copperinstaller: cannot write %s\n' "$SHADOW" >&2
+        cu_pw=
+        return 1
+    fi
 
     if [ -n "$cu_pw" ]; then
         if ! set_password "$cu_name" "$cu_pw"; then
+            cu_pw=
             printf 'copperinstaller: could not set the password for %s\n' "$cu_name" >&2
+            return 1
         fi
     fi
     cu_pw=
-    [ "$cu_admin" = yes ] && add_to_group "$cu_name" wheel || :
     printf 'Created %s (uid %s).\n' "$cu_name" "$cu_uid"
+}
+
+mark_user_password_done() { # mark_user_password_done <name>
+    mupd_name=$1
+    rewrite "$WORK_SETTINGS" -F'|' -v u="$mupd_name" '
+        BEGIN { OFS="|" }
+        $1 == "user" && $2 == u { $4="none"; $5=""; NF=4; found=1 }
+        { print }
+        END { exit found ? 0 : 1 }
+    ' || return 1
+    persist_settings
 }
 
 set_keyboard_live() {
     _sk_layout=${1:-us}
-    rewrite "$VCONSOLE" -F= -v v="$_sk_layout" '
+    if ! rewrite "$VCONSOLE" -F= -v v="$_sk_layout" '
         BEGIN { OFS="=" }
         $1 == "KEYMAP" { $2=v; found=1 }
         { print }
         END { if (!found) print "KEYMAP=" v }
-    '
+    '; then
+        echo "copperinstaller: could not write the keyboard layout to $VCONSOLE" >&2
+        return 1
+    fi
     printf 'Keyboard layout set to %s.\n' "$_sk_layout"
 }
 
@@ -572,59 +747,180 @@ show_settings() {
     printf ']\n'
 }
 
-apply_settings() {
+preflight_secrets() {
+    # Collect every secret needed by this Start before changing any account,
+    # keyboard or network state. A failure or interruption here leaves the
+    # target untouched apart from its pre-existing files.
+    rm -f "$SEC_DIR"/* 2>/dev/null || :
+    pf_ok=1
+    mkdir -p "$WORK_DIR"
     awk -F'|' '$1 == "user" { print $2 }' "$WORK_SETTINGS" > "$WORK_DIR/apply_users" \
-        || die "cannot read staged users"
-    # fd 3 carries the list so read_secret() still reads prompts from stdin.
+        || return 1
+    while IFS= read -r pf_name <&4; do
+        [ -n "$pf_name" ] || continue
+        pf_state=$(user_pw "$pf_name")
+        if user_exists "$pf_name"; then
+            if [ "$pf_state" = prompt ]; then
+                pf_pw=$(prompt_new_password "$pf_name") || { pf_ok=0; continue; }
+                if ! printf '%s' "$pf_pw" | store_secret "user-$pf_name"; then
+                    echo "copperinstaller: could not retain the password for $pf_name" >&2
+                    pf_ok=0
+                fi
+                pf_pw=
+            fi
+        else
+            if [ "$pf_state" = prompt ]; then
+                pf_pw=$(prompt_new_password "$pf_name") || { pf_ok=0; continue; }
+                if ! printf '%s' "$pf_pw" | store_secret "user-$pf_name"; then
+                    echo "copperinstaller: could not retain the password for $pf_name" >&2
+                    pf_ok=0
+                fi
+                pf_pw=
+            else
+                if ! : | store_secret "user-$pf_name"; then
+                    echo "copperinstaller: could not record the locked account state for $pf_name" >&2
+                    pf_ok=0
+                fi
+            fi
+        fi
+    done 4< "$WORK_DIR/apply_users"
+
+    for pf_kind in wifi hotspot-iwctl hotspot-nmcli; do
+        pf_target=$(network_target "$pf_kind")
+        [ -n "$pf_target" ] || continue
+        [ "$(network_secret "$pf_kind")" = prompt ] || continue
+        case "$pf_kind" in
+            wifi)
+                pf_pw=$(prompt_network_secret "$pf_target" "Passphrase for $pf_target: ") \
+                    || { pf_ok=0; continue; }
+                ;;
+            *)
+                pf_pw=$(read_secret "Hotspot password for $pf_target (8 to 63 characters): ") \
+                    || { pf_ok=0; continue; }
+                if ! valid_hotspot_password "$pf_pw"; then
+                    echo "Password for $pf_target must contain 8 to 63 characters." >&2
+                    pf_pw=
+                    pf_ok=0
+                    continue
+                fi
+                ;;
+        esac
+        if ! printf '%s' "$pf_pw" | store_secret "net-$pf_kind"; then
+            echo "copperinstaller: could not retain the network secret for $pf_target" >&2
+            pf_ok=0
+        fi
+        pf_pw=
+    done
+    [ "$pf_ok" -eq 1 ]
+}
+
+apply_settings() {
+    if ! preflight_secrets; then
+        echo "copperinstaller: could not collect every required password and passphrase; nothing was applied." >&2
+        return 1
+    fi
+
+    ap_all_ok=1
+    # fd 3 carries the list so prompts and reads stay on stdin independently.
     while IFS= read -r ap_name <&3; do
+        [ -n "$ap_name" ] || continue
         ap_admin=$(user_admin "$ap_name")
         ap_pwstate=$(user_pw "$ap_name")
+        ap_pw=
         if user_exists "$ap_name"; then
             if [ "$ap_pwstate" = prompt ]; then
-                ap_pw=$(prompt_new_password "$ap_name") \
-                    || die "password for $ap_name was not set; Start aborted"
-                if ! set_password "$ap_name" "$ap_pw"; then
-                    printf 'copperinstaller: could not set the password for %s\n' "$ap_name" >&2
+                if ap_pw=$(read_stored_secret "user-$ap_name") && [ -n "$ap_pw" ]; then
+                    if set_password "$ap_name" "$ap_pw"; then
+                        mark_user_password_done "$ap_name" \
+                            || { echo "copperinstaller: could not record the completed password change for $ap_name" >&2; ap_all_ok=0; }
+                    else
+                        echo "copperinstaller: could not set the password for $ap_name" >&2
+                        ap_all_ok=0
+                    fi
+                else
+                    echo "copperinstaller: missing password for $ap_name" >&2
+                    ap_all_ok=0
                 fi
                 ap_pw=
+                rm -f "$SEC_DIR/user-$ap_name" 2>/dev/null || :
             fi
             if [ "$ap_admin" = yes ]; then
-                add_to_group "$ap_name" wheel || :
+                add_to_group "$ap_name" wheel \
+                    || { echo "copperinstaller: could not add $ap_name to wheel" >&2; ap_all_ok=0; }
             else
-                remove_from_group "$ap_name" wheel || :
+                remove_from_group "$ap_name" wheel \
+                    || { echo "copperinstaller: could not remove $ap_name from wheel" >&2; ap_all_ok=0; }
             fi
             printf 'Updated %s.\n' "$ap_name"
         else
-            ap_pw=$(prompt_new_password "$ap_name") \
-                || die "password for $ap_name was not set; Start aborted"
-            create_user "$ap_name" "$ap_pw" "$ap_admin"
+            ap_have=1
             ap_pw=
+            if [ "$ap_pwstate" = prompt ]; then
+                if ap_pw=$(read_stored_secret "user-$ap_name") && [ -n "$ap_pw" ]; then
+                    ap_have=1
+                else
+                    ap_pw=
+                    ap_have=0
+                    echo "copperinstaller: missing password for $ap_name" >&2
+                    ap_all_ok=0
+                fi
+            fi
+            if [ "$ap_have" -eq 1 ] && create_user "$ap_name" "$ap_pw" "$ap_admin"; then
+                if [ "$ap_pwstate" = prompt ]; then
+                    mark_user_password_done "$ap_name" \
+                        || { echo "copperinstaller: could not record the completed password change for $ap_name" >&2; ap_all_ok=0; }
+                fi
+                if [ "$ap_admin" = yes ]; then
+                    add_to_group "$ap_name" wheel \
+                        || { echo "copperinstaller: could not add $ap_name to wheel" >&2; ap_all_ok=0; }
+                fi
+            elif [ "$ap_have" -eq 1 ]; then
+                echo "copperinstaller: could not create $ap_name" >&2
+                ap_all_ok=0
+            fi
+            ap_pw=
+            rm -f "$SEC_DIR/user-$ap_name" 2>/dev/null || :
         fi
     done 3< "$WORK_DIR/apply_users"
 
-    set_keyboard_live "$(setting_value keyboard)"
-    apply_network_settings
+    if ! set_keyboard_live "$(setting_value keyboard)"; then
+        ap_all_ok=0
+    fi
+    if ! apply_network_settings; then
+        ap_all_ok=0
+    fi
 
-    ap_pkgs=
-    for ap_p in $(package_names); do ap_pkgs="$ap_pkgs $ap_p"; done
+    set --
+    awk -F'|' '$1 == "package" { print $2 }' "$WORK_SETTINGS" \
+        > "$WORK_DIR/apply_packages" || {
+            echo "copperinstaller: cannot read staged packages" >&2
+            ap_all_ok=0
+        }
+    while IFS= read -r ap_p <&3; do
+        [ -n "$ap_p" ] || continue
+        set -- "$@" "$ap_p"
+    done 3< "$WORK_DIR/apply_packages"
     ap_ingot_ok=1
-    if [ -n "$ap_pkgs" ]; then
-        set -- $ap_pkgs
+    if [ "$#" -gt 0 ]; then
         printf 'Installing with Ingot: %s\n' "$*"
         if ! "$INGOT_BIN" install "$@"; then
             ap_ingot_ok=0
+            ap_all_ok=0
             echo "copperinstaller: Ingot install failed" >&2
         fi
     else
         printf 'No Ingot packages selected.\n'
     fi
     save_settings || die "could not save $SETTINGS"
-    if [ "$ap_ingot_ok" = 1 ]; then
+    if [ "$ap_all_ok" -eq 1 ]; then
         printf 'Start complete.\n'
-    else
-        printf 'Settings were saved, but the selected Ingot packages were not installed.\n' >&2
-        return 1
+        return 0
     fi
+    if [ "$ap_ingot_ok" -eq 0 ]; then
+        printf 'Settings were saved, but the selected Ingot packages were not installed.\n' >&2
+    fi
+    printf 'copperinstaller: Start did not complete; fix the errors above and run Start again.\n' >&2
+    return 1
 }
 
 confirm_start() {
@@ -721,8 +1017,9 @@ select_keyboard() {
 }
 
 repo_url='https://12hrformat.github.io/copper-ingot-repo'
-if [ -r /etc/ingot.conf ]; then
-    . /etc/ingot.conf
+ci_ingot_conf=$(root_path etc/ingot.conf)
+if [ -r "$ci_ingot_conf" ]; then
+    . "$ci_ingot_conf"
 fi
 [ -n "${INGOT_REPO:-}" ] && repo_url=$INGOT_REPO
 [ -n "${COPPERINSTALLER_REPO:-}" ] && repo_url=$COPPERINSTALLER_REPO
@@ -730,35 +1027,57 @@ fi
 fetch_index() {
     if [ -n "${COPPERINSTALLER_INDEX:-}" ]; then
         cat "$COPPERINSTALLER_INDEX"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO- "$repo_url/iso/copper/pkg/index.json"
-    elif command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$repo_url/iso/copper/pkg/index.json"
-    else
-        echo "copperinstaller: no wget or curl; set COPPERINSTALLER_INDEX for an offline list" >&2
+        return $?
+    fi
+    if ! command -v "$INGOT_BIN" >/dev/null 2>&1; then
+        echo "copperinstaller: Ingot is not available to fetch the package index" >&2
         return 1
     fi
+    # Ingot owns repository access and metadata verification. Ask it for the
+    # index instead of fetching an unverified file with wget/curl here.
+    INGOT_REPO="$repo_url" "$INGOT_BIN" index
 }
 
 print_packages() {
+    pp_raw=$(tmp_for packages.raw) || return 1
+    pp_map=$(tmp_for packages.map) || { rm -f "$pp_raw"; return 1; }
+    if ! fetch_index > "$pp_raw"; then
+        rm -f "$pp_raw" "$pp_map"
+        echo "copperinstaller: could not fetch the Ingot package index" >&2
+        return 1
+    fi
+    if ! sed -n 's/.*"\([^"]*\)"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1|\2/p' "$pp_raw" \
+            | sort > "$pp_map"; then
+        rm -f "$pp_raw" "$pp_map"
+        echo "copperinstaller: could not parse the Ingot package index" >&2
+        return 1
+    fi
+    rm -f "$pp_raw"
     printf '  %-4s %-24s %s\n' CHOSEN PACKAGE CATEGORY
-    fetch_index \
-      | sed -n 's/.*"\([^"]*\)"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1|\2/p' \
-      | sort \
-      | while IFS='|' read -r pp_name pp_cat; do
-            if has_package "$pp_name"; then pp_mark='[X]'; else pp_mark='[ ]'; fi
-            printf '  %-4s %-24s %s\n' "$pp_mark" "$pp_name" "$pp_cat"
-        done
+    while IFS='|' read -r pp_name pp_cat; do
+        [ -n "$pp_name" ] || continue
+        if has_package "$pp_name"; then pp_mark='[X]'; else pp_mark='[ ]'; fi
+        printf '  %-4s %-24s %s\n' "$pp_mark" "$pp_name" "$pp_cat"
+    done < "$pp_map"
+    rm -f "$pp_map"
+    return 0
 }
 
 interactive_packages() {
-    INDEX_TMP=$(tmp_for index) || return 1
-    if ! fetch_index \
-        | sed -n 's/.*"\([^"]*\)"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1|\2/p' \
-        | sort > "$INDEX_TMP"; then
-        rm -f "$INDEX_TMP"; INDEX_TMP=
+    ip_raw=$(tmp_for index.raw) || return 1
+    INDEX_TMP=$(tmp_for index) || { rm -f "$ip_raw"; return 1; }
+    if ! fetch_index > "$ip_raw"; then
+        rm -f "$ip_raw" "$INDEX_TMP"; INDEX_TMP=
+        echo "copperinstaller: could not fetch the Ingot package index" >&2
         return 1
     fi
+    if ! sed -n 's/.*"\([^"]*\)"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1|\2/p' "$ip_raw" \
+            | sort > "$INDEX_TMP"; then
+        rm -f "$ip_raw" "$INDEX_TMP"; INDEX_TMP=
+        echo "copperinstaller: could not parse the Ingot package index" >&2
+        return 1
+    fi
+    rm -f "$ip_raw"
     ip_total=$(awk 'END { print NR+0 }' "$INDEX_TMP")
     [ "$ip_total" -gt 0 ] || { echo "No Ingot packages found." >&2; rm -f "$INDEX_TMP"; INDEX_TMP=; return 1; }
     ip_pages=$(( (ip_total + 9) / 10 ))
@@ -836,10 +1155,36 @@ wifi_device() {
         | awk '$1 ~ /^(wlan|wlp|wi)/ { print $1; exit }'
 }
 
+valid_hotspot_ssid() { # printable, 1..32 bytes, safe as an iwd profile filename
+    vhs_ssid=$1
+    [ -n "$vhs_ssid" ] || return 1
+    [ "$(printf '%s' "$vhs_ssid" | LC_ALL=C wc -c)" -le 32 ] || return 1
+    if printf '%s' "$vhs_ssid" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+        return 1
+    fi
+    case "$vhs_ssid" in
+        .|..|*/*) return 1 ;;
+    esac
+    return 0
+}
+
+valid_hotspot_password() {
+    vhp_pw=$1
+    [ "${#vhp_pw}" -ge 8 ] && [ "${#vhp_pw}" -le 63 ]
+}
+
 # iwctl reads connection passphrases from the prompt on stdin, and AP profiles
 # carry their secret in a mode-0600 file. nmcli gets the hotspot passphrase only
 # through `--ask connection up` on stdin. Nothing secret is passed on argv or
 # exported in the environment.
+iwctl_station_connected() { # iwctl_station_connected <device>
+    "$IWCTL_BIN" station "$1" show 2>/dev/null | awk '
+        $1 == "State:" && $2 == "connected" { ok = 1 }
+        $1 == "State"  && $2 == "connected" { ok = 1 }
+        END { exit ok ? 0 : 1 }
+    '
+}
+
 iwctl_connect() { # iwctl_connect <device> <ssid> [passphrase]
     iwc_dev=$1; iwc_ssid=$2; iwc_pw=${3:-}
     if [ -n "$iwc_pw" ]; then
@@ -851,71 +1196,272 @@ iwctl_connect() { # iwctl_connect <device> <ssid> [passphrase]
     iwc_rc=$?
     iwc_pw=
     [ "$iwc_rc" -eq 0 ] || return "$iwc_rc"
-    if "$IWCTL_BIN" station "$iwc_dev" show 2>/dev/null \
-        | grep -qE '^[[:space:]]*State:[[:space:]]+connected[[:space:]]*$'; then
+    if iwctl_station_connected "$iwc_dev"; then
         return 0
     fi
     echo "iwctl could not confirm $iwc_ssid is connected on $iwc_dev." >&2
     return 1
 }
 
-valid_iwctl_profile_name() { # safe filename (without .ap) for iwd AP profiles
-    case "$1" in
-        ''|.*|*..*|*[!A-Za-z0-9._-]*) return 1 ;;
-    esac
-    [ "${#1}" -le 64 ]
+iwctl_escape() { # encode a value for ELL settings syntax (stdin: raw, stdout: escaped)
+    LC_ALL=C awk '
+        BEGIN { ORS = "" }
+        {
+            if (NR > 1) printf "\\n"
+            s = $0
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") printf "\\\\"
+                else if (c == " ") printf "\\s"
+                else if (c == "\t") printf "\\t"
+                else if (c == "\r") printf "\\r"
+                else printf "%s", c
+            }
+        }
+    '
 }
 
 iwctl_ap_start() { # iwctl_ap_start <device> <ssid> <passphrase>
     iap_dev=$1; iap_ssid=$2; iap_pw=$3
-    if ! valid_iwctl_profile_name "$iap_ssid"; then
+    if ! valid_hotspot_ssid "$iap_ssid"; then
         iap_pw=
-        echo "The iwctl hotspot name may only use letters, digits, '.', '_' and '-'." >&2
+        echo "The hotspot name must be printable, at most 32 bytes, and contain no '/'." >&2
+        return 1
+    fi
+    if ! valid_hotspot_password "$iap_pw"; then
+        iap_pw=
+        echo "Password must contain 8 to 63 characters." >&2
         return 1
     fi
     iap_dir=$(root_path var/lib/iwd/ap)
+    if [ -L "$iap_dir" ] || { [ -e "$iap_dir" ] && [ ! -d "$iap_dir" ]; }; then
+        iap_pw=
+        echo "Refusing unsafe iwd AP profile directory: $iap_dir" >&2
+        return 1
+    fi
     if ! mkdir -p "$iap_dir" || ! chmod 0700 "$iap_dir" 2>/dev/null; then
         iap_pw=
         echo "Could not prepare the iwd AP profile directory." >&2
         return 1
     fi
+    iap_profile="$iap_dir/$iap_ssid.ap"
+
     iap_tmp=$(tmp_in_dir "$iap_dir") || { iap_pw=; return 1; }
+    iap_escaped=$(printf '%s' "$iap_pw" | iwctl_escape) || iap_escaped=
+    if [ -z "$iap_escaped" ] && [ -n "$iap_pw" ]; then
+        rm -f "$iap_tmp"
+        iap_pw=; iap_escaped=
+        echo "Could not encode the iwd AP profile for $iap_ssid." >&2
+        return 1
+    fi
     if ! {
-        printf '[General]\nEnable=true\n\n[Security]\nPassphrase=%s\n' "$iap_pw"
+        printf '[General]\nEnable=true\n\n[Security]\nPassphrase=%s\n' "$iap_escaped"
     } > "$iap_tmp" || ! chmod 0600 "$iap_tmp" 2>/dev/null; then
         rm -f "$iap_tmp"
-        iap_pw=
+        iap_pw=; iap_escaped=
         echo "Could not write the iwd AP profile for $iap_ssid." >&2
         return 1
     fi
-    iap_profile="$iap_dir/$iap_ssid.ap"
+    iap_pw=; iap_escaped=
+
+    iap_had_old=0
+    iap_backup=
+    if [ -e "$iap_profile" ] || [ -L "$iap_profile" ]; then
+        iap_backup=$(tmp_in_dir "$iap_dir") || {
+            rm -f "$iap_tmp"
+            echo "Could not allocate an iwd profile backup for $iap_ssid." >&2
+            return 1
+        }
+        if ! mv -f "$iap_profile" "$iap_backup"; then
+            rm -f "$iap_tmp" "$iap_backup"
+            echo "Could not preserve the old iwd profile for $iap_ssid." >&2
+            return 1
+        fi
+        iap_had_old=1
+    fi
     if ! mv -f "$iap_tmp" "$iap_profile"; then
         rm -f "$iap_tmp"
-        iap_pw=
+        if [ "$iap_had_old" -eq 1 ]; then
+            mv -f "$iap_backup" "$iap_profile" 2>/dev/null || \
+                echo "Could not restore the old iwd profile; backup kept at $iap_backup" >&2
+        fi
         echo "Could not save the iwd AP profile for $iap_ssid." >&2
         return 1
     fi
-    iap_pw=
-    "$IWCTL_BIN" ap "$iap_dev" start-profile "$iap_ssid" >/dev/null 2>&1
-    iap_rc=$?
-    return $iap_rc
+
+    iap_old_running=0
+    if [ "$iap_had_old" -eq 1 ]; then
+        if "$IWCTL_BIN" ap "$iap_dev" stop-profile "$iap_ssid" >/dev/null 2>&1; then
+            iap_old_running=1
+        fi
+    else
+        "$IWCTL_BIN" ap "$iap_dev" stop-profile "$iap_ssid" >/dev/null 2>&1 || :
+    fi
+
+    iap_ok=1
+    if ! "$HOTSPOT_AUTH_BIN" clear >/dev/null 2>&1; then
+        iap_ok=0
+    fi
+    if [ "$iap_ok" -eq 1 ] \
+       && ! "$IWCTL_BIN" ap "$iap_dev" start-profile "$iap_ssid" >/dev/null 2>&1; then
+        iap_ok=0
+    fi
+    if [ "$iap_ok" -eq 1 ] \
+       && ! "$HOTSPOT_AUTH_BIN" allow "$iap_dev" >/dev/null 2>&1; then
+        iap_ok=0
+    fi
+    if [ "$iap_ok" -eq 1 ]; then
+        [ -n "$iap_backup" ] && rm -f "$iap_backup"
+        return 0
+    fi
+
+    # Activation or authorization failed: take the candidate down, restore
+    # the previous profile, and restart its AP if it was running before.
+    "$IWCTL_BIN" ap "$iap_dev" stop-profile "$iap_ssid" >/dev/null 2>&1 || :
+    "$HOTSPOT_AUTH_BIN" clear >/dev/null 2>&1 || :
+    rm -f "$iap_profile"
+    if [ "$iap_had_old" -eq 1 ] && [ -n "$iap_backup" ]; then
+        if mv -f "$iap_backup" "$iap_profile"; then
+            if [ "$iap_old_running" -eq 1 ]; then
+                if "$IWCTL_BIN" ap "$iap_dev" start-profile "$iap_ssid" >/dev/null 2>&1; then
+                    "$HOTSPOT_AUTH_BIN" allow "$iap_dev" >/dev/null 2>&1 || :
+                fi
+            fi
+        else
+            echo "copperinstaller: could not restore the old iwd profile; backup kept at $iap_backup" >&2
+        fi
+    fi
+    echo "Could not start the iwd hotspot $iap_ssid on $iap_dev." >&2
+    return 1
+}
+
+iwctl_hotspot_start() { # iwctl_hotspot_start <device> <ssid> <passphrase>
+    ihs_dev=$1; ihs_ssid=$2; ihs_pw=$3
+    if ! valid_hotspot_ssid "$ihs_ssid"; then
+        ihs_pw=
+        echo "The hotspot name must be printable, at most 32 bytes, and contain no '/'." >&2
+        return 1
+    fi
+    if ! valid_hotspot_password "$ihs_pw"; then
+        ihs_pw=
+        echo "Password must contain 8 to 63 characters." >&2
+        return 1
+    fi
+    if ! "$IWCTL_BIN" device "$ihs_dev" set-property Mode ap >/dev/null 2>&1; then
+        ihs_pw=
+        echo "iwctl could not put $ihs_dev into AP mode." >&2
+        return 1
+    fi
+    iwctl_ap_start "$ihs_dev" "$ihs_ssid" "$ihs_pw"
+}
+
+nm_profile_exists() {
+    "$NMCLI_BIN" -t -f NAME connection show 2>/dev/null | grep -Fxq "$1"
+}
+
+nm_unique_profile_name() {
+    nupn_name=$1
+    nupn_suffix=1
+    while nm_profile_exists "$nupn_name"; do
+        nupn_name="${1}-${nupn_suffix}"
+        nupn_suffix=$((nupn_suffix + 1))
+    done
+    printf '%s' "$nupn_name"
+}
+
+nm_active_uuid() {
+    "$NMCLI_BIN" -t -f UUID connection show --active 2>/dev/null | grep -Fxq "$1"
 }
 
 nmcli_hotspot_start() { # nmcli_hotspot_start <device> <ssid> <password>
     nhs_dev=$1; nhs_ssid=$2; nhs_pw=$3
-    "$NMCLI_BIN" connection delete id Copper-Hotspot >/dev/null 2>&1 || :
-    if ! "$NMCLI_BIN" connection add type wifi ifname "$nhs_dev" \
-            con-name Copper-Hotspot ssid "$nhs_ssid" \
-            802-11-wireless.mode ap ipv4.method shared ipv6.method ignore \
-            wifi-sec.key-mgmt wpa-psk >/dev/null 2>&1; then
+    if ! valid_hotspot_ssid "$nhs_ssid"; then
         nhs_pw=
+        echo "The hotspot name must be printable, at most 32 bytes, and contain no '/'." >&2
         return 1
     fi
-    printf '%s\n' "$nhs_pw" \
-        | "$NMCLI_BIN" --ask connection up Copper-Hotspot >/dev/null 2>&1
-    nhs_rc=$?
+    if ! valid_hotspot_password "$nhs_pw"; then
+        nhs_pw=
+        echo "Password must contain 8 to 63 characters." >&2
+        return 1
+    fi
+    if ! command -v "$NMCLI_BIN" >/dev/null 2>&1; then
+        nhs_pw=
+        echo "nmcli is not installed in this image." >&2
+        return 1
+    fi
+
+    nhs_old_uuid=$("$NMCLI_BIN" -t -f UUID,NAME connection show 2>/dev/null \
+        | awk -F: '$2 == "Copper-Hotspot" { print $1; exit }')
+    nhs_old_active=0
+    if [ -n "$nhs_old_uuid" ] && nm_active_uuid "$nhs_old_uuid"; then
+        nhs_old_active=1
+    fi
+    if ! "$HOTSPOT_AUTH_BIN" clear >/dev/null 2>&1; then
+        if [ "$nhs_old_active" -eq 1 ]; then
+            "$HOTSPOT_AUTH_BIN" allow "$nhs_dev" >/dev/null 2>&1 || :
+        fi
+        nhs_pw=
+        echo "The Copper firewall is not ready; refusing to start an unfiltered hotspot." >&2
+        return 1
+    fi
+
+    nhs_candidate=$(nm_unique_profile_name "Copper-Hotspot-candidate-$$")
+    nhs_candidate_uuid=
+    nhs_ok=0
+    if "$NMCLI_BIN" connection add type wifi ifname "$nhs_dev" \
+            con-name "$nhs_candidate" ssid "$nhs_ssid" \
+            802-11-wireless.mode ap ipv4.method shared ipv6.method ignore \
+            wifi-sec.key-mgmt wpa-psk >/dev/null 2>&1; then
+        nhs_candidate_uuid=$("$NMCLI_BIN" -t -f UUID connection show "$nhs_candidate" \
+            2>/dev/null | sed -n '1p')
+        if [ -n "$nhs_candidate_uuid" ] \
+           && printf '%s\n' "$nhs_pw" \
+                | "$NMCLI_BIN" --ask connection up uuid "$nhs_candidate_uuid" >/dev/null 2>&1 \
+           && nm_active_uuid "$nhs_candidate_uuid" \
+           && "$HOTSPOT_AUTH_BIN" allow "$nhs_dev" >/dev/null 2>&1; then
+            nhs_ok=1
+        fi
+    fi
     nhs_pw=
-    return $nhs_rc
+
+    if [ "$nhs_ok" -eq 1 ]; then
+        nhs_renamed=0
+        if [ -n "$nhs_old_uuid" ] && [ "$nhs_old_uuid" != "$nhs_candidate_uuid" ]; then
+            nhs_old_backup=$(nm_unique_profile_name "Copper-Hotspot-old-$$")
+            if "$NMCLI_BIN" connection modify uuid "$nhs_old_uuid" \
+                    connection.id "$nhs_old_backup" >/dev/null 2>&1; then
+                if "$NMCLI_BIN" connection modify uuid "$nhs_candidate_uuid" \
+                        connection.id "Copper-Hotspot" >/dev/null 2>&1; then
+                    nhs_renamed=1
+                    "$NMCLI_BIN" connection delete uuid "$nhs_old_uuid" >/dev/null 2>&1 || :
+                else
+                    "$NMCLI_BIN" connection modify uuid "$nhs_old_uuid" \
+                        connection.id "Copper-Hotspot" >/dev/null 2>&1 || :
+                fi
+            fi
+        elif "$NMCLI_BIN" connection modify uuid "$nhs_candidate_uuid" \
+                connection.id "Copper-Hotspot" >/dev/null 2>&1; then
+            nhs_renamed=1
+        fi
+        if [ "$nhs_renamed" -eq 1 ]; then
+            return 0
+        fi
+    fi
+
+    if [ -n "$nhs_candidate_uuid" ]; then
+        "$NMCLI_BIN" connection down uuid "$nhs_candidate_uuid" >/dev/null 2>&1 || :
+        "$NMCLI_BIN" connection delete uuid "$nhs_candidate_uuid" >/dev/null 2>&1 || :
+    else
+        "$NMCLI_BIN" connection delete id "$nhs_candidate" >/dev/null 2>&1 || :
+    fi
+    "$HOTSPOT_AUTH_BIN" clear >/dev/null 2>&1 || :
+    if [ "$nhs_old_active" -eq 1 ] && [ -n "$nhs_old_uuid" ]; then
+        "$NMCLI_BIN" connection up uuid "$nhs_old_uuid" >/dev/null 2>&1 || :
+        "$HOTSPOT_AUTH_BIN" allow "$nhs_dev" >/dev/null 2>&1 || :
+    fi
+    echo "Could not start the NetworkManager hotspot $nhs_ssid on $nhs_dev." >&2
+    return 1
 }
 
 scan_connect_wifi() {
@@ -1000,17 +1546,27 @@ iwctl_hotspot() {
     [ -n "$ih_dev" ] || { echo "No Wi-Fi adapter was reported by iwctl." >&2; return 1; }
     printf 'Hotspot name (SSID): '
     IFS= read -r ih_ssid || return 1
-    [ -n "$ih_ssid" ] || return 1
-    ih_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || return 1
-    [ "${#ih_pw}" -ge 8 ] || { echo "Password must contain at least 8 characters." >&2; return 1; }
-    ih_again=$(read_secret 'Type it once more: ') || return 1
-    [ "$ih_pw" = "$ih_again" ] || { echo "Those didn't match." >&2; return 1; }
-
-    if "$IWCTL_BIN" device "$ih_dev" set-property Mode ap >/dev/null 2>&1 \
-       && iwctl_ap_start "$ih_dev" "$ih_ssid" "$ih_pw"; then
+    if ! valid_hotspot_ssid "$ih_ssid"; then
+        echo "The hotspot name must be printable, at most 32 bytes, and contain no '/'." >&2
+        return 1
+    fi
+    ih_pw=$(read_secret 'Hotspot password (8 to 63 characters): ') || return 1
+    if ! valid_hotspot_password "$ih_pw"; then
+        ih_pw=
+        echo "Password must contain 8 to 63 characters." >&2
+        return 1
+    fi
+    ih_again=$(read_secret 'Type it once more: ') || { ih_pw=; return 1; }
+    if [ "$ih_pw" != "$ih_again" ]; then
         ih_pw=; ih_again=
-        remove_network_setting hotspot-nmcli
-        set_network_setting hotspot-iwctl "$ih_ssid" prompt
+        echo "Those didn't match." >&2
+        return 1
+    fi
+
+    if iwctl_hotspot_start "$ih_dev" "$ih_ssid" "$ih_pw"; then
+        ih_pw=; ih_again=
+        remove_network_setting hotspot-nmcli || return 1
+        set_network_setting hotspot-iwctl "$ih_ssid" prompt || return 1
         printf 'Started hotspot %s with iwctl.\n' "$ih_ssid"
         printf 'If clients get no address, use the NetworkManager hotspot option.\n'
         return 0
@@ -1030,14 +1586,21 @@ nmcli_hotspot() {
     [ -n "$nh_dev" ] || { echo "No Wi-Fi adapter was reported by NetworkManager." >&2; return 1; }
     printf 'Hotspot name (SSID): '
     IFS= read -r nh_ssid || return 1
-    [ -n "$nh_ssid" ] || return 1
-    nh_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || return 1
-    [ "${#nh_pw}" -ge 8 ] || { echo "Password must contain at least 8 characters." >&2; return 1; }
+    if ! valid_hotspot_ssid "$nh_ssid"; then
+        echo "The hotspot name must be printable, at most 32 bytes, and contain no '/'." >&2
+        return 1
+    fi
+    nh_pw=$(read_secret 'Hotspot password (8 to 63 characters): ') || return 1
+    if ! valid_hotspot_password "$nh_pw"; then
+        nh_pw=
+        echo "Password must contain 8 to 63 characters." >&2
+        return 1
+    fi
 
     if nmcli_hotspot_start "$nh_dev" "$nh_ssid" "$nh_pw"; then
         nh_pw=
-        remove_network_setting hotspot-iwctl
-        set_network_setting hotspot-nmcli "$nh_ssid" prompt
+        remove_network_setting hotspot-iwctl || return 1
+        set_network_setting hotspot-nmcli "$nh_ssid" prompt || return 1
         printf 'Started hotspot %s with NetworkManager (DHCP/DNS included).\n' "$nh_ssid"
         return 0
     fi
@@ -1050,12 +1613,16 @@ wired_ethernet() {
     printf 'Wired interface [auto]: '
     IFS= read -r we_iface || we_iface=
     [ -n "$we_iface" ] || we_iface=auto
-    if command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1; then
-        "$SYSTEMCTL_BIN" restart copper-network.service >/dev/null 2>&1 || \
-            "$SYSTEMCTL_BIN" start copper-network.service >/dev/null 2>&1 || \
-            echo "Could not start copper-network.service." >&2
+    if ! command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1; then
+        echo "systemctl is not available to start copper-network.service." >&2
+        return 1
     fi
-    set_network_setting ethernet "$we_iface"
+    if ! "$SYSTEMCTL_BIN" restart copper-network.service >/dev/null 2>&1 \
+       && ! "$SYSTEMCTL_BIN" start copper-network.service >/dev/null 2>&1; then
+        echo "Could not start copper-network.service." >&2
+        return 1
+    fi
+    set_network_setting ethernet "$we_iface" || return 1
     printf 'Wired DHCP selected on %s.\n' "$we_iface"
 }
 
@@ -1105,74 +1672,116 @@ interactive_network() {
 }
 
 apply_network_settings() {
+    an_all_ok=1
+
     an_wifi=$(network_target wifi)
-    if [ -n "$an_wifi" ] && ensure_iwd; then
-        an_dev=$(wifi_device)
-        if [ -n "$an_dev" ]; then
-            an_state=$(network_secret wifi)
-            an_pw=
-            an_ready=1
-            if [ "$an_state" = prompt ]; then
-                an_pw=$(prompt_network_secret "$an_wifi" "Passphrase for $an_wifi: ") \
-                    || an_ready=0
-            fi
-            if [ "$an_ready" = 1 ]; then
-                printf 'Reconnecting Wi-Fi with iwctl: %s\n' "$an_wifi"
-                if [ -n "$an_pw" ]; then
-                    iwctl_connect "$an_dev" "$an_wifi" "$an_pw" \
-                        || echo "copperinstaller: could not rejoin $an_wifi" >&2
-                else
-                    iwctl_connect "$an_dev" "$an_wifi" "" \
-                        || echo "copperinstaller: could not rejoin $an_wifi" >&2
-                fi
+    if [ -n "$an_wifi" ]; then
+        if ! ensure_iwd; then
+            echo "copperinstaller: iwd is unavailable to rejoin $an_wifi" >&2
+            an_all_ok=0
+        else
+            an_dev=$(wifi_device)
+            if [ -z "$an_dev" ]; then
+                echo "copperinstaller: no Wi-Fi adapter to rejoin $an_wifi" >&2
+                an_all_ok=0
             else
-                echo "copperinstaller: skipped reconnecting $an_wifi (no passphrase)." >&2
+                an_pw=
+                an_ready=1
+                if [ "$(network_secret wifi)" = prompt ]; then
+                    an_pw=$(read_stored_secret net-wifi) || {
+                        an_pw=
+                        an_ready=0
+                        echo "copperinstaller: missing passphrase for $an_wifi" >&2
+                    }
+                    [ -n "$an_pw" ] || an_ready=0
+                fi
+                if [ "$an_ready" = 1 ]; then
+                    printf 'Reconnecting Wi-Fi with iwctl: %s\n' "$an_wifi"
+                    if ! iwctl_connect "$an_dev" "$an_wifi" "$an_pw"; then
+                        echo "copperinstaller: could not rejoin $an_wifi" >&2
+                        an_all_ok=0
+                    fi
+                else
+                    echo "copperinstaller: skipped reconnecting $an_wifi (no passphrase)." >&2
+                    an_all_ok=0
+                fi
+                an_pw=
             fi
-            an_pw=
         fi
     fi
 
     an_hotspot=$(network_target hotspot-iwctl)
-    if [ -n "$an_hotspot" ] && ensure_iwd; then
-        an_dev=$(wifi_device)
-        if [ -n "$an_dev" ]; then
-            an_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || an_pw=
-            if [ "${#an_pw}" -lt 8 ]; then
-                echo "copperinstaller: skipped restarting hotspot $an_hotspot (password too short)." >&2
+    if [ -n "$an_hotspot" ]; then
+        if ! ensure_iwd; then
+            echo "copperinstaller: iwd is unavailable to restart hotspot $an_hotspot" >&2
+            an_all_ok=0
+        else
+            an_dev=$(wifi_device)
+            if [ -z "$an_dev" ]; then
+                echo "copperinstaller: no Wi-Fi adapter for hotspot $an_hotspot." >&2
+                an_all_ok=0
             else
-                printf 'Restarting iwctl hotspot: %s\n' "$an_hotspot"
-                "$IWCTL_BIN" device "$an_dev" set-property Mode ap >/dev/null 2>&1 || :
-                iwctl_ap_start "$an_dev" "$an_hotspot" "$an_pw" >/dev/null 2>&1 \
-                    || echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+                an_pw=$(read_stored_secret net-hotspot-iwctl) || an_pw=
+                if [ "$(network_secret hotspot-iwctl)" != prompt ] \
+                   || ! valid_hotspot_password "$an_pw"; then
+                    echo "copperinstaller: skipped restarting hotspot $an_hotspot (missing or invalid password)." >&2
+                    an_all_ok=0
+                else
+                    printf 'Restarting iwctl hotspot: %s\n' "$an_hotspot"
+                    if ! iwctl_hotspot_start "$an_dev" "$an_hotspot" "$an_pw"; then
+                        echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+                        an_all_ok=0
+                    fi
+                fi
+                an_pw=
             fi
-            an_pw=
         fi
     fi
 
     an_hotspot=$(network_target hotspot-nmcli)
-    if [ -n "$an_hotspot" ] && command -v "$NMCLI_BIN" >/dev/null 2>&1; then
-        an_dev=$("$NMCLI_BIN" -t -f DEVICE,TYPE device status 2>/dev/null \
-            | awk -F: '$2 == "wifi" { print $1; exit }')
-        if [ -n "$an_dev" ]; then
-            an_pw=$(read_secret 'Hotspot password (at least 8 characters): ') || an_pw=
-            if [ "${#an_pw}" -lt 8 ]; then
-                echo "copperinstaller: skipped restarting hotspot $an_hotspot (password too short)." >&2
-            else
-                printf 'Restarting NetworkManager hotspot: %s\n' "$an_hotspot"
-                nmcli_hotspot_start "$an_dev" "$an_hotspot" "$an_pw" \
-                    || echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
-            fi
-            an_pw=
+    if [ -n "$an_hotspot" ]; then
+        if ! command -v "$NMCLI_BIN" >/dev/null 2>&1; then
+            echo "copperinstaller: nmcli is unavailable to restart hotspot $an_hotspot" >&2
+            an_all_ok=0
         else
-            echo "copperinstaller: no Wi-Fi adapter for hotspot $an_hotspot." >&2
+            an_dev=$("$NMCLI_BIN" -t -f DEVICE,TYPE device status 2>/dev/null \
+                | awk -F: '$2 == "wifi" { print $1; exit }')
+            if [ -z "$an_dev" ]; then
+                echo "copperinstaller: no Wi-Fi adapter for hotspot $an_hotspot." >&2
+                an_all_ok=0
+            else
+                an_pw=$(read_stored_secret net-hotspot-nmcli) || an_pw=
+                if [ "$(network_secret hotspot-nmcli)" != prompt ] \
+                   || ! valid_hotspot_password "$an_pw"; then
+                    echo "copperinstaller: skipped restarting hotspot $an_hotspot (missing or invalid password)." >&2
+                    an_all_ok=0
+                else
+                    printf 'Restarting NetworkManager hotspot: %s\n' "$an_hotspot"
+                    if ! nmcli_hotspot_start "$an_dev" "$an_hotspot" "$an_pw"; then
+                        echo "copperinstaller: could not restart hotspot $an_hotspot" >&2
+                        an_all_ok=0
+                    fi
+                fi
+                an_pw=
+            fi
         fi
     fi
 
     an_eth=$(network_target ethernet)
-    if [ -n "$an_eth" ] && command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1; then
-        printf 'Restarting wired DHCP (%s).\n' "$an_eth"
-        "$SYSTEMCTL_BIN" restart copper-network.service >/dev/null 2>&1 || :
+    if [ -n "$an_eth" ]; then
+        if ! command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1; then
+            echo "copperinstaller: systemctl is unavailable to restart wired DHCP." >&2
+            an_all_ok=0
+        else
+            printf 'Restarting wired DHCP (%s).\n' "$an_eth"
+            if ! "$SYSTEMCTL_BIN" restart copper-network.service >/dev/null 2>&1 \
+               && ! "$SYSTEMCTL_BIN" start copper-network.service >/dev/null 2>&1; then
+                echo "copperinstaller: could not restart copper-network.service." >&2
+                an_all_ok=0
+            fi
+        fi
     fi
+    [ "$an_all_ok" -eq 1 ]
 }
 
 usage() {

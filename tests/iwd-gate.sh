@@ -128,6 +128,8 @@ block_line "$nm_dropin" 'Wants=dbus.service iwd.service' \
     "NetworkManager wants iwd, so a failed iwd cannot fail NM"
 block_hasnt "$nm_dropin" 'Requires=iwd.service' \
     "NetworkManager no longer requires iwd.service"
+block_line "$nm_dropin" 'Requires=copper-firewall.service' \
+    "NetworkManager requires the firewall so a failed load leaves the host offline"
 block_line "$nm_dropin" 'After=dbus.service iwd.service copper-firstboot.service copper-firewall.service' \
     "NetworkManager starts after the bus, iwd, account creation and firewall"
 block_line "$iwd_dropin" 'Wants=dbus.service' \
@@ -274,6 +276,18 @@ if [ $# -gt 0 ]; then
     line "$root/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
         'Wants=dbus.service iwd.service' \
         "the staged NetworkManager drop-in still wants, not requires, iwd"
+    line "$root/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+        'Requires=copper-firewall.service' \
+        "the staged NetworkManager drop-in requires the Copper firewall"
+    line "$root/etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf" \
+        'After=dbus.service iwd.service copper-firstboot.service copper-firewall.service' \
+        "the staged NetworkManager drop-in starts after the Copper firewall"
+    if [ -x "$root/usr/bin/copper-hotspot-auth" ]; then
+        ok "the staged hotspot authorization helper is executable"
+    else
+        bad "the staged hotspot authorization helper is executable" \
+            "$root/usr/bin/copper-hotspot-auth is missing or not executable"
+    fi
     line "$root/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
         'StateDirectory=iwd' \
         "the staged iwd drop-in recreates /var/lib/iwd"

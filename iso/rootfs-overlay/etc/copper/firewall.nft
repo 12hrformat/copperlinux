@@ -1,13 +1,28 @@
 # Copper Linux default-deny packet filter (nftables, inet = IPv4 + IPv6).
-# Loaded by copper-firewall.service before copper-network.service; networking
-# requires that unit so a failed firewall load leaves the host offline.
-# Output stays open; inbound traffic is limited to loopback, replies to local
-# connections, ICMP diagnostics, DHCP leases and link-local MLD queries.
-# Forwarding is allowed only for hotspot client traffic arriving on a wireless
-# interface; everything else stays dropped (this is a workstation, not a router).
-flush ruleset
+# Loaded by copper-firewall.service before copper-network.service and
+# NetworkManager; both network paths require that unit, so a failed firewall
+# load leaves the host offline.
+#
+# This file owns ONLY the Copper table. It must not flush the global ruleset:
+# an administrator or another package may have loaded an independent policy,
+# and replacing it just because Copper restarted is not Copper's decision.
+# The add/delete/table sequence below atomically replaces Copper's own table
+# and leaves every other table alone. It is idempotent: it works whether the
+# table is absent, present, or half-updated from a previous boot.
+#
+# Forwarding is not granted by an interface-name pattern. The empty
+# hotspot_ifaces set is populated only by copper-hotspot-auth after a hotspot
+# has actually started, and cleared when it stops. A wireless-looking name
+# alone grants nothing, so a second adapter cannot become a router by accident.
+add table inet copper
+delete table inet copper
 
-table inet filter {
+table inet copper {
+    set hotspot_ifaces {
+        type ifname
+        size 8
+    }
+
     chain input {
         type filter hook input priority 0; policy drop;
 
@@ -24,9 +39,17 @@ table inet filter {
         # match the nd-* type allowlist above or existing conntrack state.
         ip6 saddr fe80::/10 ip6 daddr ff02::/16 meta l4proto icmpv6 icmpv6 type mld-listener-query accept
 
-        # DHCPv4 and DHCPv6 replies from a local server.
+        # Copper as a DHCP client: replies from a local DHCP server.
         udp sport 67 udp dport 68 accept
         udp sport 547 udp dport 546 accept
+
+        # Copper as a hotspot server: only clients arriving on an authorized
+        # hotspot interface may reach the local DHCP and DNS listeners. The
+        # interface set is empty until the hotspot lifecycle authorizes it.
+        iifname @hotspot_ifaces udp sport 68 udp dport 67 accept
+        iifname @hotspot_ifaces udp sport 546 udp dport 547 accept
+        iifname @hotspot_ifaces udp dport 53 accept
+        iifname @hotspot_ifaces tcp dport 53 accept
     }
 
     chain forward {
@@ -35,10 +58,10 @@ table inet filter {
         ct state established,related accept
         ct state invalid drop
 
-        # Hotspot clients use the shared wireless interface as their gateway.
-        # Only traffic entering on a wireless interface may be forwarded.
-        iifname "wl*" oifname != "wl*" accept
-        iifname "wl*" oifname "wl*" accept
+        # Only traffic entering through an explicitly authorized active
+        # hotspot interface may be forwarded. The set is populated by
+        # copper-hotspot-auth; nothing is inferred from the name "wl*".
+        iifname @hotspot_ifaces accept
     }
 
     chain output {
