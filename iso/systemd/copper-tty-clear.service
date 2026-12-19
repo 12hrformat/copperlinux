@@ -31,6 +31,16 @@ ExecStart=/usr/bin/copper-tty-clear
 # [ FAILED ] line on the very screen this unit cleans. The script treats an
 # unopenable tty as "nothing to clear" and exits 0; serial-only must still boot.
 SuccessExitStatus=0 1
+# Only writes /dev/tty1, which stays writable under strict.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=copper.target

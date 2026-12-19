@@ -15,7 +15,11 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +29,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -75,7 +80,7 @@ static void clr(void)      { fputs("\033[r\033[2J\033[H", stdout); }
 static void at(int r, int c) { printf("\033[%d;%dH", r, c); }
 
 /* Only account questions: desktop/shell/audio/init are details with working defaults. */
-enum { F_NAME, F_USER, F_HOST, F_ROOTPW, F_USERPW, F_TZ, F_COUNT };
+enum { F_NAME, F_USER, F_HOST, F_ROOTPW, F_USERPW, F_ADMIN, F_TZ, F_COUNT };
 
 #define FIELD_CAP 192
 
@@ -99,6 +104,13 @@ struct field {
 static int ok_host(const char *s) { return !s[0] || valid_host(s); }
 static int ok_tz(const char *s)   { return !s[0] || valid_tz(s); }
 static int ok_pw(const char *s)   { return s[0] != '\0'; }
+/* Blank/Enter keeps the documented default of administrator rights on. */
+static int ok_yesno(const char *s) {
+    if (!s[0]) return 1;
+    if (s[1] == '\0' && strchr("yYnN", s[0])) return 1;
+    return strcmp(s, "yes") == 0 || strcmp(s, "no") == 0 ||
+           strcmp(s, "YES") == 0 || strcmp(s, "NO") == 0;
+}
 
 
 /* Initialise every field member: a missing `secret` would print a password. */
@@ -119,6 +131,9 @@ static struct field fields[F_COUNT] = {
     FIELD("Your password", 0,
           "Set your own password",
           "A password cannot be blank", 1, ok_pw),
+    FIELD("Administrator", "Enter alone for yes; can use sudo and admin tools",
+          "Give this account administrator rights?",
+          "Answer y or n", 0, ok_yesno),
     FIELD("Timezone",      "Enter alone to use \"UTC\", or Europe/London",
           "Timezone, e.g. Europe/London",
           "That does not look like a timezone", 0, ok_tz),
@@ -244,6 +259,8 @@ static int valid_user(const char *u) {
     size_t n = strlen(u);
     if (n > 32) return 0;
     if (!(isalpha((unsigned char)u[0]) || u[0] == '_')) return 0;
+/* root already exists: accepting it would skip creation and reuse uid 0. */
+    if (strcmp(u, "root") == 0) return 0;
     for (const char *p = u + 1; *p; p++)
         if (!(isalnum((unsigned char)*p) || *p == '_' || *p == '-'))
             return 0;
@@ -256,9 +273,20 @@ static int valid_host(const char *h) {
     if (n > 63) return 0;
 /* `hostname %s` has no `--`: a leading dash would be read as an option. */
     if (*h == '-') return 0;
-    for (const char *p = h; *p; p++)
-        if (!(isalnum((unsigned char)*p) || *p == '-' || *p == '.'))
-            return 0;
+    if (*h == '.' || h[n - 1] == '.' || strstr(h, "..") != NULL) return 0;
+    int label = 0;
+    for (const char *p = h; ; p++) {
+        if (*p == '.' || *p == '\0') {
+            if (label == 0 || label > 63) return 0;
+            if (p[-1] == '-') return 0;
+            if (*p == '\0') break;
+            label = 0;
+            continue;
+        }
+        if (!(isalnum((unsigned char)*p) || *p == '-')) return 0;
+        if (*p == '-' && label == 0) return 0;
+        label++;
+    }
     return 1;
 }
 
@@ -266,11 +294,25 @@ static int valid_tz(const char *z) {
     if (!z[0] || strlen(z) > 100) return 0;
 /* Same reason: this value reaches `ln -sf` and `echo > /etc/timezone`. */
     if (*z == '-') return 0;
+/* Relative zone name only: no absolute path, empty component or trailing /. */
+    if (*z == '/' || z[strlen(z) - 1] == '/' || strstr(z, "//") != NULL)
+        return 0;
     for (const char *p = z; *p; p++)
         if (!(isalnum((unsigned char)*p) || *p == '_' || *p == '-' ||
               *p == '+' || *p == '/'))
             return 0;
     return 1;   /* bare zones (UTC) and paths (America/New_York) both OK */
+}
+
+/* A login shell must be a root-owned executable regular file. The wizard
+   passes it to adduser, which records it in /etc/passwd. */
+static int valid_shell(const char *path) {
+    if (!path || path[0] != '/') return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISREG(st.st_mode) || st.st_uid != 0) return 0;
+    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return 0;
+    return access(path, X_OK) == 0;
 }
 
 /* Account files ship with no trailing newline; appending welds two records into
@@ -287,9 +329,299 @@ static void ensure_trailing_newline(const char *path) {
     fclose(f);
 }
 
+/* Write a buffer in full, retrying interrupted writes. */
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int file_size_at(const char *path, off_t *out) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    *out = st.st_size;
+    return 0;
+}
+
+static void truncate_to(const char *path, off_t size) {
+    if (size < 0) return;
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void)ftruncate(fd, size);
+    (void)close(fd);
+}
+
+/* Append one record and report write/close errors instead of ignoring them. */
+static int append_record(const char *path, const char *data) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
+                  0644);
+    if (fd < 0) return -1;
+    int rc = write_all(fd, data, strlen(data));
+    if (close(fd) != 0) rc = -1;
+    return rc;
+}
+
+/* Transform one line (without its newline). Return 0 to copy the input line,
+   1 to write the malloc'd replacement, 2 to drop the line, -1 on error. */
+typedef int (*group_line_cb)(const char *line, size_t len, void *ctx,
+                             char **out, size_t *out_len);
+
+/* Stream /etc/group into a fresh temp file and rename it into place. Every
+   line is transformed, including records past any former buffer limit, and a
+   read or write failure discards the temp instead of installing a partial
+   copy. When require_found is set, a callback that never saw its group leaves
+   the file untouched and returns -1. */
+static int rewrite_group_file(group_line_cb cb, void *ctx, int require_found,
+                              int *found_flag) {
+    ensure_trailing_newline("/etc/group");
+    FILE *in = fopen("/etc/group", "r");
+    if (!in) return -1;
+    char tmpl[] = "/etc/group.XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) { fclose(in); return -1; }
+
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t nr;
+    int bad = 0;
+    while ((nr = getline(&line, &cap, in)) != -1) {
+        size_t len = (size_t)nr;
+        if (memchr(line, '\0', len) != NULL) { bad = 1; break; }
+        if (len > 0 && line[len - 1] == '\n') len--;
+        char *out = NULL;
+        size_t olen = 0;
+        int action = cb(line, len, ctx, &out, &olen);
+        if (action == 2) { free(out); continue; }
+        if (action < 0 || action > 1) { free(out); bad = 1; break; }
+        const char *wbuf = action == 1 ? out : line;
+        size_t wlen = action == 1 ? olen : len;
+        if (write_all(fd, wbuf, wlen) != 0 || write_all(fd, "\n", 1) != 0) {
+            free(out);
+            bad = 1;
+            break;
+        }
+        free(out);
+    }
+    if (!bad && ferror(in)) bad = 1;
+    free(line);
+    fclose(in);
+    if (!bad && require_found && (!found_flag || !*found_flag)) bad = 2;
+    if (bad) {
+        close(fd);
+        unlink(tmpl);
+        return -1;
+    }
+    if (fchmod(fd, 0644) != 0 || fsync(fd) != 0) {
+        close(fd);
+        unlink(tmpl);
+        return -1;
+    }
+    if (close(fd) != 0) {
+        unlink(tmpl);
+        return -1;
+    }
+    if (rename(tmpl, "/etc/group") != 0) {
+        unlink(tmpl);
+        return -1;
+    }
+    return 0;
+}
+
+struct group_member_ctx {
+    const char *group;
+    size_t glen;
+    const char *user;
+    size_t ulen;
+    int add;
+    int found;
+};
+
+static int group_member_cb(const char *line, size_t l, void *vctx,
+                           char **out, size_t *out_len) {
+    struct group_member_ctx *c = vctx;
+    if (c->found) return 0;
+    if (l <= c->glen || strncmp(line, c->group, c->glen) != 0 ||
+        line[c->glen] != ':')
+        return 0;
+    c->found = 1;
+    const char *c1 = memchr(line, ':', l);
+    const char *c2 = c1 ? memchr(c1 + 1, ':', (size_t)(line + l - (c1 + 1))) : NULL;
+    const char *c3 = c2 ? memchr(c2 + 1, ':', (size_t)(line + l - (c2 + 1))) : NULL;
+    if (!c3) return -1;
+    size_t prefix = (size_t)(c3 + 1 - line);
+    const char *m = line + prefix;
+    size_t mlen = l - prefix;
+    int present = 0;
+    size_t pos = 0;
+    while (pos < mlen) {
+        size_t end = pos;
+        while (end < mlen && m[end] != ',') end++;
+        if (end - pos == c->ulen && strncmp(m + pos, c->user, c->ulen) == 0) {
+            present = 1;
+            break;
+        }
+        pos = end + 1;
+    }
+    if (c->add) {
+        if (present) return 0;
+        size_t need = prefix + mlen + (mlen > 0 ? 1 : 0) + c->ulen;
+        char *buf = malloc(need ? need : 1);
+        if (!buf) return -1;
+        memcpy(buf, line, prefix + mlen);
+        size_t o = prefix + mlen;
+        if (mlen > 0) buf[o++] = ',';
+        memcpy(buf + o, c->user, c->ulen);
+        o += c->ulen;
+        *out = buf;
+        *out_len = o;
+        return 1;
+    }
+    if (!present) return 0;
+    char *buf = malloc(l ? l : 1);
+    if (!buf) return -1;
+    memcpy(buf, line, prefix);
+    size_t o = prefix;
+    int first = 1;
+    pos = 0;
+    while (pos < mlen) {
+        size_t end = pos;
+        while (end < mlen && m[end] != ',') end++;
+        if (!(end - pos == c->ulen &&
+              strncmp(m + pos, c->user, c->ulen) == 0)) {
+            if (!first) buf[o++] = ',';
+            memcpy(buf + o, m + pos, end - pos);
+            o += end - pos;
+            first = 0;
+        }
+        pos = end + 1;
+    }
+    *out = buf;
+    *out_len = o;
+    return 1;
+}
+
+/* Add or remove a login in a supplementary group by rewriting /etc/group
+   atomically. This is the C fallback for busybox addgroup/delgroup, so group
+   membership (including the wheel decision) does not depend on the applet
+   being available or seeing the same file. */
+static int add_group_member(const char *group, const char *user) {
+    struct group_member_ctx c = { group, strlen(group), user, strlen(user), 1, 0 };
+    return rewrite_group_file(group_member_cb, &c, 1, &c.found) == 0 ? 0 : -1;
+}
+
+static int remove_group_member(const char *group, const char *user) {
+    struct group_member_ctx c = { group, strlen(group), user, strlen(user), 0, 0 };
+    return rewrite_group_file(group_member_cb, &c, 1, &c.found) == 0 ? 0 : -1;
+}
+
+struct group_delete_ctx {
+    const char *group;
+    size_t glen;
+    int gid;
+    int found;
+};
+
+static int group_delete_cb(const char *line, size_t l, void *vctx,
+                           char **out, size_t *out_len) {
+    (void)out;
+    (void)out_len;
+    struct group_delete_ctx *c = vctx;
+    if (l <= c->glen || strncmp(line, c->group, c->glen) != 0 ||
+        line[c->glen] != ':')
+        return 0;
+    const char *c1 = memchr(line, ':', l);
+    const char *c2 = c1 ? memchr(c1 + 1, ':', (size_t)(line + l - (c1 + 1))) : NULL;
+    const char *c3 = c2 ? memchr(c2 + 1, ':', (size_t)(line + l - (c2 + 1))) : NULL;
+    if (!c3) return 0;
+    char num[16];
+    size_t gl = (size_t)(c3 - (c2 + 1));
+    if (gl == 0 || gl >= sizeof num) return 0;
+    memcpy(num, c2 + 1, gl);
+    num[gl] = '\0';
+    char *endp = NULL;
+    long gid = strtol(num, &endp, 10);
+    if (!endp || *endp != '\0' || gid != c->gid) return 0;
+    c->found = 1;
+    return 2;
+}
+
+/* Roll back the primary group created earlier in this setup attempt. Only a
+   matching name and gid are removed; a pre-existing group with the same name
+   is left alone. */
+static int delete_group_entry(const char *group, int gid) {
+    struct group_delete_ctx c = { group, strlen(group), gid, 0 };
+    return rewrite_group_file(group_delete_cb, &c, 1, &c.found) == 0 ? 0 : -1;
+}
+
+/* Publish one /etc/skel file only after the whole copy has succeeded. A failed
+   open or write leaves the destination untouched and removes the temp file. */
+static void copy_skel_into_home(const char *home, uid_t uid, gid_t gid) {
+    const char *skel = "/etc/skel";
+    if (access(skel, R_OK) != 0) return;
+    DIR *d = opendir(skel);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 ||
+            strcmp(de->d_name, "..") == 0) continue;
+        char from[512], to[512], tmp[512];
+        if (snprintf(from, sizeof from, "%s/%s", skel, de->d_name)
+                >= (int)sizeof from) continue;
+        if (snprintf(to, sizeof to, "%s/%s", home, de->d_name)
+                >= (int)sizeof to) continue;
+        struct stat st;
+        if (lstat(from, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        int fin = open(from, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fin < 0) continue;
+        if (snprintf(tmp, sizeof tmp, "%s/.copper-skel.XXXXXX", home)
+                >= (int)sizeof tmp) {
+            close(fin);
+            continue;
+        }
+        int fout = mkstemp(tmp);
+        if (fout < 0) { close(fin); continue; }
+        char buf[4096];
+        ssize_t n;
+        int bad = 0;
+        while ((n = read(fin, buf, sizeof buf)) > 0) {
+            if (write_all(fout, buf, (size_t)n) != 0) { bad = 1; break; }
+        }
+        if (n < 0) bad = 1;
+        close(fin);
+        if (!bad && fchmod(fout, 0644) != 0) bad = 1;
+        if (!bad && fchown(fout, uid, gid) != 0) bad = 1;
+        if (close(fout) != 0) bad = 1;
+        if (bad) {
+            unlink(tmp);
+            continue;
+        }
+        if (rename(tmp, to) != 0) unlink(tmp);
+    }
+    closedir(d);
+}
+
+static void rollback_account_files(off_t pw_size, off_t gr_size,
+                                   off_t sh_size) {
+    truncate_to("/etc/passwd", pw_size);
+    truncate_to("/etc/group", gr_size);
+    truncate_to("/etc/shadow", sh_size);
+}
+
 /* Write the three account files directly: busybox adduser has failed twice here,
-   and the format is ours. Returns 0 on success. */
-static int create_user_direct(const char *user, const char *shell) {
+   and the format is ours. owned_gid is a primary group created earlier in this
+   same setup attempt; -1 means no group has been created yet. Returns 0 on
+   success. A pre-existing group with the same name is rejected unless its gid
+   is the one this attempt created. */
+static int create_user_direct_impl(const char *user, const char *shell,
+                                   int owned_gid) {
 /* Nine shadow fields versus seven passwd fields: one colon decides login. */
     ensure_trailing_newline("/etc/passwd");
     ensure_trailing_newline("/etc/group");
@@ -311,7 +643,8 @@ static int create_user_direct(const char *user, const char *shell) {
    and handed every account 1000, so avoid the ids actually in use. */
     int uid = 1000;
     FILE *p = fopen("/etc/passwd", "r");
-    if (p) {
+    if (!p) return 1;
+    {
         char line[512];
         int used[65536];
         memset(used, 0, sizeof used);
@@ -332,26 +665,98 @@ static int create_user_direct(const char *user, const char *shell) {
     snprintf(home, sizeof home, "/home/%s", user);
     snprintf(gecos, sizeof gecos, "%s", user);
 
-    int have_group = 0;
-    FILE *g = fopen("/etc/group", "r");
-    if (g) {
-        char line[512];
-        while (fgets(line, sizeof line, g))
-            if (strncmp(line, user, strlen(user)) == 0 && line[strlen(user)] == ':') {
-                have_group = 1; break;
+/* A username that collides with an existing group (for example wheel) would
+   otherwise inherit that group as its primary gid and its sudo access. Reuse
+   only the group this setup attempt created, and only when its gid matches. */
+    int gid = uid;
+    int need_group = 1;
+    struct group *grp = getgrnam(user);
+    if (grp) {
+        if (owned_gid < 0 || (int)grp->gr_gid != owned_gid) {
+            printf("(the group name %s already exists; choose another login name)\n",
+                   user);
+            return 1;
+        }
+        gid = owned_gid;
+        need_group = 0;
+    } else {
+        static int gused[65536];
+        memset(gused, 0, sizeof gused);
+        FILE *g = fopen("/etc/group", "r");
+        if (g) {
+            char line[512];
+            while (fgets(line, sizeof line, g)) {
+                char *c1 = strchr(line, ':');
+                char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+                int v = c2 ? atoi(c2 + 1) : 0;
+                if (v > 0 && v < 65536) gused[v] = 1;
             }
-        fclose(g);
-    }
-    if (!have_group) {
-        g = fopen("/etc/group", "a");
-        if (g) { fprintf(g, "%s:x:%d:\n", user, uid); fclose(g); }
+            fclose(g);
+        }
+        if (gid < 65536 && gused[gid]) {
+            int cand = 1000;
+            while (cand < 65535 && gused[cand]) cand++;
+            if (cand >= 65535) return 1;
+            gid = cand;
+        }
+        if (gid >= 65536) return 1;
     }
 
-    p = fopen("/etc/passwd", "a");
-    if (!p) return 1;
-    fprintf(p, "%s:x:%d:%d:%s:%s:%s\n",
-            user, uid, uid, gecos, home, shell);
-    fclose(p);
+/* Check or create the home before publishing any account record. A regular
+   file, symlink or other non-directory at the path fails here, leaving the
+   account databases untouched so a retry can work. */
+    struct stat hst;
+    int had_home = 0, made_home = 0;
+    if (lstat(home, &hst) == 0) {
+        if (!S_ISDIR(hst.st_mode)) {
+            printf("(note: %s is not a real directory)\n", home);
+            return 1;
+        }
+        had_home = 1;
+    } else if (errno == ENOENT) {
+        if (mkdir(home, 0755) != 0) {
+            printf("(note: couldn't create %s)\n", home);
+            return 1;
+        }
+        if (lstat(home, &hst) != 0 || !S_ISDIR(hst.st_mode)) {
+            printf("(note: %s is not a real directory)\n", home);
+            rmdir(home);
+            return 1;
+        }
+        made_home = 1;
+    } else {
+        printf("(note: couldn't inspect %s)\n", home);
+        return 1;
+    }
+
+    off_t pw_size = -1, gr_size = -1, sh_size = -1;
+    if (file_size_at("/etc/passwd", &pw_size) != 0 ||
+        file_size_at("/etc/group", &gr_size) != 0 ||
+        file_size_at("/etc/shadow", &sh_size) != 0) {
+        if (made_home) rmdir(home);
+        return 1;
+    }
+
+    char rec[512];
+    int n;
+    if (need_group) {
+        n = snprintf(rec, sizeof rec, "%s:x:%d:\n", user, gid);
+        if (n < 0 || (size_t)n >= sizeof rec ||
+            append_record("/etc/group", rec) != 0) {
+            rollback_account_files(pw_size, gr_size, sh_size);
+            if (made_home) rmdir(home);
+            return 1;
+        }
+    }
+
+    n = snprintf(rec, sizeof rec, "%s:x:%d:%d:%s:%s:%s\n",
+                 user, uid, gid, gecos, home, shell);
+    if (n < 0 || (size_t)n >= sizeof rec ||
+        append_record("/etc/passwd", rec) != 0) {
+        rollback_account_files(pw_size, gr_size, sh_size);
+        if (made_home) rmdir(home);
+        return 1;
+    }
 
 /* Start locked so there is no empty-password window. Shadow has nine fields;
    an empty lastchg shifts them all and no parser accepts the record. */
@@ -366,52 +771,39 @@ static int create_user_direct(const char *user, const char *shell) {
         fclose(s);
     }
     if (!have_shadow) {
-        s = fopen("/etc/shadow", "a");
-        if (s) { fprintf(s, "%s:!:0:0:99999:7:::\n", user); fclose(s); }
-    }
-
-    if (mkdir(home, 0755) != 0 && errno != EEXIST) {
-        printf("(note: couldn't create %s)\n", home);
-    }
-    chown(home, uid, uid);
-/* A setgid /home (seen as drwxr-sr-x on the live image) makes every later
-   file inherit the group. Nothing here needs it; clear it on both paths. */
-    chmod(home, 0755);
-
-    const char *skel = "/etc/skel";
-    if (access(skel, R_OK) == 0) {
-        DIR *d = opendir(skel);
-        if (d) {
-            struct dirent *de;
-            while ((de = readdir(d)) != NULL) {
-                if (de->d_name[0] == '.') continue;
-                char from[512], to[512];
-                if (snprintf(from, sizeof from, "%s/%s", skel, de->d_name)
-                        >= (int)sizeof from) continue;
-                if (snprintf(to, sizeof to, "%s/%s", home, de->d_name)
-                        >= (int)sizeof to) continue;
-                struct stat st;
-                if (stat(from, &st) == 0 && S_ISREG(st.st_mode)) {
-                    /* ignore failures: a missing dotfile is not worth a boot */
-                    (void)remove(to);
-                    if (link(from, to) != 0) { /* hardlink, else copy */
-                        FILE *in = fopen(from, "r"), *out = fopen(to, "w");
-                        if (in && out) {
-                            char buf[4096]; size_t n;
-                            while ((n = fread(buf, 1, sizeof buf, in)) > 0)
-                                fwrite(buf, 1, n, out);
-                        }
-                        if (in) fclose(in);
-                        if (out) fclose(out);
-                    }
-                    chown(to, uid, uid);
-                }
-            }
-            closedir(d);
+        n = snprintf(rec, sizeof rec, "%s:!:0:0:99999:7:::\n", user);
+        if (n < 0 || (size_t)n >= sizeof rec ||
+            append_record("/etc/shadow", rec) != 0) {
+            rollback_account_files(pw_size, gr_size, sh_size);
+            if (made_home) rmdir(home);
+            return 1;
         }
     }
 
+    if (chown(home, (uid_t)uid, (gid_t)gid) != 0 ||
+        chmod(home, 0755) != 0) {
+        printf("(note: could not set ownership on %s)\n", home);
+        rollback_account_files(pw_size, gr_size, sh_size);
+        if (had_home) {
+            (void)chown(home, hst.st_uid, hst.st_gid);
+            (void)chmod(home, hst.st_mode & 07777);
+        } else if (made_home) {
+            rmdir(home);
+        }
+        return 1;
+    }
+
+/* Copy skel files instead of hardlinking: a hardlink chowned to the new user
+   would let that user rewrite /etc/skel for every future account. */
+    copy_skel_into_home(home, (uid_t)uid, (gid_t)gid);
     return 0;
+}
+
+/* Kept for the test harness; the wizard itself calls the _impl form so it can
+   pass the gid of the primary group it just created. */
+__attribute__((unused))
+static int create_user_direct(const char *user, const char *shell) {
+    return create_user_direct_impl(user, shell, -1);
 }
 
 /* getpass() needs a controlling tty the forked wizard lacks; when it fails,
@@ -452,15 +844,6 @@ static void read_password(const char *prompt, char *buf, size_t cap,
     }
 }
 
-static int run(const char *fmt, ...) {
-    char cmd[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(cmd, sizeof cmd, fmt, ap);
-    va_end(ap);
-    return system(cmd);
-}
-
 /* Discard busybox's routine warnings: they buried the prompt and looked like a re-ask. */
 static int run_quiet(const char *fmt, ...) {
     char cmd[1024];
@@ -476,13 +859,13 @@ static int run_quiet(const char *fmt, ...) {
 /* Diagnostics on failure, silence on success. `fmt` must be the last named
    parameter or va_start reads garbage. */
 static int run_capture(char *out, size_t cap, const char *fmt, ...) {
-    char cmd[1024];
+    char cmd[2048];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(cmd, sizeof cmd, fmt, ap);
     va_end(ap);
 
-    char wrapped[1200];
+    char wrapped[2300];
     snprintf(wrapped, sizeof wrapped, "%s 2>&1", cmd);
 
     out[0] = '\0';
@@ -496,14 +879,201 @@ static int run_capture(char *out, size_t cap, const char *fmt, ...) {
     return rc;
 }
 
-static void set_password(const char *user, const char *pw) {
-    char line[1024];
-    snprintf(line, sizeof line, "%s:%s\n", user, pw);
-    FILE *p = popen("/bin/busybox chpasswd 2>/dev/null", "w");
-    if (p) {
-        fputs(line, p);
-        pclose(p);
+/* Write a root-owned configuration file without a shell. O_NOFOLLOW stops a
+   planted symlink from redirecting the write elsewhere. */
+static int write_file(const char *path, const char *data, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                  mode);
+    if (fd < 0) return -1;
+    size_t len = strlen(data), off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
     }
+    if (fchmod(fd, mode) != 0 || close(fd) != 0) return -1;
+    return 0;
+}
+
+/* Feed the credential over a pipe to busybox chpasswd, never through argv,
+   the environment or a shell. SIGPIPE is ignored while the parent writes so an
+   early child exit cannot kill the wizard; the child restores the default
+   disposition before exec. Returns 0 only when the full record was written and
+   chpasswd exited zero. */
+static int set_password(const char *user, const char *pw) {
+    char line[1024];
+    int n = snprintf(line, sizeof line, "%s:%s\n", user, pw);
+    if (n <= 0 || (size_t)n >= sizeof line) {
+        printf("(password for %s is too long; it was not set)\n", user);
+        memset(line, 0, sizeof line);
+        return -1;
+    }
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        printf("(could not set the password for %s)\n", user);
+        memset(line, 0, sizeof line);
+        return -1;
+    }
+
+    struct sigaction ign, old;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    int have_old = sigaction(SIGPIPE, &ign, &old) == 0;
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof dfl);
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        (void)sigaction(SIGPIPE, &dfl, NULL);
+        close(pfd[1]);
+        if (dup2(pfd[0], STDIN_FILENO) < 0) _exit(127);
+        if (pfd[0] > 2) close(pfd[0]);
+        int dn = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (dn >= 0) {
+            (void)dup2(dn, STDOUT_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        execl("/bin/busybox", "busybox", "chpasswd", (char *)NULL);
+        _exit(127);
+    }
+
+    close(pfd[0]);
+    int failed = 0;
+    if (pid < 0) {
+        close(pfd[1]);
+        failed = 1;
+    } else {
+        if (write_all(pfd[1], line, (size_t)n) != 0) failed = 1;
+        if (close(pfd[1]) != 0) failed = 1;
+        int st = 0;
+        pid_t w;
+        do {
+            w = waitpid(pid, &st, 0);
+        } while (w < 0 && errno == EINTR);
+        if (w < 0) failed = 1;
+        else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) failed = 1;
+    }
+    if (have_old) (void)sigaction(SIGPIPE, &old, NULL);
+    memset(line, 0, sizeof line);
+    if (failed) {
+        printf("(could not set the password for %s)\n", user);
+        return -1;
+    }
+    return 0;
+}
+
+/* The interrupted-setup record: root-owned 0600, exact keys, no symlink. */
+#define FIRSTBOOT_PENDING "/etc/copper-firstboot.pending"
+#define FIRSTBOOT_DONE "/etc/copper-firstboot.done"
+
+struct pending_setup {
+    char user[FIELD_CAP];
+    int uid;
+    int gid;
+    char home[FIELD_CAP];
+};
+
+static int parse_small_uint(const char *s, int *out) {
+    if (!s || !*s) return -1;
+    if (s[0] == '0') return -1;          /* canonical decimal, no leading zero */
+    long v = 0;
+    for (const char *p = s; *p; p++) {
+        if (!isdigit((unsigned char)*p)) return -1;
+        v = v * 10 + (*p - '0');
+        if (v > 65535) return -1;
+    }
+    if (v <= 0) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+/* Read the whole pending file into a bounded buffer. Shared ownership and mode
+   checks keep a user-written or symlinked file from steering a resume. */
+static int read_pending(struct pending_setup *p) {
+    memset(p, 0, sizeof *p);
+    int fd = open(FIRSTBOOT_PENDING, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+        (st.st_mode & 07777) != 0600 || st.st_size < 0 ||
+        st.st_size > 4096) {
+        close(fd);
+        return -1;
+    }
+    char buf[4097];
+    size_t off = 0;
+    for (;;) {
+        if (off >= sizeof buf - 1) { close(fd); return -1; }
+        ssize_t r = read(fd, buf + off, sizeof buf - 1 - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+    if (off == 0 || memchr(buf, '\0', off) != NULL) return -1;
+    buf[off] = '\0';
+    if (buf[off - 1] != '\n') return -1;
+
+    int seen_user = 0, seen_uid = 0, seen_gid = 0, seen_home = 0;
+    char *line = buf;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (!nl) return -1;
+        *nl = '\0';
+        if (!*line) return -1;
+        if (strncmp(line, "user=", 5) == 0) {
+            if (seen_user++) return -1;
+            if (strlen(line + 5) >= sizeof p->user) return -1;
+            snprintf(p->user, sizeof p->user, "%s", line + 5);
+        } else if (strncmp(line, "uid=", 4) == 0) {
+            if (seen_uid++ || parse_small_uint(line + 4, &p->uid) != 0)
+                return -1;
+        } else if (strncmp(line, "gid=", 4) == 0) {
+            if (seen_gid++ || parse_small_uint(line + 4, &p->gid) != 0)
+                return -1;
+        } else if (strncmp(line, "home=", 5) == 0) {
+            if (seen_home++) return -1;
+            if (strlen(line + 5) >= sizeof p->home) return -1;
+            snprintf(p->home, sizeof p->home, "%s", line + 5);
+        } else {
+            return -1;
+        }
+        line = nl + 1;
+    }
+    if (seen_user != 1 || seen_uid != 1 || seen_gid != 1 || seen_home != 1)
+        return -1;
+    if (!valid_user(p->user)) return -1;
+    char want_home[FIELD_CAP + 8];
+    snprintf(want_home, sizeof want_home, "/home/%s", p->user);
+    if (strcmp(p->home, want_home) != 0) return -1;
+    return 1;
+}
+
+static int write_pending(const char *user, int uid, int gid, const char *home) {
+    char data[FIELD_CAP * 2 + 64];
+    int n = snprintf(data, sizeof data, "user=%s\nuid=%d\ngid=%d\nhome=%s\n",
+                     user, uid, gid, home);
+    if (n < 0 || (size_t)n >= sizeof data) return -1;
+    return write_file(FIRSTBOOT_PENDING, data, 0600);
+}
+
+static int write_done(const char *user, const char *name) {
+    char data[FIELD_CAP * 2 + 4];
+    int n = snprintf(data, sizeof data, "%s\n%s\n", user, name);
+    if (n < 0 || (size_t)n >= sizeof data) return -1;
+    return write_file(FIRSTBOOT_DONE, data, 0644);
 }
 
 
@@ -617,6 +1187,18 @@ static void collect(int idx) {
         if (read_line(buf, sizeof buf) && buf[0] && !valid_tz(buf))
             buf[0] = '\0';
         break;
+    case F_ADMIN:
+        for (;;) {
+            printf("Give this account administrator rights? [Y/n]: ");
+            fflush(stdout);
+            if (!read_line(buf, sizeof buf)) {
+                buf[0] = '\0';
+                break;
+            }
+            if (ok_yesno(buf)) break;
+            printf("Answer y or n.\n");
+        }
+        break;
     }
     snprintf(f->value, sizeof f->value, "%s", buf);
     f->has_value = 1;
@@ -659,6 +1241,12 @@ static void draw_progress(int upto) {
     at(park, 1);
 }
 
+/* Test-bench overrides: skip the countdown, the done-screen hold and the
+   reboot, so the persistence gate and its sabotage runs stay fast and never
+   reboot the test host. Unset on a real boot. */
+#define PERSIST_SECONDS_ENV "COPPER_PERSIST_SECONDS"
+#define PERSIST_NOREBOOT_ENV "COPPER_PERSIST_NO_REBOOT"
+
 static void screen_done(const char *name) {
     if (!ui_fancy) {
         printf("\n===================================================\n");
@@ -687,7 +1275,7 @@ static void screen_done(const char *name) {
         box_line(l3, w, r++);
     }
     box_rule(w, r);
-    msleep(2600);
+    if (!getenv(PERSIST_NOREBOOT_ENV)) msleep(2600);
     clr();
 }
 
@@ -699,36 +1287,148 @@ static void screen_done(const char *name) {
 #define PERSIST_MAX_DISKS 16
 #define PERSIST_NAME 32
 
-/* Test-bench overrides: skip the countdown and never reboot the test host. */
-#define PERSIST_SECONDS_ENV "COPPER_PERSIST_SECONDS"
-#define PERSIST_NOREBOOT_ENV "COPPER_PERSIST_NO_REBOOT"
-
 /* Marker names the boot disk and current upper layer, bare of /dev/. */
 static char boot_media_disk[PERSIST_NAME];
 static char boot_upper_disk[PERSIST_NAME];
 
-static void read_boot_marker(void) {
+/* Marker written by /init on every boot: media, upper, persist, persist_state,
+   persist_reason. A missing marker is a boot that never reached the marker
+   writer; a malformed one is refused instead of guessed at. */
+static char boot_media_disk[PERSIST_NAME];
+static char boot_upper_disk[PERSIST_NAME];
+static char boot_persist_kind[16];
+static char boot_persist_state[16];
+static char boot_persist_reason[24];
+
+/* Accept exactly "/dev/<name>" where name is a plain kernel device name that
+   fits the marker's fixed buffers. */
+static int marker_dev_name(const char *v, char *dst, size_t cap) {
+    if (strncmp(v, "/dev/", 5) != 0) return -1;
+    const char *n = v + 5;
+    size_t len = strlen(n);
+    if (len == 0 || len >= cap) return -1;
+    for (const char *p = n; *p; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_' && *p != '.')
+            return -1;
+    }
+    snprintf(dst, cap, "%s", n);
+    return 0;
+}
+
+static int one_of(const char *v, const char *const *opts) {
+    for (; *opts; opts++)
+        if (strcmp(v, *opts) == 0) return 1;
+    return 0;
+}
+
+/* 0 = no marker, 1 = valid marker loaded into the globals, -1 = marker present
+   but untrustworthy (wrong owner/mode/link, bad keys, inconsistent fields). */
+static int read_boot_marker(void) {
     boot_media_disk[0] = '\0';
     boot_upper_disk[0] = '\0';
-    FILE *f = fopen(PERSIST_MARKER, "r");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        char *nl = strpbrk(line, "\n");
-        if (nl) *nl = '\0';
-        const char *v = NULL;
-        char *dst = NULL;
-        if (strncmp(line, "media=", 6) == 0) { v = line + 6; dst = boot_media_disk; }
-        else if (strncmp(line, "upper=", 6) == 0) { v = line + 6; dst = boot_upper_disk; }
-        if (!v) continue;
-        if (strncmp(v, "/dev/", 5) == 0) v += 5;
-        if (strcmp(v, "ram") == 0) dst[0] = '\0';
-/* Clamp explicitly: the buffer is PERSIST_NAME and a marker line is 256, so
-   plain %s makes -O2 warn about truncation even though the cut is harmless.
-   %.*s performs the same truncation with the intent written down. */
-        else snprintf(dst, PERSIST_NAME, "%.*s", PERSIST_NAME - 1, v);
+    boot_persist_kind[0] = '\0';
+    boot_persist_state[0] = '\0';
+    boot_persist_reason[0] = '\0';
+
+    int fd = open(PERSIST_MARKER, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+        (st.st_mode & 0022) != 0 || st.st_size <= 0 || st.st_size > 1024) {
+        close(fd);
+        return -1;
     }
-    fclose(f);
+    char buf[1025];
+    size_t off = 0;
+    for (;;) {
+        if (off >= sizeof buf - 1) { close(fd); return -1; }
+        ssize_t r = read(fd, buf + off, sizeof buf - 1 - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+    if (off == 0 || memchr(buf, '\0', off) != NULL) return -1;
+    buf[off] = '\0';
+    if (buf[off - 1] != '\n') return -1;
+
+    char media[PERSIST_NAME + 8], upper[PERSIST_NAME + 8];
+    char kind[16], state[16], reason[24];
+    int seen_media = 0, seen_upper = 0, seen_kind = 0, seen_state = 0,
+        seen_reason = 0;
+    char *line = buf;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (!nl) return -1;
+        *nl = '\0';
+        if (!*line) return -1;
+        if (strncmp(line, "media=", 6) == 0) {
+            if (seen_media++) return -1;
+            if (strlen(line + 6) >= sizeof media) return -1;
+            snprintf(media, sizeof media, "%s", line + 6);
+        } else if (strncmp(line, "upper=", 6) == 0) {
+            if (seen_upper++) return -1;
+            if (strlen(line + 6) >= sizeof upper) return -1;
+            snprintf(upper, sizeof upper, "%s", line + 6);
+        } else if (strncmp(line, "persist=", 8) == 0) {
+            if (seen_kind++) return -1;
+            if (strlen(line + 8) >= sizeof kind) return -1;
+            snprintf(kind, sizeof kind, "%s", line + 8);
+        } else if (strncmp(line, "persist_state=", 14) == 0) {
+            if (seen_state++) return -1;
+            if (strlen(line + 14) >= sizeof state) return -1;
+            snprintf(state, sizeof state, "%s", line + 14);
+        } else if (strncmp(line, "persist_reason=", 15) == 0) {
+            if (seen_reason++) return -1;
+            if (strlen(line + 15) >= sizeof reason) return -1;
+            snprintf(reason, sizeof reason, "%s", line + 15);
+        } else {
+            return -1;
+        }
+        line = nl + 1;
+    }
+    if (seen_media != 1 || seen_upper != 1 || seen_kind != 1 ||
+        seen_state != 1 || seen_reason != 1)
+        return -1;
+
+    char media_dev[PERSIST_NAME], upper_dev[PERSIST_NAME];
+    if (marker_dev_name(media, media_dev, sizeof media_dev) != 0) return -1;
+
+    static const char *const kinds[] = {"auto", "selector", "off", "invalid", NULL};
+    static const char *const blocked[] = {"unresolved", "mount-failed", "rejected", NULL};
+    int mounted = strcmp(state, "mounted") == 0;
+    int ram = strcmp(state, "ram") == 0;
+    if (!mounted && !ram) return -1;
+    if (!one_of(kind, kinds)) return -1;
+
+    if (mounted) {
+        if (strcmp(kind, "auto") != 0 && strcmp(kind, "selector") != 0)
+            return -1;
+        if (strcmp(reason, "mounted") != 0) return -1;
+        if (marker_dev_name(upper, upper_dev, sizeof upper_dev) != 0)
+            return -1;
+    } else {
+        if (strcmp(upper, "ram") != 0) return -1;
+        int setup = strcmp(kind, "auto") == 0 && strcmp(reason, "none") == 0;
+        int disabled = strcmp(kind, "off") == 0 && strcmp(reason, "off") == 0;
+        int invalid = strcmp(kind, "invalid") == 0 &&
+                      strcmp(reason, "invalid") == 0;
+        int blocked_now = (strcmp(kind, "auto") == 0 ||
+                           strcmp(kind, "selector") == 0) &&
+                          one_of(reason, blocked);
+        if (!setup && !disabled && !invalid && !blocked_now) return -1;
+    }
+
+    snprintf(boot_media_disk, sizeof boot_media_disk, "%s", media_dev);
+    if (mounted) snprintf(boot_upper_disk, sizeof boot_upper_disk, "%s", upper_dev);
+    snprintf(boot_persist_kind, sizeof boot_persist_kind, "%s", kind);
+    snprintf(boot_persist_state, sizeof boot_persist_state, "%s", state);
+    snprintf(boot_persist_reason, sizeof boot_persist_reason, "%s", reason);
+    return 1;
 }
 
 /* Partitions belong to their whole disk; a shared prefix does not. */
@@ -762,7 +1462,8 @@ static int is_upper_disk(const char *disk) {
      vd      virtio-blk
      xvd     Xen paravirtual disks
      nvme    NVMe namespaces
-     mmcblk  SD cards and eMMC
+     mmcblk  SD cards and eMMC; only mmcblk<digits> is a whole card, not
+             hardware partitions such as mmcblk0boot0 or mmcblk0rpmb
      pmem    NVDIMM persistent memory
      ubd     User-Mode Linux block devices
      dasd    s390 DASD
@@ -775,8 +1476,16 @@ static int is_disk_name(const char *n) {
         "sd", "hd", "vd", "xvd", "nvme", "mmcblk", "pmem", "ubd", "dasd"
     };
     for (size_t i = 0; i < sizeof classes / sizeof classes[0]; i++) {
-        if (strncmp(n, classes[i], strlen(classes[i])) == 0)
-            return 1;
+        size_t clen = strlen(classes[i]);
+        if (strncmp(n, classes[i], clen) != 0) continue;
+        const char *rest = n + clen;
+        if (!*rest) return 0;
+        if (strcmp(classes[i], "mmcblk") == 0) {
+            for (; *rest; rest++) {
+                if (!isdigit((unsigned char)*rest)) return 0;
+            }
+        }
+        return 1;
     }
     return 0;
 }
@@ -823,19 +1532,32 @@ static int disk_has_partitions(const char *disk) {
     return found;
 }
 
-/* blkid's exit status is a lie: decide from output, and search the same way
-   mkfs.ext4 is because the wizard's PATH is inherited. */
+/* A disk is blank only when a standalone blkid (never a busybox applet
+   symlink/wrapper) exits 0 and prints nothing. Before asking blkid, read one
+   sector with dd so a dead or short device is caught as "has data". Every
+   other outcome -- blkid unavailable, exit 1 or 2, non-empty output, dd
+   failure -- is inconclusive and returns 1, which forces the ERASE prompt
+   instead of silently formatting from the empty-disk shortcut. */
 static int disk_has_fs(const char *disk) {
     char dev[PERSIST_NAME + 8];
     snprintf(dev, sizeof dev, "/dev/%s", disk);
-    char out[256];
-    run_capture(out, sizeof out,
-                "if command -v blkid >/dev/null 2>&1; then blkid %s; "
-                "elif [ -x /sbin/blkid ]; then /sbin/blkid %s; "
-                "elif [ -x /usr/sbin/blkid ]; then /usr/sbin/blkid %s; "
-                "elif [ -x /bin/busybox ]; then /bin/busybox blkid %s; "
-                "fi", dev, dev, dev, dev);
-    return strstr(out, "TYPE=") != NULL || strstr(out, "UUID=") != NULL;
+    char out[1024];
+    int rc = run_capture(out, sizeof out,
+        "if command -v dd >/dev/null 2>&1; then "
+        "dd if=%s of=/dev/null bs=512 count=1 >/dev/null 2>&1 || exit 4; "
+        "elif [ -x /bin/busybox ]; then "
+        "/bin/busybox dd if=%s of=/dev/null bs=512 count=1 >/dev/null 2>&1 || exit 4; "
+        "else exit 4; fi; "
+        "for b in /sbin/blkid /usr/sbin/blkid /bin/blkid /usr/bin/blkid; do "
+        "[ -x \"$b\" ] || continue; "
+        "rp=$(readlink -f \"$b\" 2>/dev/null) || rp=$b; "
+        "case ${rp##*/} in busybox) continue ;; esac; "
+        "o=$(\"$b\" %s 2>/dev/null); st=$?; "
+        "printf '%%s' \"$o\"; exit $st; "
+        "done; exit 3", dev, dev, dev);
+    int st = rc == -1 ? -1 : (rc >> 8) & 0xff;
+    if (st == 0 && out[0] == '\0') return 0;
+    return 1;
 }
 
 /* A COPPER label means a disk is already persistence, with nothing to lose. Kept
@@ -1073,18 +1795,47 @@ static void reboot_into_persistence(void) {
 }
 
 static int offer_persistence(const char *user) {
-    if (access(PERSIST_MARKER, R_OK) != 0) return 0;
-    read_boot_marker();
+    int marker = read_boot_marker();
+    if (marker == 0) return 0;
 
     printf("\n");
     printf("Keeping your files\n");
 
+/* A marker that exists but fails its schema is never guessed at: no scan, no
+   list, no format, no carry. */
+    if (marker < 0) {
+        printf("  The live boot record is malformed, so Copper will not guess which\n");
+        printf("  disk is safe to touch. This session runs in RAM; nothing is scanned,\n");
+        printf("  formatted or copied.\n");
+        return 1;
+    }
+
 /* An upper disk already means persistence: say so, instead of printing
    "nothing is saved" right after the reboot that enabled it. */
-    if (boot_upper_disk[0]) {
+    if (strcmp(boot_persist_state, "mounted") == 0) {
         printf("  Already on: your files are kept on /dev/%s and are still here\n",
                boot_upper_disk);
         printf("  after a reboot. Nothing to set up.\n");
+        return 1;
+    }
+
+/* The live session itself recorded why it is in RAM. Off, an invalid selector
+   and a named disk that failed all mean the same here: no scan, no format,
+   no carry -- the boot command already decided this session stays in RAM. */
+    if (strcmp(boot_persist_kind, "off") == 0) {
+        printf("  Persistence was disabled by copper.persist=off -- running this\n");
+        printf("  session in RAM. Nothing is scanned, formatted or copied.\n");
+        return 1;
+    }
+    if (strcmp(boot_persist_kind, "invalid") == 0) {
+        printf("  The copper.persist= value was not valid -- running this session in\n");
+        printf("  RAM. Nothing is scanned, formatted or copied.\n");
+        return 1;
+    }
+    if (strcmp(boot_persist_reason, "none") != 0) {
+        printf("  The requested persistence disk was not usable (%s) -- running this\n",
+               boot_persist_reason);
+        printf("  session in RAM. Nothing is scanned, formatted or copied.\n");
         return 1;
     }
 
@@ -1192,6 +1943,149 @@ static int offer_persistence(const char *user) {
     return 1;
 }
 
+/* Supplementary groups on both fresh setup and a resumed one. A demotion
+   recorded as admin=n also removes wheel so the account no longer carries
+   sudo/polkit access. _seatd lets the session user reach root-run seatd;
+   render/video/input are conventional DRM/input fallback groups when no
+   logind/udev ACL applies. Missing supplementary groups are harmless. */
+static void apply_groups(const char *user, int want_admin) {
+    if (want_admin) {
+        run_quiet("/bin/busybox addgroup %s wheel", user);
+        (void)add_group_member("wheel", user);
+    } else {
+        run_quiet("/bin/busybox delgroup %s wheel", user);
+        (void)remove_group_member("wheel", user);
+    }
+    const char *supp[] = {"users", "audio", "video", "render", "input",
+                          "dialout", "cdrom", "netdev", "_seatd", NULL};
+    for (const char **g = supp; *g; g++) {
+/* Missing supplementary groups are harmless; quiet output avoids "bad record" noise. */
+        run_quiet("/bin/busybox addgroup %s %s", user, *g);
+        (void)add_group_member(*g, user);
+    }
+}
+
+static void configure_host(const char *host) {
+    char line[FIELD_CAP + 2];
+    snprintf(line, sizeof line, "%s\n", host);
+    if (write_file("/etc/hostname", line, 0644) != 0)
+        printf("(could not write /etc/hostname)\n");
+    char hosts[FIELD_CAP * 2 + 96];
+    snprintf(hosts, sizeof hosts,
+             "127.0.0.1 localhost %s\n"
+             "::1 localhost ip6-localhost ip6-loopback\n", host);
+    if (write_file("/etc/hosts", hosts, 0644) != 0)
+        printf("(could not write /etc/hosts)\n");
+    if (sethostname(host, strlen(host)) != 0)
+        printf("(could not set the hostname to %s)\n", host);
+}
+
+static void configure_timezone(const char *tz) {
+    char zfile[FIELD_CAP + 64];
+    snprintf(zfile, sizeof zfile, "/usr/share/zoneinfo/%s", tz);
+    if (access(zfile, R_OK) == 0) {
+        char tzline[FIELD_CAP + 2];
+        snprintf(tzline, sizeof tzline, "%s\n", tz);
+        (void)unlink("/etc/localtime");
+        if (symlink(zfile, "/etc/localtime") != 0)
+            printf("(could not set /etc/localtime)\n");
+        if (write_file("/etc/timezone", tzline, 0644) != 0)
+            printf("(could not write /etc/timezone)\n");
+    } else {
+        printf("(timezone %s not found, staying on UTC)\n", tz);
+    }
+}
+
+/* Default desktop is xfce, the one in the base image. Settings are defaults
+   an advanced user may edit later. */
+static void write_desktop_defaults(const char *shell_word,
+                                   const char *audio_word) {
+    if (write_file("/etc/copper-desktop", "xfce\n", 0644) != 0)
+        printf("(could not write /etc/copper-desktop)\n");
+    char conf[512];
+    snprintf(conf, sizeof conf,
+             "# Copper Linux settings (written by the first-boot wizard).\n"
+             "# shell=bash|zsh, audio=pulseaudio|pipewire.\n"
+             "# systemd is Copper's only init.\n"
+             "shell=%s\n"
+             "audio=%s\n", shell_word, audio_word);
+    if (write_file("/etc/copper.conf", conf, 0644) != 0)
+        printf("(could not write /etc/copper.conf)\n");
+}
+
+/* A pending record means the account exists but passwords, timezone, groups
+   or the done marker were not finished. Resume only when the existing
+   account, its primary group name and its home still match the record. */
+static int resume_pending(const struct pending_setup *p, const char *name,
+                          const char *host, const char *tz,
+                          const char *rootpw, const char *userpw,
+                          int want_admin) {
+    struct passwd *pw = getpwnam(p->user);
+    if (!pw) {
+        printf("\nThe interrupted setup for %s cannot be resumed: the account is missing.\n",
+               p->user);
+        return 1;
+    }
+    if ((int)pw->pw_uid != p->uid || (int)pw->pw_gid != p->gid ||
+        strcmp(pw->pw_dir, p->home) != 0) {
+        printf("\nThe account %s no longer matches the interrupted setup; nothing was changed.\n",
+               p->user);
+        return 1;
+    }
+    struct group *gr = getgrgid((gid_t)p->gid);
+    if (!gr || strcmp(gr->gr_name, p->user) != 0) {
+        printf("\nThe primary group for %s no longer matches the interrupted setup; nothing was changed.\n",
+               p->user);
+        return 1;
+    }
+    struct stat hst;
+    if (lstat(p->home, &hst) != 0 || !S_ISDIR(hst.st_mode)) {
+        printf("\nThe home directory %s is not usable; nothing was changed.\n",
+               p->home);
+        return 1;
+    }
+
+    if (!ui_fancy) printf("\nFinishing the interrupted setup for %s...\n", p->user);
+    draw_progress(0);
+    configure_host(host);
+    draw_progress(1);
+    apply_groups(p->user, want_admin);
+    draw_progress(2);
+
+/* Set both passwords here, after the account, not interleaved with progress.
+   A failure keeps the pending record and writes no done marker, so the next
+   wizard run resumes the same way. */
+    int pw_ok = set_password("root", rootpw);
+    if (set_password(p->user, userpw) != 0) pw_ok = -1;
+    if (pw_ok != 0) {
+        printf("\nPasswords could not be set, so setup is not finished.\n");
+        printf("The next boot asks again and resumes from here.\n");
+        return 1;
+    }
+    configure_timezone(tz);
+    draw_progress(4);
+
+    if (write_done(p->user, name) != 0) {
+        printf("(could not write the setup marker)\n");
+        return 1;
+    }
+    if (unlink(FIRSTBOOT_PENDING) != 0)
+        printf("(could not clear the interrupted-setup record)\n");
+    write_desktop_defaults("bash", "pulseaudio");
+
+/* Offer persistence only after the done-marker, so an interrupt still leaves
+   a finished account. Hold the screen only when a page was actually shown. */
+    if (offer_persistence(p->user) && ui_fancy) {
+        printf("\nPress Enter to continue. ");
+        fflush(stdout);
+        char hold[8];
+        read_line(hold, sizeof hold);
+    }
+
+    screen_done(name);
+    return 0;
+}
+
 int main(void) {
     char name[FIELD_CAP];
     char user[FIELD_CAP];
@@ -1229,22 +2123,67 @@ int main(void) {
     const char *shell_word = "bash";
     const char *shell_path = "/usr/bin/bash";
     const char *audio_word = "pulseaudio";
+    int want_admin = !(fields[F_ADMIN].value[0] == 'n' ||
+                       fields[F_ADMIN].value[0] == 'N');
+
+/* An interrupted earlier run leaves a pending record. A readable one for this
+   login resumes; a different login is refused so two half-built accounts can
+   never coexist. A malformed record is refused outright. */
+    struct pending_setup pend;
+    int pending = read_pending(&pend);
+    if (pending < 0) {
+        printf("\nThe interrupted-setup record is unreadable; nothing was changed.\n");
+        return 1;
+    }
+    if (pending > 0) {
+        if (strcmp(pend.user, user) != 0) {
+            printf("\nA setup for %s was interrupted. Run the wizard with %s as the login name.\n",
+                   pend.user, pend.user);
+            return 1;
+        }
+        return resume_pending(&pend, name, host, tz, rootpw, userpw,
+                              want_admin);
+    }
+
+/* An existing account must never be treated as the new user: root is the
+   dangerous case, and any system account would be reused and re-chowned. */
+    if (getpwnam(user) != NULL) {
+        printf("\nThe account %s already exists; nothing was changed.\n", user);
+        return 1;
+    }
+/* Reject any existing group name before either account path can reuse its gid
+   (wheel would otherwise grant sudo despite an administrator answer of n). */
+    if (getgrnam(user) != NULL) {
+        printf("\nThe name %s is already a group; choose another login name.\n",
+               user);
+        return 1;
+    }
+    if (!rootpw[0] || !userpw[0]) {
+        printf("\nPasswords are required; nothing was changed.\n");
+        return 1;
+    }
+    if (!valid_shell(shell_path)) {
+        printf("\nLogin shell %s is not a usable root-owned shell.\n",
+               shell_path);
+        return 1;
+    }
 
     if (!ui_fancy) printf("\nSetting things up...\n");
 
 
     draw_progress(0);
-
-    run("echo %s > /etc/hostname", host);
-    run("echo '127.0.0.1 localhost %s' > /etc/hosts", host);
-    run("echo '::1 localhost ip6-localhost ip6-loopback' >> /etc/hosts");
-    run("/bin/busybox hostname %s", host);
+    configure_host(host);
     draw_progress(1);
 
 /* addgroup first: without -G the group must already exist. Use the long
    --disabled-password (short -D is ambiguous on this busybox) and -s bash;
    on failure write the account files directly rather than abort the boot. */
     run_quiet("/bin/busybox addgroup %s", user);
+    int owned_gid = -1;
+    {
+        struct group *own = getgrnam(user);
+        if (own && own->gr_gid <= 65535) owned_gid = (int)own->gr_gid;
+    }
 
     char why[1024] = "";
     if (run_capture(why, sizeof why,
@@ -1253,8 +2192,9 @@ int main(void) {
                     user, user, shell_path, user) != 0) {
         printf("(adduser failed, writing the account files directly)\n");
         if (why[0]) printf("  busybox said: %s\n", why);
-        if (create_user_direct(user, shell_path) != 0) {
+        if (create_user_direct_impl(user, shell_path, owned_gid) != 0) {
             printf("Couldn't create user %s.\n", user);
+            if (owned_gid >= 0) (void)delete_group_entry(user, owned_gid);
             return 1;
         }
     }
@@ -1266,62 +2206,41 @@ int main(void) {
    documented mode and matches the direct-account fallback above. */
     run_quiet("/bin/busybox chmod 0755 /home/%s", user);
 
-/* _seatd lets the session user reach root-run seatd; render/video/input are
-   conventional DRM/input fallback groups when no logind/udev ACL grants access.
-   Missing supplementary groups are harmless. */
-    const char *supp[] = {"wheel", "users", "audio", "video", "render", "input",
-                          "dialout", "cdrom", "netdev", "_seatd", NULL};
-    for (const char **g = supp; *g; g++) {
-/* Missing supplementary groups are harmless; quiet output avoids "bad record" noise. */
-        run_quiet("/bin/busybox addgroup %s %s", user, *g);
+/* Record the account identity before anything else can fail, so a power cut
+   from here on resumes instead of hitting "account already exists". */
+    struct passwd *pw = getpwnam(user);
+    if (!pw || pw->pw_uid > 65535 || pw->pw_gid > 65535 || !pw->pw_dir[0] ||
+        write_pending(user, (int)pw->pw_uid, (int)pw->pw_gid, pw->pw_dir) != 0) {
+        printf("(could not record the new account's identity)\n");
+        return 1;
     }
-    draw_progress(2);
-/* Set both passwords here, after the account, not interleaved with progress. */
-    set_password("root", rootpw);
-    set_password(user, userpw);
 
-    {
-        char zfile[FIELD_CAP + 64];
-        snprintf(zfile, sizeof zfile, "/usr/share/zoneinfo/%s", tz);
-        if (access(zfile, R_OK) == 0) {
-            run("ln -sf /usr/share/zoneinfo/%s /etc/localtime", tz);
-            run("echo %s > /etc/timezone", tz);
-        } else {
-            printf("(timezone %s not found, staying on UTC)\n", tz);
-        }
+    apply_groups(user, want_admin);
+    draw_progress(2);
+
+/* Set both passwords here, after the account, not interleaved with progress.
+   A failure keeps the pending record and writes no done marker, so the next
+   wizard run resumes without rebuilding the account. */
+    int pw_ok = set_password("root", rootpw);
+    if (set_password(user, userpw) != 0) pw_ok = -1;
+    if (pw_ok != 0) {
+        printf("\nPasswords could not be set, so setup is not finished.\n");
+        printf("The next boot asks again and resumes from here.\n");
+        return 1;
     }
+
+    configure_timezone(tz);
     draw_progress(4);
 
 /* Marker line 1 is the login name; line 2 is the display name. */
-    {
-        FILE *m = fopen("/etc/copper-firstboot.done", "w");
-        if (m) {
-            fprintf(m, "%s\n%s\n", user, name);
-            fclose(m);
-        }
+    if (write_done(user, name) != 0) {
+        printf("(could not write the setup marker)\n");
+        return 1;
     }
+    if (unlink(FIRSTBOOT_PENDING) != 0)
+        printf("(could not clear the interrupted-setup record)\n");
+    write_desktop_defaults(shell_word, audio_word);
 
-/* Default desktop is xfce, the one in the base image. */
-    {
-        FILE *d = fopen("/etc/copper-desktop", "w");
-        if (d) {
-            fprintf(d, "xfce\n");
-            fclose(d);
-        }
-    }
-
-/* Settings are defaults an advanced user may edit later. */
-    {
-        FILE *c = fopen("/etc/copper.conf", "w");
-        if (c) {
-            fprintf(c, "# Copper Linux settings (written by the first-boot wizard).\n");
-            fprintf(c, "# shell=bash|zsh, audio=pulseaudio|pipewire.\n");
-            fprintf(c, "# systemd is Copper's only init.\n");
-            fprintf(c, "shell=%s\n", shell_word);
-            fprintf(c, "audio=%s\n", audio_word);
-            fclose(c);
-        }
-    }
 /* Offer persistence only after the done-marker, so an interrupt still leaves
    a finished account. Hold the screen only when a page was actually shown. */
     if (offer_persistence(user) && ui_fancy) {

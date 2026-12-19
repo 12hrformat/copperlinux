@@ -3,9 +3,11 @@
 # Serves a fake Pages repo on localhost and drives the REAL shipped client with
 # a scratch INGOT_ROOT, covering install/deps/sha256/remove/info/search/update,
 # reinstall, the pty progress bar and the non-root refusal contract.
-# Needs python3, wget, tar and sha256sum; no root, no writes outside $WORK.
+# Needs python3, wget, tar, openssl and sha256sum; no root, no writes outside $WORK.
 
 set -u
+# Keep an inherited insecure-HTTP override from weakening this gate.
+unset INGOT_ALLOW_INSECURE_HTTP
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 INGOT="$REPO/iso/rootfs-overlay/usr/bin/ingot"
@@ -29,6 +31,14 @@ rm -f /tmp/pinwheel /tmp/cog /tmp/forged /tmp/cogwheel /tmp/keystone
 
 mkdir -p "$REPO_ROOT/iso/copper/pkg/fun" "$REPO_ROOT/payloads" "$ROOT"
 
+# Metadata is signed in production. The gate generates a throwaway keypair and
+# points scratch-root verification at its public half; nothing is committed.
+command -v openssl >/dev/null 2>&1 || { echo "ingot-gate: openssl is required" >&2; exit 1; }
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/testkey.pem" 2>/dev/null || exit 1
+openssl pkey -in "$WORK/testkey.pem" -pubout -out "$WORK/testpub.pem" 2>/dev/null || exit 1
+export INGOT_TEST_PUBKEY="$WORK/testpub.pem"
+sign_file() { openssl dgst -sha256 -sign "$WORK/testkey.pem" -out "$1.sig" "$1" 2>/dev/null || exit 1; }
+
 # ---- build the fake Pages repo -------------------------------------------
 # index.json: name -> category, one entry per line (the shape ingot parses).
 cat > "$REPO_ROOT/iso/copper/pkg/index.json" <<EOF
@@ -40,6 +50,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/index.json" <<EOF
   "keystone": "fun"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/index.json"
 
 # pinwheel-1.0: depends on cog; two payload files.
 mkdir -p "$WORK/stage/usr/bin" "$WORK/stage/usr/share/pinwheel"
@@ -82,6 +93,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/fun/pinwheel" <<EOF
   "depends": ["cog"]
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/fun/pinwheel"
 
 cat > "$REPO_ROOT/iso/copper/pkg/fun/cog" <<EOF
 {
@@ -93,6 +105,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/fun/cog" <<EOF
   "sha256": "$SHA_COG"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/fun/cog"
 
 cat > "$REPO_ROOT/iso/copper/pkg/fun/forged" <<EOF
 {
@@ -104,6 +117,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/fun/forged" <<EOF
   "sha256": "$SHA_FORGED_WRONG"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/fun/forged"
 
 cat > "$REPO_ROOT/iso/copper/pkg/fun/bigwheel" <<EOF
 {
@@ -115,6 +129,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/fun/bigwheel" <<EOF
   "sha256": "$SHA_BIGWHEEL"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/fun/bigwheel"
 
 # ---- serve it, then point ingot at it ------------------------------------
 ( cd "$REPO_ROOT" \
@@ -283,6 +298,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/fun/cog" <<EOF
   "sha256": "$SHA_COG_11"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/fun/cog"
 
 if out=$( sh "$INGOT" update cog 2>&1 ); then
   printf '%s' "$out" | grep -q "updating cog" && note_ok "update reports the upgrade" || note_bad "update message odd: $out"
@@ -312,6 +328,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/fun/keystone" <<EOF
   "sha256": "$SHA_KEYSTONE"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/fun/keystone"
 sh "$INGOT" install keystone >/dev/null 2>&1
 [ -f "$ROOT/usr/bin/keystone" ] && note_ok "keystone 1.0 installed" || note_bad "keystone 1.0 did not install"
 
@@ -326,6 +343,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/fun/keystone" <<EOF
   "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/fun/keystone"
 
 if out=$( sh "$INGOT" update keystone 2>&1 ); then
   note_bad "update keystone succeeded with a 404 payload"
@@ -359,6 +377,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/fun/keystone" <<EOF
   "sha256": "$SHA_KEYSTONE_20"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/fun/keystone"
 if out=$( sh "$INGOT" update keystone 2>&1 ); then
   grep -q "keystone 2.0" "$ROOT/usr/bin/keystone" 2>/dev/null \
     && note_ok "the recovered update landed 2.0" \
@@ -395,6 +414,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/index.json" <<EOF
   "forged": "fun"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/index.json"
 if out=$( sh "$INGOT" update 2>&1 ); then
   note_bad "update (all) exited 0 despite a package that could not be fetched: $out"
 else

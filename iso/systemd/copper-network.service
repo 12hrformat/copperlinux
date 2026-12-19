@@ -16,8 +16,9 @@ Description=Copper DHCP client (busybox udhcpc)
 # man pages (the gui closure pulls in no man-db), so man:udhcpc(1) points at a page
 # nothing can open, just like the removed file: lines. systemd-analyze says so
 # ("Can't show udhcpc(1)") on every build.
-After=systemd-udev-settle.service copper-firstboot.service
+After=systemd-udev-settle.service copper-firstboot.service copper-firewall.service
 Wants=systemd-udev-settle.service
+Requires=copper-firewall.service
 Before=copper-console.service
 
 [Service]
@@ -36,6 +37,17 @@ ExecStart=/usr/bin/copper-dhcp
 # Stop with the unit: -f makes this the client, not an orphaned daemon.
 KillMode=mixed
 RemainAfterExit=no
+# The lease script writes /etc/resolv.conf, so ProtectSystem stays at "yes"
+# (/usr and /boot read-only, /etc writable) rather than full.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=copper.target

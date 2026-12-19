@@ -2,6 +2,13 @@
 
 Defaults env_reset
 Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Defaults use_pty
+Defaults timestamp_type=tty
+Defaults timestamp_timeout=15
+Defaults passwd_tries=3
+Defaults ignore_dot
+Defaults umask=0022
+Defaults logfile="/var/log/sudo.log"
 
 root ALL=(ALL:ALL) ALL
 %wheel ALL=(ALL:ALL) ALL

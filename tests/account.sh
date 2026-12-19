@@ -72,8 +72,29 @@ cp -a /etc/. "$ROOT/etc/" 2>/dev/null
 # no terminating newline -- the condition that caused the original bug.
 printf 'root:x:0:0:root:/root:/bin/sh\nseeduser:x:1000:1000:Seed User:/home/seeduser:/bin/sh\n' \
     > "$ROOT/etc/passwd"
-printf 'root:x:0:\nseedgroup:x:1000:\n' > "$ROOT/etc/group"
+printf 'root:x:0:\nseedgroup:x:1000:\nwheel:x:10:\n' > "$ROOT/etc/group"
 printf 'root:!:19000:0:99999:7:::\nseeduser:!:19000:0:99999:7:::\n' > "$ROOT/etc/shadow"
+
+# The assertions below target create_user_direct(), the fallback used when
+# busybox adduser fails. On a host with a working /bin/busybox, adduser would
+# take the other path, so hide busybox inside this private mount namespace to
+# exercise the fallback deterministically on every host. chpasswd still has to
+# succeed: it drains its stdin record and exits 0, while every account-mutating
+# applet fails so the direct writer is the one that creates the account.
+cat > "$ROOT/no-busybox" <<'EOF'
+#!/bin/sh
+if [ "$1" = "chpasswd" ]; then
+    cat >/dev/null
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$ROOT/no-busybox"
+mkdir -p "$ROOT/home"
+# Run the driver from $ROOT under /tmp: the private /home bind would hide a
+# driver living in the repo when the checkout is under /home (CI runners).
+cp "$DRIVER" "$ROOT/driver.py"
+
 
 # Guarantee it: the writes above end with newlines, which is the *healthy* state,
 # so strip the final byte to create the fault we are testing for.
@@ -85,10 +106,16 @@ done
 echo
 
 # ---------------------------------------------------------------- run it
-out=$(unshare --mount --propagation private /bin/sh -c "
+# --uts gives sethostname() a private namespace; /home is bound to the
+# disposable $ROOT/home so the new account's home never lands on the host.
+out=$(unshare --mount --uts --propagation private /bin/sh -c "
     mount --bind '$ROOT/etc' /etc || { echo 'bind mount failed'; exit 1; }
+    mount --bind '$ROOT/home' /home || { echo 'home bind mount failed'; exit 1; }
+    if [ -e /bin/busybox ]; then
+        mount --bind '$ROOT/no-busybox' /bin/busybox || { echo 'busybox bind failed'; exit 1; }
+    fi
     cd /tmp
-    exec python3 '$DRIVER' '$WIZ'
+    exec python3 '$ROOT/driver.py' '$WIZ'
 " 2>&1)
 rc=$?
 
@@ -179,11 +206,17 @@ if [ -n "$bo_uid" ]; then
         bad "/etc/shadow has no bo entry"
     fi
 
-    home=$(printf '%s' "$bo_line" | cut -d: -f6)
-    if [ -d "$home" ]; then
-        ok "$home exists"
+    if grep -Eq '^wheel:x:10(:|.*[:,])bo([,:]|$)' "$ROOT/etc/group"; then
+        ok "administrator answer put bo in the wheel group"
     else
-        bad "$home was not created"
+        bad "administrator answer did not put bo in the wheel group"
+    fi
+
+    home=$(printf '%s' "$bo_line" | cut -d: -f6)
+    if [ "$home" = "/home/bo" ] && [ -d "$ROOT$home" ]; then
+        ok "$home exists (disposable $ROOT$home)"
+    else
+        bad "$home was not created under $ROOT"
     fi
 fi
 

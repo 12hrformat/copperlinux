@@ -7,6 +7,8 @@
 # Needs python3, wget, tar and sha256sum; no root, no writes outside $WORK.
 
 set -u
+# Keep an inherited insecure-HTTP override from weakening this gate.
+unset INGOT_ALLOW_INSECURE_HTTP
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 INGOT="$REPO/iso/rootfs-overlay/usr/bin/ingot"
@@ -29,6 +31,12 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "$REPO_ROOT/iso/copper/pkg/test" "$REPO_ROOT/payloads" "$ROOT"
 
+command -v openssl >/dev/null 2>&1 || { echo "security gate: openssl is required" >&2; exit 1; }
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/testkey.pem" 2>/dev/null || exit 1
+openssl pkey -in "$WORK/testkey.pem" -pubout -out "$WORK/testpub.pem" 2>/dev/null || exit 1
+export INGOT_TEST_PUBKEY="$WORK/testpub.pem"
+sign_file() { openssl dgst -sha256 -sign "$WORK/testkey.pem" -out "$1.sig" "$1" 2>/dev/null || exit 1; }
+
 # Make a payload from a staging directory and publish its JSON page.
 publish() { # publish <name> <stage-dir> [extra-json]
   local name=$1 stage=$2 extra=${3:-}
@@ -47,6 +55,7 @@ publish() { # publish <name> <stage-dir> [extra-json]
 $extra
 }
 EOF
+  sign_file "$REPO_ROOT/iso/copper/pkg/test/$name"
 }
 
 # --- shared payloads: both packages ship the same file ---------------------
@@ -87,11 +96,13 @@ size=$(wc -c < "$REPO_ROOT/payloads/corrupt.tar.gz")
 cat > "$REPO_ROOT/iso/copper/pkg/test/corrupt" <<EOF
 {"name":"corrupt","version":"1.0","category":"test","url":"http://127.0.0.1:$PORT/payloads/corrupt.tar.gz","size":$size,"sha256":"$sha"}
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/test/corrupt"
 
 # Compact one-line JSON with '}' and ',' inside a string value.
 cat > "$REPO_ROOT/iso/copper/pkg/test/compact" <<'EOF'
 {"name":"compact","version":"1.0","category":"test","url":"http://127.0.0.1:$PORT/payloads/compact.tar.gz","size":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}tail"}
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/test/compact"
 
 cat > "$REPO_ROOT/iso/copper/pkg/index.json" <<EOF
 {
@@ -101,6 +112,7 @@ cat > "$REPO_ROOT/iso/copper/pkg/index.json" <<EOF
   "corrupt": "test", "compact": "test"
 }
 EOF
+sign_file "$REPO_ROOT/iso/copper/pkg/index.json"
 
 ( cd "$REPO_ROOT" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 ) >/dev/null 2>&1 &
 SRV=$!
