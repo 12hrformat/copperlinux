@@ -24,11 +24,12 @@ finding is mitigated structurally but not exercised at runtime, the register say
 | Review threads (`threads-full`) | 21 threads (12 major, 9 minor) | Includes MLD query, `copper-init` and doc findings |
 
 Raw counts repeat the same underlying defect across commits, so the register below
-consolidates duplicates into 68 register rows: **63 fixed**, **5 superseded** by the
-systemd-only boot that removed `copper-init`, and **1 open owner action** (OA-1, private
-vulnerability reporting channel; tracked in section 7 and referenced by DOC-01). Runtime
-caveats (nftables not installed on the test host, live ISO/QEMU runs) are tracked in
-sections 4 and 5, not hidden in the counts.
+consolidates duplicates into 68 rows: **63 fixed** and **5 superseded** by the
+systemd-only boot that removed `copper-init`. One owner action remains open outside the
+register rows (**OA-1**, private vulnerability reporting channel; tracked in section 7
+and referenced by DOC-01). Runtime validation, including nftables checks and live
+ISO/QEMU runs, is recorded in sections 4 and 5; skipped checks are listed and never
+counted as passing.
 
 ## 2. Current security architecture
 
@@ -274,10 +275,10 @@ Every "Test" entry names a file that exists in `tests/`.
 
 | ID | Sev | Source | Location | Finding / root cause | Final implementation | Test | Outcome |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| NET-01 | Major | R3, R4 | `firewall.nft` | `flush ruleset` / interface-name rule replaced or loosened other policy | Own `table inet copper` only; `add`/`delete`/declare sequence, no global flush; forwarding only via authorized set | `hotspot-gate.sh` (structural; live nft skipped) | Fixed, live nft load unverified |
-| NET-02 | Minor | R1, R3, R5 | `firewall.nft`, `copper-hotspot-auth`, `copper-wifi` | Hotspot workflow broken; forwarding/DHCP/DNS not scoped to an active hotspot | `hotspot_ifaces` set (size 8) + scoped DHCP/DNS input + scoped forward; root helper allow/deny/clear; callers authorize after activation and clear on stop | `hotspot-gate.sh`, `iwd-gate.sh`, `copperinstaller-gate.sh` | Fixed, live nft load unverified |
+| NET-01 | Major | R3, R4 | `firewall.nft` | `flush ruleset` / interface-name rule replaced or loosened other policy | Own `table inet copper` only; `add`/`delete`/declare sequence, no global flush; forwarding only via authorized set | `hotspot-gate.sh` (structural + live `nft -c`) | Fixed; `nft -c` and private-netns `nft -f` verified, real-interface flow unverified |
+| NET-02 | Minor | R1, R3, R5 | `firewall.nft`, `copper-hotspot-auth`, `copper-wifi` | Hotspot workflow broken; forwarding/DHCP/DNS not scoped to an active hotspot | `hotspot_ifaces` set (size 8) + scoped DHCP/DNS input + scoped forward; root helper allow/deny/clear; callers authorize after activation and clear on stop | `hotspot-gate.sh`, `iwd-gate.sh`, `copperinstaller-gate.sh` | Fixed; ruleset loads in private netns, real-interface flow unverified |
 | NET-03 | Major | R1, R2, R3, R5 | `iso/build.sh` NM drop-in, `copper-network.service` | Firewall was only ordered before/needed by wired path; failed firewall did not stop NetworkManager | `Requires=copper-firewall.service` + `After=` in NM drop-in; `Requires=` in `copper-network.service`; build final assertions check both | `unit-hardening-gate.sh`, `iwd-gate.sh`, `build.sh` | Fixed |
-| NET-04 | Minor | R1, TH | `firewall.nft` ICMPv6 rule | `ip6 nexthdr` missed ICMPv6 after extension headers; MLD query absent | Rule uses `meta l4proto icmpv6 icmpv6 type {...}`; separate link-local MLD listener query rule | `hotspot-gate.sh` | Fixed, live nft load unverified |
+| NET-04 | Minor | R1, TH | `firewall.nft` ICMPv6 rule | `ip6 nexthdr` missed ICMPv6 after extension headers; MLD query absent | Rule uses `meta l4proto icmpv6 icmpv6 type {...}`; separate link-local MLD listener query rule | `hotspot-gate.sh` | Fixed; `nft -c` and private-netns `nft -f` verified |
 
 ### Installer, hotspot setup and secrets
 
@@ -345,12 +346,17 @@ Every "Test" entry names a file that exists in `tests/`.
 
 ## 4. Unperformed or environment-limited validation
 
-- **nftables live load**: `nft` is not installed on the test host. `tests/hotspot-gate.sh`
-  validates rule structure, the helper and fail-closed behaviour, and reports one skipped
-  check for live `nft`. `nft -c -f iso/rootfs-overlay/etc/copper/firewall.nft` and a real
-  `systemctl start copper-firewall.service` must still be run on a host with nftables.
-- **Full ISO build and QEMU boot**: see section 5 for the exact result of the
-  clean-cache build and boot attempts in this environment.
+- **nftables runtime**: `nft -c -f iso/rootfs-overlay/etc/copper/firewall.nft` passes
+  on the test host (nftables 1.0.9-1ubuntu0.2), and `unshare -n nft -f ...` loads
+  `table inet copper` into a private network namespace with the host tables unchanged
+  before and after. `tests/hotspot-gate.sh` reports 37 passed, 0 skipped, including the
+  live `nft -c` check. A separately exercised `systemctl start copper-firewall.service`
+  and hotspot allow/deny/clear over real interfaces were not run. The default
+  `tests/boot-gate.sh` boot brings up `copper-network.service`, which `Requires=`
+  `copper-firewall.service`, but the boot transcript does not print the firewall unit's
+  own status.
+- **Full ISO build and QEMU boot**: clean-cache build and all five QEMU modes passed;
+  see section 5 for the exact commands and results.
 - **Runtime systemd sandboxes**: `unit-hardening-gate.sh`, `systemd-gate.sh` and
   `systemd-gate-sabotage.sh` check unit text and run chrooted `systemd-analyze` where
   available; no service was exercised under its full sandbox on a booted image.
@@ -361,28 +367,36 @@ Every "Test" entry names a file that exists in `tests/`.
 
 ## 5. Verification results
 
-Fill from final run: see the table below (recorded from the last complete run of each
-command on the branch working tree).
+Recorded from the last complete run of each check on the branch, on 2026-12-19 (UTC),
+on Ubuntu 24.04 (WSL2, 12 vCPU, gcc 13, bash 5.2.21, nftables 1.0.9-1ubuntu0.2) and
+on GitHub Actions `ubuntu-24.04`. Root-required scripts ran as root.
 
 | Check | Result |
 | --- | --- |
-| `bash -n` tests/init/systemd scripts, `dash -n` POSIX tools, `gcc -Wall -Wextra -Werror` firstboot, `python3 -m py_compile` | PENDING |
-| `tests/live-init-gate.sh` | PENDING |
-| `tests/persist.sh` (root) | PENDING |
-| `tests/persist-sabotage.sh` (root, 15 cases) | PENDING |
-| `tests/firstboot-account.sh` (root) | PENDING |
-| `tests/account.sh` / `tests/account-gate.sh` (root) | PENDING |
-| `tests/copperinstaller-gate.sh` | PENDING |
-| `tests/iwd-gate.sh` | PENDING |
-| `tests/fetch-gate.sh` | PENDING |
-| `tests/hotspot-gate.sh` | PENDING |
-| `tests/unit-hardening-gate.sh` | PENDING |
-| `tests/workflow-gate.sh` | PENDING |
-| `tests/rootfs-privilege-gate.sh` | PENDING |
-| `tests/config-gate.sh` | PENDING |
-| `tests/branch-gate.sh` (full, root) | PENDING |
-| Clean-cache full build + ISO (`iso/build.sh`) | PENDING |
-| QEMU boot / network / persistence (`tests/boot-gate.sh`) | PENDING |
+| `bash -n` (62 shell files), `dash -n` (40 POSIX files), `gcc -std=c11 -Wall -Wextra -Werror` firstboot, `python3 -m py_compile` | PASS: no syntax or compile errors |
+| `tests/live-init-gate.sh` | PASS: 89 checks |
+| `tests/persist.sh` (root) | PASS: 118 checks |
+| `tests/persist-sabotage.sh` (root, 15 cases) | PASS: 15/15 planted defects caught (parallel batches; ~6.6 min at 8 jobs, default 4 in CI) |
+| `tests/firstboot-account.sh` (root) | PASS: 45 checks |
+| `tests/account.sh` / `tests/account-gate.sh` (root) | PASS: 15 checks / 3 sabotages proved |
+| `tests/copperinstaller-gate.sh` | PASS: 123 checks |
+| `tests/iwd-gate.sh` | PASS: 56 checks |
+| `tests/fetch-gate.sh` | PASS: 25 checks, 0 skipped |
+| `tests/hotspot-gate.sh` | PASS: 37 checks, 0 skipped (live `nft -c` included) |
+| `tests/unit-hardening-gate.sh` | PASS: 201 checks |
+| `tests/workflow-gate.sh` | PASS: 26 checks |
+| `tests/rootfs-privilege-gate.sh` | PASS: 22 checks |
+| `tests/config-gate.sh` | PASS: 185 checks |
+| `nft -c -f iso/rootfs-overlay/etc/copper/firewall.nft`; `unshare -n nft -f ...` + `nft list table inet copper` | PASS: syntax accepted; table, `hotspot_ifaces` set and policy-drop chain loaded in a private netns; host tables unchanged |
+| `tests/branch-gate.sh` (full, root) | PASS: 35 gates passed, 1 skipped (`plymouth-gate.sh`: 21 checks ran, 2 skipped because no `plymouthd`/`strings` on the host), 0 failed; 18m05s |
+| Clean-cache full build + ISO (`iso/build.sh`) | PASS (rc=0): `copper.iso` 2,236,370,944 bytes; SHA-256 `95561db7a95a30307938adaad2d930bdf90fdd9142b618095b1f8c26a95da980` |
+| QEMU boot / network / persistence (`tests/boot-gate.sh`, KVM) | PASS (rc=0 each): default `grub` (systemd PID 1, iwd, DHCP), `--usb`, `--scsi`, `--serial`, `--systemd`; 1m48s total |
+| GitHub Actions `build` job (push and PR runs, final head) | CI_PENDING |
+| GitHub Actions `checks` job (push and PR runs, final head) | CI_PENDING |
+
+The ISO build and boot ran on the same image-affecting files as the final head; the
+later test and documentation changes do not alter the image. GitHub Actions job links
+are recorded in the PR #13 checks list.
 
 ## 6. Recovery procedures
 
@@ -439,8 +453,11 @@ Limitations:
 - Ingot's stale-lock recovery is a liveness check, not a full reconciliation: a dead
   owner can be confirmed, but files must still be matched against the installed record
   when a workspace was preserved.
-- Persistence/firstboot/Wi-Fi tests use fixtures and stubs; real hardware and live nft
-  load remain to be exercised.
+- Persistence/firstboot/Wi-Fi tests use fixtures and stubs; real hardware and
+  real-interface hotspot flow were not exercised. `nft -c` and a private-netns
+  `nft -f` load pass, and the default boot mode brings up `copper-network.service`
+  (which `Requires=copper-firewall.service`), but the firewall unit's own status was
+  not separately asserted during that boot.
 - The old installer cannot resume a v2 plan; only keeping the new installer prevents
   silent skipping of v2 account/network records.
 
@@ -453,8 +470,6 @@ Owner actions:
   details; report through GitHub's private vulnerability reporting once enabled.
 - Publish detached signatures for repository metadata (already required by Ingot) and
   consider signing payload archives in addition to hash pinning.
-- Run `nft -c -f iso/rootfs-overlay/etc/copper/firewall.nft` and a real
-  `systemctl start copper-firewall.service` on an image with nftables installed; rerun the
-  hotspot allow/deny/clear path on real interfaces.
-- Run the CI workflow on the branch to execute the full build/boot matrix in GitHub's
-  Ubuntu environment (see section 5 for what ran here).
+- On a real image/hardware, run `systemctl start copper-firewall.service` and exercise
+  the hotspot allow/deny/clear path on real interfaces (host `nft -c` and private-netns
+  `nft -f` already pass).
