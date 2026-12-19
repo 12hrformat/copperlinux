@@ -1,0 +1,89 @@
+#!/bin/sh
+# Copper Linux -- authorize an active hotspot interface in the Copper firewall.
+# The firewall's hotspot_ifaces set is the only source of forwarding and
+# DHCP/DNS input permission for hotspot clients. A hotspot must call this
+# after it has actually started and call "deny" (or "clear") when it stops.
+# Failing closed is deliberate: if the Copper table is missing, refusing to
+# start an unfiltered hotspot is safer than inventing permission.
+# POSIX sh; busybox ash has no local/arrays.
+set -eu
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+usage() {
+    echo "usage: copper-hotspot-auth allow|deny|clear <interface>" >&2
+    exit 2
+}
+
+[ "$(id -u)" -eq 0 ] || {
+    echo "copper-hotspot-auth: run as root" >&2
+    exit 1
+}
+
+action=${1:-}
+iface=${2:-}
+case "$action" in
+    allow|deny)
+        [ -n "$iface" ] || usage
+        # Linux interface names are at most IFNAMSIZ-1 bytes and cannot carry
+        # whitespace, quotes, braces, or nft syntax. Validate before the name
+        # is interpolated into an nft command.
+        case "$iface" in
+            *[!A-Za-z0-9_.:-]*)
+                echo "copper-hotspot-auth: invalid interface name '$iface'" >&2
+                exit 1 ;;
+        esac
+        [ "${#iface}" -le 15 ] || {
+            echo "copper-hotspot-auth: interface name '$iface' is too long" >&2
+            exit 1
+        }
+        ;;
+    clear)
+        [ -z "$iface" ] || usage
+        ;;
+    *)
+        usage ;;
+esac
+
+NFT=
+for p in /usr/sbin/nft /sbin/nft /usr/bin/nft; do
+    if [ -x "$p" ]; then
+        NFT=$p
+        break
+    fi
+done
+if [ -z "$NFT" ]; then
+    echo "copper-hotspot-auth: nft not found" >&2
+    exit 1
+fi
+
+table_loaded() {
+    "$NFT" list table inet copper >/dev/null 2>&1
+}
+
+case "$action" in
+    allow)
+        if ! table_loaded; then
+            echo "copper-hotspot-auth: the Copper firewall table is not loaded; refusing to authorize $iface" >&2
+            exit 1
+        fi
+        # add element is idempotent: authorizing the same interface twice is
+        # harmless, which matters when a hotspot is restarted.
+        "$NFT" add element inet copper hotspot_ifaces { "$iface" } || {
+            echo "copper-hotspot-auth: could not authorize $iface" >&2
+            exit 1
+        }
+        ;;
+    deny)
+        # Deauthorization is best effort: the table may already be gone (a
+        # failed firewall load, or shutdown), and an absent permission is the
+        # desired state anyway.
+        table_loaded || exit 0
+        "$NFT" delete element inet copper hotspot_ifaces { "$iface" } 2>/dev/null || :
+        ;;
+    clear)
+        table_loaded || exit 0
+        "$NFT" flush set inet copper hotspot_ifaces 2>/dev/null || :
+        ;;
+esac

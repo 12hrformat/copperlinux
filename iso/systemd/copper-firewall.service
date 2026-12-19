@@ -1,0 +1,25 @@
+# Copper Linux -- the host packet filter.
+# Loads the default-deny inet ruleset before DHCP starts, so the network never
+# comes up unfiltered while the rest of the boot is still running.
+[Unit]
+Description=Copper default-deny packet filter (nftables)
+After=systemd-udev-settle.service
+Before=copper-network.service copper-firstboot.service copper-console.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/copper-firewall
+# Only reads /etc/copper/firewall.nft and programs the kernel over netlink.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
+
+[Install]
+WantedBy=copper.target

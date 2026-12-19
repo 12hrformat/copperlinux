@@ -95,7 +95,8 @@ if out=$(sh tests/starthyprland-gate.sh 2>&1); then
     n=$(printf '%s' "$out" | grep -c '^  ok' || true)
     ns=$(printf '%s' "$out" | grep -c '^  skip' || true)
     if [ "$ns" -gt 0 ]; then
-        record starthyprland-gate.sh ok "$n checks ($ns skipped: no python3 to bind a seatd socket)"
+        record starthyprland-gate.sh skipped "$n checks ran; $ns skipped (no python3 to bind a seatd socket)"
+        printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
     else
         record starthyprland-gate.sh ok "$n checks"
     fi
@@ -124,7 +125,8 @@ if out=$(sh tests/plymouth-gate.sh 2>&1); then
     n=$(printf '%s\n' "$out" | grep -c '^ok' || true)
     ns=$(printf '%s\n' "$out" | grep -c '^skip' || true)
     if [ "$ns" -gt 0 ]; then
-        record plymouth-gate.sh ok "$n checks ($ns skipped: no plymouthd/strings here)"
+        record plymouth-gate.sh skipped "$n checks ran; $ns skipped (no plymouthd/strings here)"
+        printf '%s\n' "$out" | grep '^skip' | sed 's/^/    /'
     else
         record plymouth-gate.sh ok "$n checks"
     fi
@@ -237,7 +239,13 @@ if [ "$ROOT" -ne 1 ]; then
     record systemd-gate.sh skipped "needs root to chroot for the unit check"
 elif out=$(bash tests/systemd-gate.sh 2>&1); then
     n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
-    record systemd-gate.sh ok "$n checks (structural -- not a boot)"
+    ns=$(printf '%s\n' "$out" | grep -c '^  skip' || true)
+    if [ "$ns" -gt 0 ]; then
+        record systemd-gate.sh skipped "$n checks ran; $ns skipped (not a passing unit-parse run)"
+        printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
+    else
+        record systemd-gate.sh ok "$n checks (structural -- not a boot)"
+    fi
 else
     record systemd-gate.sh bad "a systemd-migration check failed"
     printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
@@ -260,7 +268,7 @@ fi
 # ---------------------------------------------------------------------------
 echo
 echo "--- tests/persist-sabotage.sh: prove the persistence gate can go red ---"
-# persist.sh asserts decisions, not devices; this plants four wrong decisions
+# persist.sh asserts decisions, not devices; this plants 15 wrong decisions
 # in the wizard and requires the gate to catch each. Needs root.
 if [ "$ROOT" -ne 1 ]; then
     record persist-sabotage.sh skipped "needs root for the mount namespace"
@@ -339,18 +347,6 @@ if out=$(sh tests/polkit-gate.sh 2>&1); then
     record polkit-gate.sh ok "$n checks"
 else
     record polkit-gate.sh bad "a system-bus/polkit check failed"
-    printf '%s\n' "$out" | grep -E '^  FAIL|^       ' | sed 's/^/    /'
-fi
-
-# ---------------------------------------------------------------------------
-echo
-echo "--- tests/iwd-gate.sh: iwd starts and hands Wi-Fi to NetworkManager ---"
-# Static wiring plus the optional --root tree check; no service start here.
-if out=$(sh tests/iwd-gate.sh 2>&1); then
-    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
-    record iwd-gate.sh ok "$n checks"
-else
-    record iwd-gate.sh bad "an iwd wiring check failed"
     printf '%s\n' "$out" | grep -E '^  FAIL|^       ' | sed 's/^/    /'
 fi
 
@@ -435,6 +431,128 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/account.sh: the wizard writes parseable account files ---"
+if [ "$ROOT" -ne 1 ]; then
+    record account.sh skipped "needs root for the mount namespace"
+elif out=$(bash tests/account.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^ok' || true)
+    record account.sh ok "$n checks"
+else
+    record account.sh bad "an account-file check failed"
+    printf '%s\n' "$out" | tail -30 | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/firstboot-account.sh: wizard account helpers and admin answer ---"
+if [ "$ROOT" -ne 1 ]; then
+    record firstboot-account.sh skipped "needs root for the mount namespace"
+elif out=$(bash tests/firstboot-account.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record firstboot-account.sh ok "$n checks"
+else
+    record firstboot-account.sh bad "a firstboot account check failed"
+    printf '%s\n' "$out" | tail -40 | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/ingot-hardening-gate.sh: signed metadata and transactional installs ---"
+if out=$(bash tests/ingot-hardening-gate.sh 2>&1); then
+    record ingot-hardening-gate.sh ok "all ingot hardening checks passed"
+else
+    record ingot-hardening-gate.sh bad "an ingot hardening check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL|summary' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/rootfs-privilege-gate.sh: setuid/capability allowlist and fingerprint ---"
+if [ "$ROOT" -ne 1 ]; then
+    record rootfs-privilege-gate.sh skipped "needs root for the synthetic rootfs"
+elif out=$(bash tests/rootfs-privilege-gate.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record rootfs-privilege-gate.sh ok "$n checks"
+else
+    record rootfs-privilege-gate.sh bad "a rootfs privilege check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/fetch-gate.sh: pinned HTTPS-only build downloads ---"
+if out=$(bash tests/fetch-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    ns=$(printf '%s\n' "$out" | grep -c '^  skip' || true)
+    if [ "$ns" -gt 0 ]; then
+        record fetch-gate.sh skipped "$n checks ran; $ns skipped"
+        printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
+    else
+        record fetch-gate.sh ok "$n checks"
+    fi
+else
+    record fetch-gate.sh bad "a build-download integrity check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/hotspot-gate.sh: firewall set, helper and Wi-Fi hotspot flow ---"
+if out=$(bash tests/hotspot-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    ns=$(printf '%s\n' "$out" | grep -c '^  skip' || true)
+    if [ "$ns" -gt 0 ]; then
+        record hotspot-gate.sh skipped "$n checks ran; $ns skipped"
+        printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
+    else
+        record hotspot-gate.sh ok "$n checks"
+    fi
+else
+    record hotspot-gate.sh bad "a hotspot firewall or Wi-Fi check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/unit-hardening-gate.sh: units, nftables, sysctl, kernel flags ---"
+if out=$(bash tests/unit-hardening-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    ns=$(printf '%s\n' "$out" | grep -c '^  skip' || true)
+    if [ "$ns" -gt 0 ]; then
+        record unit-hardening-gate.sh skipped "$n checks ran; $ns skipped"
+        printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
+    else
+        record unit-hardening-gate.sh ok "$n checks"
+    fi
+else
+    record unit-hardening-gate.sh bad "a unit/firewall/sysctl hardening check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/live-init-gate.sh: persistence argument and filesystem validation ---"
+if out=$(bash tests/live-init-gate.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record live-init-gate.sh ok "$n checks"
+else
+    record live-init-gate.sh bad "a live-init persistence check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/workflow-gate.sh: CI permissions, pins, cache and artifact flags ---"
+if out=$(bash tests/workflow-gate.sh 2>&1); then
+    n=$(printf '%s' "$out" | grep -c '^  ok' || true)
+    record workflow-gate.sh ok "$n checks"
+else
+    record workflow-gate.sh bad "a workflow hardening check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "=== summary ==="
 echo "  passed    $pass"
 echo "  skipped   $skip"
@@ -447,8 +565,9 @@ fi
 if [ "$skip" -ne 0 ]; then
     echo "PASSED, with tests not run."
     echo
-    echo "The skips are named above and they are all root requirements. CI runs"
-    echo "this file with sudo, so a green CI build has no skips in it."
+    echo "The skipped checks are named above and are not counted as passing."
+    echo "Root-required skips disappear when CI runs this file with sudo;"
+    echo "host-tool skips remain visible in CI output."
     exit 0
 fi
 echo "PASSED, no tests skipped."

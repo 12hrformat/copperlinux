@@ -12,6 +12,23 @@ set -u
 # just because the invoking user has a lax umask. This also covers our own files.
 umask 022
 CR=$(printf '\r')
+TAB=$(printf '\t')
+
+# ---- limits ---------------------------------------------------------------
+# Metadata is small JSON; anything larger is a mistake or a resource attack.
+MAX_META_BYTES=1048576
+MAX_SIG_BYTES=8192
+MAX_PAYLOAD_BYTES=4294967296
+MAX_DEP_DEPTH=16
+
+# Per-attempt wall-clock budget for any single wget invocation. The kernel
+# file-size limit and the poll loop in download_once enforce the byte cap while
+# data is written, even across retries.
+DOWNLOAD_TIMEOUT=${INGOT_DOWNLOAD_TIMEOUT:-300}
+case "$DOWNLOAD_TIMEOUT" in
+  ''|*[!0-9]*|0) DOWNLOAD_TIMEOUT=300 ;;
+esac
+[ "${#DOWNLOAD_TIMEOUT}" -le 6 ] || DOWNLOAD_TIMEOUT=300
 
 # ---- config ---------------------------------------------------------------
 # /etc/ingot.conf may override the repo URL; INGOT_REPO beats both. This is
@@ -20,6 +37,33 @@ DEFAULT_REPO='https://12hrformat.github.io/copper-ingot-repo'
 repo_url=$DEFAULT_REPO
 [ -r /etc/ingot.conf ] && . /etc/ingot.conf
 [ -n "${INGOT_REPO:-}" ] && repo_url=$INGOT_REPO
+
+# ---- release trust anchor -------------------------------------------------
+# Package metadata (index.json and every package page) is only trusted when a
+# detached RSA-SHA256 signature verifies under one of these embedded keys.
+# Slot 2 exists so a rotated key can ship in an ingot update before the old
+# key is retired; verification accepts either slot. Test scratch roots may
+# point INGOT_TEST_PUBKEY at a throwaway public key (never honored for /).
+trusted_pubkey_pem() { # trusted_pubkey_pem <slot>
+  case "$1" in
+    1) cat <<'INGOT_PUBKEY_1'
+-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAzewxHXRZE6tBMFgBkcr5
+OEpKKjB0NjjNoZ+cOsSKNOkLsGSWhLsQChDa/pby1JTCQUy6JVzp3eYD/cMYo3P2
+/or4w3KZN3p6BB9pq7Juf2bNkPC/rtcxmAAnxHQDP2znw5YpQRa5t0IK4qSYozaM
+8LOETbbkwt0OmktUxznbCI9zq48H5dLi2JvOBD/1C8t56C0Z5j5j2e16SKAFhW5Z
+lXCkyHt3IcB/qARNr6rAkEPSGyXf3nw4GXb9GIZ/PR2ORXxh0JTmyyjLgCLYMZn4
+pdPIBD4qrDo7JIWPBSeeQYclMQUO++Ap2uyMcRddEZz7SLx18PhmRBiGkU5OrXMZ
+8H36t7qcZKI0LyVgZHyB3Q5k2tv9Ude9Cf7L4HIAcfR74Bo+2W/jWIuLq/LufBRh
+Chb32BmiU/P9Khquv9XoDETCghWHA8hKlyFA9J9fw1KsDSR7CxSxv9ge31wYdPxm
+76zTxG/1X6sOehMvkwvYlEyNfOviFJk0+Vl8Fkvm6WldAgMBAAE=
+-----END PUBLIC KEY-----
+INGOT_PUBKEY_1
+       ;;
+    2) return 1 ;; # reserved for the next rotation key
+    *) return 1 ;;
+  esac
+}
 
 # ---- root handling ---------------------------------------------------------
 # INGOT_ROOT is a test/build escape hatch, never a way around the root check.
@@ -81,6 +125,94 @@ require_root() { # require_root <verb>
 
 # ---- helpers --------------------------------------------------------------
 
+is_uint() { # is_uint <text> -> decimal digits only, no leading zero surprises
+  case "${1:-}" in
+    ''|*[!0-9]*) return 1 ;;
+    0) return 0 ;;
+    0*) return 1 ;;
+  esac
+  return 0
+}
+
+# Package sizes are bounded before any shell arithmetic: reject non-digits,
+# leading zeroes, absurdly long numbers and anything outside 1..MAX_PAYLOAD_BYTES.
+valid_size() { # valid_size <text>
+  case "${1:-}" in
+    ''|*[!0-9]*|0|0*) return 1 ;;
+  esac
+  [ "${#1}" -le 10 ] || return 1
+  [ "$1" -ge 1 ] && [ "$1" -le "$MAX_PAYLOAD_BYTES" ]
+}
+
+file_size() { # file_size <path> -> byte count
+  stat -c %s "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null | tr -d ' '
+}
+
+path_inode() { # path_inode <path> -> inode number (stable across same-fs rename)
+  ls -di "$1" 2>/dev/null | awk '{print $1}'
+}
+
+valid_hostname() { # valid_hostname <host> -> dot labels, 1..63 chars each
+  case "$1" in ''|.*|*.|*..*|*[!A-Za-z0-9.-]*) return 1 ;; esac
+  [ "${#1}" -le 253 ] || return 1
+  _vh_rest=$1
+  while :; do
+    case "$_vh_rest" in
+      *.*) _vh_label=${_vh_rest%%.*}; _vh_rest=${_vh_rest#*.} ;;
+      *)   _vh_label=$_vh_rest; _vh_rest= ;;
+    esac
+    [ -n "$_vh_label" ] || return 1
+    [ "${#_vh_label}" -le 63 ] || return 1
+    case "$_vh_label" in -*|*-) return 1 ;; esac
+    [ -n "$_vh_rest" ] || break
+  done
+  return 0
+}
+
+valid_port() { # valid_port <text> -> 1..65535
+  is_uint "$1" || return 1
+  [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# valid_url <url>: https is required for real roots. A scratch INGOT_ROOT may
+# use loopback http for tests, or any http only with INGOT_ALLOW_INSECURE_HTTP=1.
+# Userinfo, whitespace, control characters, odd schemes and bad host labels are
+# refused before wget ever sees the string.
+valid_url() {
+  _vu_url=${1:-}
+  case "$_vu_url" in *'|'*) return 1 ;; esac
+  printf '%s' "$_vu_url" | LC_ALL=C grep -q '[[:space:][:cntrl:]]' && return 1
+  case "$_vu_url" in
+    https://*) _vu_scheme=https; _vu_rest=${_vu_url#https://} ;;
+    http://*)  _vu_scheme=http;  _vu_rest=${_vu_url#http://} ;;
+    *) return 1 ;;
+  esac
+  case "$_vu_rest" in
+    */*) _vu_auth=${_vu_rest%%/*}; _vu_path=${_vu_rest#*/} ;;
+    *)   _vu_auth=$_vu_rest; _vu_path= ;;
+  esac
+  case "$_vu_auth" in ''|*@*|*'['*|*']'*|*'?'*|*'#'*) return 1 ;; esac
+  _vu_host=${_vu_auth%%:*}
+  _vu_port=
+  case "$_vu_auth" in
+    *:*)
+      _vu_port=${_vu_auth#*:}
+      case "$_vu_auth" in *:*:*) return 1 ;; esac
+      valid_port "$_vu_port" || return 1
+      ;;
+  esac
+  valid_hostname "$_vu_host" || return 1
+  case "$_vu_path" in *'?'*|*'#'*) return 1 ;; esac
+  if [ "$_vu_scheme" = http ]; then
+    [ "$ROOT" != "/" ] || return 1
+    case "$_vu_host" in
+      127.0.0.1|localhost) ;;
+      *) [ "${INGOT_ALLOW_INSECURE_HTTP:-}" = 1 ] || return 1 ;;
+    esac
+  fi
+  return 0
+}
+
 # human_mi: one-decimal MiB in integer math, so a 120M payload works in ash.
 human_mi() { # human_mi <bytes>
   n=${1:-0}
@@ -130,37 +262,95 @@ draw_bar() {
     "$pct" "$bar" "$cur" "$tot" "$kib" "$eta" >&2
 }
 
-# download_once <file> <url> <total> -- one wget attempt; on a terminal with a
-# known size it polls the growing file with stat -c %s (metadata only, never
-# wc -c) to repaint a bar; otherwise it is a plain quiet wget.
-download_once() { # download_once <file> <url> <total>
-  _d_file=$1; _d_url=$2; _d_total=${3:-}
-# Tiny packages finish before the bar ticks; logs and pipes are not terminals.
+# GNU wget can bound redirect chains; busybox wget has no such flag, so the
+# option is only added when the local wget understands it. Content is still
+# verified by signature or sha256 after any redirect chain.
+WGET_REDIRECT_OPTS=
+if wget --help 2>&1 | grep -q -- '--max-redirect'; then
+  WGET_REDIRECT_OPTS=--max-redirect=5
+fi
+
+# Short poll interval when the sleep applet supports fractions; older busybox
+# builds only take whole seconds.
+POLL_SLEEP=1
+if sleep 0.05 2>/dev/null; then
+  POLL_SLEEP=0.05
+fi
+
+# download_once <file> <url> <total> <max-bytes> -- one bounded wget attempt.
+# A file-size rlimit caps what the kernel lets wget write, the poll loop kills
+# the transfer if the file passes the limit or the attempt exceeds its total
+# wall-clock budget, and the partial file is removed on any violation. wget is
+# our direct child (the subshell execs it after setting the limit), so stopping
+# it leaves no writer behind. There is no --continue: every attempt starts at
+# zero bytes, so resumed data can never add up past the cap.
+download_once() {
+  _d_file=$1; _d_url=$2; _d_total=${3:-}; _d_limit=${4:-$MAX_PAYLOAD_BYTES}
+  if ! is_uint "$_d_limit" || [ "$_d_limit" -lt 1 ]; then _d_limit=$MAX_PAYLOAD_BYTES; fi
+  _d_blocks=$(( (_d_limit + 511) / 512 ))
+  [ "$_d_blocks" -ge 1 ] || _d_blocks=1
+  rm -f "$_d_file" "$_d_file.wget-error"
+  (
+    ulimit -f "$_d_blocks" 2>/dev/null || :
+    exec wget -q -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error"
+  ) &
+  wpid=$!
+  _d_over=0
+  _d_timedout=0
+  _d_prog=0
   if [ -t 2 ] && [ -n "$_d_total" ] && [ "$_d_total" -ge 1048576 ]; then
-    wget -q -c -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error" &
-    wpid=$!
-    prev=0
-    speed=0
-    t_last=$(date +%s)
-    while kill -0 "$wpid" 2>/dev/null; do
-      sleep 1
-      t_now=$(date +%s)
-      now=$(stat -c %s "$_d_file" 2>/dev/null || echo 0)
-      case "$now" in ''|*[!0-9]*) now=0 ;; esac
+    _d_prog=1
+  fi
+  prev=0
+  speed=0
+  t_last=$(date +%s)
+  _d_start=$t_last
+  while kill -0 "$wpid" 2>/dev/null; do
+    sleep "$POLL_SLEEP"
+    now=$(file_size "$_d_file" 2>/dev/null || echo 0)
+    case "$now" in ''|*[!0-9]*) now=0 ;; esac
+    if [ "$now" -gt "$_d_limit" ]; then
+      kill -TERM "$wpid" 2>/dev/null || :
+      sleep "$POLL_SLEEP"
+      kill -KILL "$wpid" 2>/dev/null || :
+      _d_over=1
+      break
+    fi
+    t_now=$(date +%s)
+    if [ $(( t_now - _d_start )) -ge "$DOWNLOAD_TIMEOUT" ]; then
+      kill -TERM "$wpid" 2>/dev/null || :
+      sleep "$POLL_SLEEP"
+      kill -KILL "$wpid" 2>/dev/null || :
+      _d_timedout=1
+      break
+    fi
+    if [ "$_d_prog" = 1 ]; then
       dt=$((t_now - t_last)); [ "$dt" -lt 1 ] && dt=1
       speed=$(( (now - prev) / dt )); [ "$speed" -lt 0 ] && speed=0
       draw_bar "$now" "$_d_total" "$speed"
       prev=$now; t_last=$t_now
-    done
-    wait "$wpid"
-    rc=$?
-    done_now=$(stat -c %s "$_d_file" 2>/dev/null || echo 0)
-    case "$done_now" in ''|*[!0-9]*) done_now=0 ;; esac
+    fi
+  done
+  wait "$wpid" 2>/dev/null
+  rc=$?
+  done_now=$(file_size "$_d_file" 2>/dev/null || echo 0)
+  case "$done_now" in ''|*[!0-9]*) done_now=0 ;; esac
+  if [ "$_d_prog" = 1 ]; then
     draw_bar "$done_now" "$_d_total" "$speed"
     printf '\n' >&2
-    return $rc
   fi
-  wget -q -c -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error"
+  if [ "$_d_over" = 1 ] || [ "$done_now" -gt "$_d_limit" ] \
+     || { [ "$rc" -ne 0 ] && [ "$done_now" -ge "$_d_limit" ]; }; then
+    rm -f "$_d_file"
+    echo "ingot: download from $_d_url exceeded the byte limit ($_d_limit bytes); partial file removed" >&2
+    return 2
+  fi
+  if [ "$_d_timedout" = 1 ]; then
+    rm -f "$_d_file" "$_d_file.wget-error"
+    echo "ingot: download from $_d_url timed out after ${DOWNLOAD_TIMEOUT}s; partial file removed" >&2
+    return 1
+  fi
+  return "$rc"
 }
 
 # ---- where the bytes come from -------------------------------------------
@@ -190,14 +380,24 @@ dl_sources() {   # dl_sources <url> -> candidates, best first, one per line
   printf '%s\n' "$1"
 }
 
-# dl_attempt: one source, up to five shots; remove the file first so --continue
-# cannot ask a different server for bytes it never served.
+# dl_attempt <file> <url> [size] [sha256] [max-bytes]
+# One source, up to five fresh shots. The file is removed before every attempt
+# so bytes from different servers or partial runs never add up past the cap.
 dl_attempt() {
-  _a_file=$1; _a_url=$2; _a_total=${3:-}; _a_want=${4:-}
-  rm -f "$_a_file"
+  _a_file=$1; _a_url=$2; _a_total=${3:-}; _a_want=${4:-}; _a_limit=${5:-}
+  if ! valid_url "$_a_url"; then
+    echo "ingot: refusing insecure or invalid URL: $_a_url" >&2
+    return 1
+  fi
+  if [ -z "$_a_limit" ]; then
+    if [ -n "$_a_total" ]; then _a_limit=$_a_total; else _a_limit=$MAX_PAYLOAD_BYTES; fi
+  fi
+  rm -f "$_a_file" "$_a_file.wget-error"
   _a_tries=5
   while [ "$_a_tries" -gt 0 ]; do
-    if download_once "$_a_file" "$_a_url" "$_a_total"; then
+    download_once "$_a_file" "$_a_url" "$_a_total" "$_a_limit"
+    _a_rc=$?
+    if [ "$_a_rc" -eq 0 ]; then
       rm -f "$_a_file.wget-error"
       if [ -z "$_a_want" ]; then
         [ -s "$_a_file" ] && return 0
@@ -210,6 +410,9 @@ dl_attempt() {
         rm -f "$_a_file"
         return 1
       fi
+    elif [ "$_a_rc" -eq 2 ]; then
+      rm -f "$_a_file.wget-error"
+      return 2
     fi
     if grep -qiE 'bad address|unable to resolve|name resolution' \
          "$_a_file.wget-error" 2>/dev/null; then
@@ -218,7 +421,7 @@ dl_attempt() {
       echo "ingot: DNS lookup failed for this source; trying the next mirror" >&2
       return 1
     fi
-    rm -f "$_a_file.wget-error"
+    rm -f "$_a_file" "$_a_file.wget-error"
     _a_tries=$((_a_tries - 1))
     [ "$_a_tries" -gt 0 ] && { echo "ingot: transfer dropped; retrying ($_a_tries left)" >&2; sleep 2; }
   done
@@ -226,9 +429,11 @@ dl_attempt() {
   return 1
 }
 
-# dl() { ... } is kept verbatim: the gate extracts and inspects this function.
-dl() { # dl <file> <url> [size] [sha256]
-  dl_file=$1; dl_url=$2; dl_total=${3:-}; dl_want=${4:-}
+# dl <file> <url> [size] [sha256] [max-bytes]
+# Returns 2 when a source exceeded its byte cap, so callers can give the
+# configured-limit diagnostic instead of a generic network error.
+dl() {
+  dl_file=$1; dl_url=$2; dl_total=${3:-}; dl_want=${4:-}; dl_limit=${5:-}
   if [ -n "$dl_total" ]; then
     _dl_label=${dl_name:-$(basename "$dl_url")}
     echo "ingot: downloading $_dl_label ($(human_size "$dl_total"))" >&2
@@ -238,7 +443,10 @@ dl() { # dl <file> <url> [size] [sha256]
   fi
   for _dl_src in $(dl_sources "$dl_url"); do
     [ "$_dl_src" = "$dl_url" ] || echo "ingot: source $_dl_src" >&2
-    dl_attempt "$dl_file" "$_dl_src" "$dl_total" "$dl_want" && return 0
+    dl_attempt "$dl_file" "$_dl_src" "$dl_total" "$dl_want" "$dl_limit"
+    _dl_rc=$?
+    [ "$_dl_rc" -eq 0 ] && return 0
+    [ "$_dl_rc" -eq 2 ] && return 2
   done
   echo "ingot: download failed (${dl_name:-$dl_url})" >&2
   return 1
@@ -260,7 +468,7 @@ valid_name() { # valid_name <name>
 # carriage returns are stripped when records are written and read.
 valid_record_path() { # valid_record_path <relative-path>
   case "$1" in
-    ''|.|..|/*|*//*|*../*|../*|*/..|./*|*/./*|var/lib/ingot/*) return 1 ;;
+    ''|.|..|/*|*//*|*../*|../*|*/..|./*|*/./*|var/lib/ingot|var/lib/ingot/*) return 1 ;;
   esac
   case "$1" in *"$CR"*) return 1 ;; esac
   return 0
@@ -391,18 +599,124 @@ depends_of() { # depends_of <json-file> -> names, space separated
 # across users, and the fixed .installed.tmp path raced two concurrent installs.
 make_tmp() { # make_tmp <prefix> -> temp file path
   _mt_prefix=${1:-ingot}
-  mktemp "${TMPDIR:-/tmp}/$_mt_prefix.XXXXXX" 2>/dev/null \
-    || printf '%s/%s.%s.%s' "${TMPDIR:-/tmp}" "$_mt_prefix" "$$" "$(date +%s)"
+  _mt_dir=${TMPDIR:-/tmp}
+  if _mt_file=$(mktemp "$_mt_dir/$_mt_prefix.XXXXXX" 2>/dev/null); then
+    chmod 0600 "$_mt_file" 2>/dev/null || :
+    printf '%s\n' "$_mt_file"
+    return 0
+  fi
+  _mt_try=0
+  while [ "$_mt_try" -lt 20 ]; do
+    _mt_file="$_mt_dir/$_mt_prefix.$$.$(date +%s).$_mt_try"
+    if ( set -C; : > "$_mt_file" ) 2>/dev/null; then
+      chmod 0600 "$_mt_file" 2>/dev/null || :
+      printf '%s\n' "$_mt_file"
+      return 0
+    fi
+    _mt_try=$((_mt_try + 1))
+  done
+  return 1
+}
+
+# verify_signature <data-file> <signature-file>: RSA-SHA256 detached signature
+# against the embedded release key (or INGOT_TEST_PUBKEY in a scratch root).
+verify_signature() {
+  _vs_data=$1; _vs_sig=$2
+  [ -f "$_vs_data" ] && [ -f "$_vs_sig" ] || return 1
+  _vs_sigsize=$(file_size "$_vs_sig")
+  is_uint "$_vs_sigsize" || return 1
+  [ "$_vs_sigsize" -ge 64 ] && [ "$_vs_sigsize" -le "$MAX_SIG_BYTES" ] || return 1
+  if [ "$ROOT" != "/" ] && [ -n "${INGOT_TEST_PUBKEY:-}" ]; then
+    [ -r "$INGOT_TEST_PUBKEY" ] || return 1
+    openssl dgst -sha256 -verify "$INGOT_TEST_PUBKEY" \
+      -signature "$_vs_sig" "$_vs_data" >/dev/null 2>&1
+    return $?
+  fi
+  _vs_slot=1
+  while [ "$_vs_slot" -le 2 ]; do
+    _vs_key=$(make_tmp ingot-key) || return 1
+    if trusted_pubkey_pem "$_vs_slot" > "$_vs_key" 2>/dev/null && [ -s "$_vs_key" ]; then
+      if openssl dgst -sha256 -verify "$_vs_key" \
+          -signature "$_vs_sig" "$_vs_data" >/dev/null 2>&1; then
+        rm -f "$_vs_key"
+        return 0
+      fi
+    fi
+    rm -f "$_vs_key"
+    _vs_slot=$((_vs_slot + 1))
+  done
+  return 1
+}
+
+# fetch_verified_meta <dest> <url>: download metadata plus its detached .sig,
+# cap the size, and refuse anything whose signature does not verify.
+fetch_verified_meta() {
+  _fv_dest=$1; _fv_url=$2
+  _fv_sig="$_fv_dest.sig"
+  rm -f "$_fv_dest" "$_fv_sig"
+  dl "$_fv_dest" "$_fv_url" "" "" "$MAX_META_BYTES"
+  _fv_rc=$?
+  if [ "$_fv_rc" -ne 0 ]; then
+    if [ "$_fv_rc" -eq 2 ]; then
+      echo "ingot: metadata at $_fv_url is empty or too large; refusing" >&2
+    fi
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  _fv_size=$(file_size "$_fv_dest")
+  if ! is_uint "$_fv_size" || [ "$_fv_size" -lt 1 ] || [ "$_fv_size" -gt "$MAX_META_BYTES" ]; then
+    echo "ingot: metadata at $_fv_url is empty or too large; refusing" >&2
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  dl "$_fv_sig" "$_fv_url.sig" "" "" "$MAX_SIG_BYTES"
+  _fv_rc=$?
+  if [ "$_fv_rc" -ne 0 ]; then
+    if [ "$_fv_rc" -eq 2 ]; then
+      echo "ingot: signature at $_fv_url.sig has an unexpected size; refusing" >&2
+    else
+      echo "ingot: no signature available for $_fv_url; refusing" >&2
+    fi
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  _fv_size=$(file_size "$_fv_sig")
+  if ! is_uint "$_fv_size" || [ "$_fv_size" -lt 64 ] || [ "$_fv_size" -gt "$MAX_SIG_BYTES" ]; then
+    echo "ingot: signature at $_fv_url.sig has an unexpected size; refusing" >&2
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  if ! verify_signature "$_fv_dest" "$_fv_sig"; then
+    echo "ingot: metadata signature is missing or invalid for $_fv_url; refusing" >&2
+    rm -f "$_fv_dest" "$_fv_sig"
+    return 1
+  fi
+  rm -f "$_fv_sig"
+  return 0
+}
+
+repo_base() { # repo_base -> validated repo URL without trailing slashes
+  _rb_url=$repo_url
+  while :; do
+    case "$_rb_url" in
+      */) _rb_url=${_rb_url%/} ;;
+      *) break ;;
+    esac
+  done
+  if ! valid_url "$_rb_url"; then
+    echo "ingot: repo URL must be https and well formed: $_rb_url" >&2
+    return 1
+  fi
+  printf '%s\n' "$_rb_url"
 }
 
 fetch_meta() { # fetch_meta <name> -> prints a temp JSON file path, or nothing
   fetch_name=$1
   valid_name "$fetch_name" || return 1
+  fetch_repo=$(repo_base) || return 1
   fetch_idx=$(make_tmp ingot-index) || return 1
   dl_name=index
-  dl_name=index
-  if ! dl "$fetch_idx" "$repo_url/iso/copper/pkg/index.json"; then
-    dl_name=
+  if ! fetch_verified_meta "$fetch_idx" "$fetch_repo/iso/copper/pkg/index.json"; then
     dl_name=
     rm -f "$fetch_idx"
     return 1
@@ -415,9 +729,22 @@ fetch_meta() { # fetch_meta <name> -> prints a temp JSON file path, or nothing
   fi
   case $fetch_cat in *[!A-Za-z0-9._+-]*) echo "ingot: bad category for $fetch_name" >&2; return 1 ;; esac
   fetch_page=$(make_tmp ingot-page) || return 1
-  if ! dl "$fetch_page" "$repo_url/iso/copper/pkg/$fetch_cat/$fetch_name"; then
+  dl_name="$fetch_name"
+  if ! fetch_verified_meta "$fetch_page" "$fetch_repo/iso/copper/pkg/$fetch_cat/$fetch_name"; then
+    dl_name=
     rm -f "$fetch_page"
     return 1
+  fi
+  dl_name=
+  _fm_pname=$(jget name "$fetch_page")
+  if [ -z "$_fm_pname" ] || [ "$_fm_pname" != "$fetch_name" ]; then
+    echo "ingot: $fetch_name metadata names a different package; refusing" >&2
+    rm -f "$fetch_page"; return 1
+  fi
+  _fm_pcat=$(jget category "$fetch_page")
+  if [ -z "$_fm_pcat" ] || [ "$_fm_pcat" != "$fetch_cat" ]; then
+    echo "ingot: $fetch_name metadata names a different category; refusing" >&2
+    rm -f "$fetch_page"; return 1
   fi
   printf '%s\n' "$fetch_page"
 }
@@ -465,127 +792,822 @@ validate_manifest() { # validate_manifest <record>
   done
 }
 
-# Commit the manifest under a short-lived lock. One install process must not
-# report success after another one renamed (or failed to rename) its manifest.
-commit_manifest() { # commit_manifest <temp> <name>
-  _cm_tmp=$1; _cm_name=$2; _cm_lock="$MAN/.lock"
-  _cm_tries=0
-  while ! mkdir "$_cm_lock" 2>/dev/null; do
-    _cm_tries=$((_cm_tries + 1))
-    if [ "$_cm_tries" -ge 100 ]; then
-      echo "ingot: another install holds the manifest lock; try again" >&2
-      rm -f "$_cm_tmp"
-      return 1
-    fi
-    sleep 0.1
-  done
-  if ! mv -f "$_cm_tmp" "$MAN/$_cm_name.installed"; then
-    echo "ingot: could not commit the package record for $_cm_name" >&2
-    rm -f "$_cm_tmp"
-    rmdir "$_cm_lock" 2>/dev/null || :
-    return 1
-  fi
-  rmdir "$_cm_lock" 2>/dev/null || :
+# ---- durable transaction journal and owner-aware manifest lock ------------
+proc_start() { # proc_start <pid> -> /proc/<pid>/stat starttime (field 22)
+  [ -r "/proc/$1/stat" ] || return 1
+  awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null | grep -E '^[0-9]+$'
+}
+
+# The manifest lock is a directory containing an owner record (pid + process
+# start time). A lock whose owner is gone (or whose PID was reused) is stale:
+# the waiting command atomically moves it aside, verifies it moved the same
+# owner, and then recovers any transaction workspace left behind.
+LOCK_HELD=0
+LOCK_ACQUIRING=0
+
+lock_read_owner() { # sets _lo_pid/_lo_start from $MAN/.lock/owner
+  _lo_pid=; _lo_start=
+  [ -f "$MAN/.lock/owner" ] || return 1
+  while IFS='=' read -r _lo_k _lo_v; do
+    case "$_lo_k" in
+      pid) _lo_pid=$_lo_v ;;
+      start) _lo_start=$_lo_v ;;
+    esac
+  done < "$MAN/.lock/owner"
+  [ -n "$_lo_pid" ] || return 1
   return 0
 }
 
-# Payload paths are untrusted: absolute/'..'/control-char entries are rejected
-# before extraction. Mode bits like setuid/setgid/world-writable are not preserved;
-# the staged install normalizes modes before copying into the live tree.
-check_payload() { # check_payload <tarball> <name>
-  _cp_file=$1; _cp_name=$2
-  if ! tar -tzf "$_cp_file" >/dev/null 2>&1; then
+lock_stale() { # lock_stale <ownerless_grace:0|1>
+  if ! lock_read_owner; then
+    [ "${1:-0}" = 1 ] && return 0
+    return 1
+  fi
+  case "$_lo_pid" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_lo_pid" = "$$" ] && return 0
+  [ -d "/proc/$_lo_pid" ] || return 0
+  _ls_start=$(proc_start "$_lo_pid" 2>/dev/null || :)
+  [ -n "$_ls_start" ] || return 0
+  if [ -n "$_lo_start" ] && [ "$_ls_start" != "$_lo_start" ]; then
+    return 0
+  fi
+  return 1
+}
+
+lock_owner_matches_dir() { # <dir> <expected-pid> <expected-start>
+  _lm_dir=$1; _lm_pid=$2; _lm_start=$3
+  _lm_fpid=; _lm_fstart=
+  if [ -f "$_lm_dir/owner" ]; then
+    while IFS='=' read -r _lm_k _lm_v; do
+      case "$_lm_k" in
+        pid) _lm_fpid=$_lm_v ;;
+        start) _lm_fstart=$_lm_v ;;
+      esac
+    done < "$_lm_dir/owner"
+  fi
+  [ "$_lm_fpid" = "$_lm_pid" ] && [ "$_lm_fstart" = "$_lm_start" ]
+}
+
+acquire_lock() {
+  [ "${LOCK_HELD:-0}" = 1 ] && return 0
+  mkdir -p "$MAN" 2>/dev/null || return 1
+  _al_tries=0
+  _al_sleep=0.1
+  while :; do
+    LOCK_ACQUIRING=1
+    if mkdir "$MAN/.lock" 2>/dev/null; then
+      _al_start=$(proc_start "$$" 2>/dev/null || :)
+      if printf 'pid=%s\nstart=%s\n' "$$" "$_al_start" > "$MAN/.lock/owner" 2>/dev/null; then
+        LOCK_HELD=1
+        LOCK_ACQUIRING=0
+        if ! recover_transactions; then
+          echo "ingot: could not recover an interrupted transaction; refusing to continue" >&2
+          release_lock
+          return 1
+        fi
+        return 0
+      fi
+      rm -rf "$MAN/.lock" 2>/dev/null || :
+      LOCK_ACQUIRING=0
+      echo "ingot: could not record the manifest lock owner" >&2
+      return 1
+    fi
+    LOCK_ACQUIRING=0
+    _al_grace=0
+    [ "$_al_tries" -ge 20 ] && _al_grace=1
+    if lock_stale "$_al_grace"; then
+      _al_reap="$MAN/.lock.reap.$$.$_al_tries"
+      _al_ino=$(path_inode "$MAN/.lock")
+      if [ -n "$_al_ino" ] && mv "$MAN/.lock" "$_al_reap" 2>/dev/null; then
+        _al_reap_ino=$(path_inode "$_al_reap")
+        if [ "$_al_reap_ino" = "$_al_ino" ] \
+           && lock_owner_matches_dir "$_al_reap" "$_lo_pid" "$_lo_start"; then
+          rm -rf "$_al_reap" 2>/dev/null || :
+          continue
+        fi
+        # The lock changed hands between our check and the move. Restore it.
+        if [ ! -e "$MAN/.lock" ] && [ ! -L "$MAN/.lock" ]; then
+          mv "$_al_reap" "$MAN/.lock" 2>/dev/null || :
+        fi
+        sleep "$_al_sleep"
+        _al_tries=$((_al_tries + 1))
+        [ "$_al_tries" -lt 100 ] || { echo "ingot: another install holds the manifest lock; try again" >&2; return 1; }
+        continue
+      fi
+    fi
+    _al_tries=$((_al_tries + 1))
+    if [ "$_al_tries" -ge 100 ]; then
+      echo "ingot: another install holds the manifest lock; try again" >&2
+      return 1
+    fi
+    sleep "$_al_sleep"
+  done
+}
+
+release_lock() {
+  if [ "${LOCK_HELD:-0}" = 1 ] || [ "${LOCK_ACQUIRING:-0}" = 1 ]; then
+    if [ -f "$MAN/.lock/owner" ]; then
+      if grep -qx "pid=$$" "$MAN/.lock/owner" 2>/dev/null; then
+        rm -rf "$MAN/.lock" 2>/dev/null || :
+      fi
+    elif [ "${LOCK_ACQUIRING:-0}" = 1 ] && [ -d "$MAN/.lock" ]; then
+      # Trapped between mkdir and writing the owner record: this is our own
+      # fresh empty lock directory.
+      rm -rf "$MAN/.lock" 2>/dev/null || :
+    fi
+  fi
+  LOCK_HELD=0
+  LOCK_ACQUIRING=0
+}
+
+# Commit the manifest under the lock. The source must be inside the private
+# transaction workspace under $MAN so rename(2) is atomic on the same
+# filesystem; no cross-device copy can leave half a record at the destination.
+commit_manifest() { # commit_manifest <workspace-temp> <name>
+  _cm_tmp=$1; _cm_name=$2
+  _cm_own=0
+  if [ "${LOCK_HELD:-0}" != 1 ]; then
+    acquire_lock || { rm -f "$_cm_tmp"; return 1; }
+    _cm_own=1
+  fi
+  if ! mv -f "$_cm_tmp" "$MAN/$_cm_name.installed"; then
+    echo "ingot: could not commit the package record for $_cm_name" >&2
+    rm -f "$_cm_tmp"
+    [ "$_cm_own" = 1 ] && release_lock
+    return 1
+  fi
+  [ "$_cm_own" = 1 ] && release_lock
+  return 0
+}
+
+# True when the pending manifest rename is visible at its destination. The
+# pre-rename temp file disappears on success, and the digest guards against a
+# failed move that removed the temp without publishing the new record.
+txn_commit_visible() {
+  [ "${TXN_COMMITTING:-0}" = 1 ] || return 1
+  [ -n "${TXN_TMP:-}" ] && [ -n "${TXN_DEST:-}" ] || return 1
+  [ -n "${TXN_EXPECT_SHA:-}" ] || return 1
+  [ -n "${TXN_INO:-}" ] || return 1
+  [ ! -e "$TXN_TMP" ] || return 1
+  [ -f "$TXN_DEST" ] || return 1
+  [ "$(path_inode "$TXN_DEST")" = "$TXN_INO" ] || return 1
+  [ "$(sha256sum "$TXN_DEST" 2>/dev/null | awk '{print $1}')" = "$TXN_EXPECT_SHA" ]
+}
+
+# Payload paths are untrusted. Validate every member before extraction:
+# relative regular/dir/symlink entries only (no hardlinks, devices, fifos),
+# no control chars, no '..', no duplicate or file/symlink ancestor conflicts,
+# and nothing inside ingot's own database. The normalized member list is
+# written to <normalized-list-out> for manifest and staging use.
+check_payload() { # check_payload <tarball> <name> <normalized-list-out>
+  _cp_file=$1; _cp_name=$2; _cp_out=$3
+  _cp_names=$(make_tmp ingot-names) || return 1
+  _cp_types=$(make_tmp ingot-types) || return 1
+  if ! tar -tzf "$_cp_file" > "$_cp_names" 2>/dev/null; then
     echo "ingot: $_cp_name payload is not a readable tar.gz" >&2
-    return 1
+    rm -f "$_cp_names" "$_cp_types"; return 1
   fi
-  if tar -tzf "$_cp_file" 2>/dev/null \
-       | grep -E '(^/|(^|/)\.\.(/|$))' -q; then
-    echo "ingot: $_cp_name payload contains an absolute or '..' path; refusing" >&2
-    return 1
+  if [ "$(awk 'END { print NR }' "$_cp_names")" -lt 1 ]; then
+    echo "ingot: $_cp_name payload is empty; refusing" >&2
+    rm -f "$_cp_names" "$_cp_types"; return 1
   fi
-  if tar -tzf "$_cp_file" 2>/dev/null | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  if LC_ALL=C grep -q '[[:cntrl:]]' "$_cp_names"; then
     echo "ingot: $_cp_name payload contains a control character in a path; refusing" >&2
-    return 1
+    rm -f "$_cp_names" "$_cp_types"; return 1
   fi
-  tar -tvzf "$_cp_file" 2>/dev/null | awk '
+  if ! tar -tvzf "$_cp_file" 2>/dev/null | awk '
     {
       m = $1
-      if (length(m) != 10) { bad = 1; exit }
+      if (length(m) != 10) exit 1
       t = substr(m, 1, 1)
-      if (t != "-" && t != "d" && t != "l" && t != "h") { bad = 1; exit }
-      # Unsafe mode bits (setuid/setgid/world-writable) are stripped during staged install;
-      # refuse only unknown file types. (Symlinks report 0777 in tar.)
-    }
-    END { exit(bad ? 1 : 0) }
-  ' || {
+      if (t != "-" && t != "d" && t != "l") exit 1
+      print t
+    }' > "$_cp_types"; then
     echo "ingot: $_cp_name payload has an unsupported file type; refusing" >&2
-    return 1
-  }
+    rm -f "$_cp_names" "$_cp_types"; return 1
+  fi
+  if [ "$(awk 'END { print NR }' "$_cp_names")" != "$(awk 'END { print NR }' "$_cp_types")" ]; then
+    echo "ingot: $_cp_name payload listing is inconsistent; refusing" >&2
+    rm -f "$_cp_names" "$_cp_types"; return 1
+  fi
+  : > "$_cp_out" || { rm -f "$_cp_names" "$_cp_types" "$_cp_out"; return 1; }
+  if ! awk -v out="$_cp_out" '
+    FILENAME == ARGV[1] { kind_line[++nt] = $0; next }
+    {
+      t = kind_line[FNR]
+      raw = $0
+      name = raw
+      if (substr(name, 1, 2) == "./") name = substr(name, 3)
+      if (t == "d") {
+        if (substr(name, length(name), 1) == "/") name = substr(name, 1, length(name) - 1)
+      } else {
+        if (substr(name, length(name), 1) == "/") { bad = 1; exit 1 }
+      }
+      if (name == "" || name == ".") {
+        if (t == "d" && (raw == "." || raw == "./")) next
+        bad = 1; exit 1
+      }
+      if (name ~ /^\// || name ~ /\/\// || name ~ /(^|\/)\.\.?(\/|$)/) { bad = 1; exit 1 }
+      if (name == "var/lib/ingot" || name ~ /^var\/lib\/ingot\//) { bad = 1; exit 1 }
+      if (seen[name]++) { bad = 1; exit 1 }
+      kind[name] = t
+      order[++n] = name
+    }
+    END {
+      if (bad) exit 1
+      for (i = 1; i <= n; i++) {
+        p = order[i]
+        m = split(p, parts, "/")
+        pref = ""
+        for (j = 1; j < m; j++) {
+          pref = (j == 1) ? parts[1] : pref "/" parts[j]
+          if ((pref in kind) && kind[pref] != "d") { bad = 1; exit 1 }
+        }
+        if (kind[p] == "d") print p "/" > out
+        else print p > out
+      }
+      close(out)
+      exit 0
+    }
+  ' "$_cp_types" "$_cp_names"; then
+    echo "ingot: $_cp_name payload has an unsafe or conflicting path; refusing" >&2
+    rm -f "$_cp_names" "$_cp_types" "$_cp_out"; return 1
+  fi
+  rm -f "$_cp_names" "$_cp_types"
   return 0
+}
+
+valid_symlink_target() { # valid_symlink_target <link-dir-relative> <target>
+  awk -v dir="$1" -v target="$2" '
+    BEGIN {
+      if (target == "" || substr(target, 1, 1) == "/") exit 1
+      if (target ~ /[\001-\037\177]/) exit 1
+      n = 0
+      if (dir != "") {
+        m = split(dir, a, "/")
+        for (i = 1; i <= m; i++) if (a[i] != "" && a[i] != ".") n++
+      }
+      m = split(target, b, "/")
+      for (i = 1; i <= m; i++) {
+        if (b[i] == "" || b[i] == ".") continue
+        if (b[i] == "..") { n--; if (n < 0) exit 1 }
+        else n++
+      }
+      exit 0
+    }'
 }
 
 TAR_SAFE_XOPTS=
 if tar --help 2>&1 | grep -q -- '--no-same-permissions'; then
   TAR_SAFE_XOPTS='--no-same-owner --no-same-permissions'
+else
+  # busybox tar uses -o for "do not restore user:group".
+  TAR_SAFE_XOPTS='-o'
 fi
 
-# Extract into a staging tree first: a failed unpack must not leave a partly
-# unpacked payload behind while claiming "the install was not changed".
-stage_and_copy() { # stage_and_copy <payload> <manifest-temp> <name>
-  _sc_payload=$1; _sc_mf=$2; _sc_name=$3
-  _sc_stage="$ROOT/.ingot-stage.$$"
-  rm -rf "$_sc_stage" 2>/dev/null || return 1
-  mkdir -p "$_sc_stage" || return 1
-  ( cd "$_sc_stage" && umask 022 && tar -xzf "$_sc_payload" $TAR_SAFE_XOPTS ) || {
-    echo "ingot: unpacking $_sc_name failed; the install was not changed" >&2
-    rm -rf "$_sc_stage"
+# Extract into a private staging tree under the target root, then prove the
+# extracted objects match the validated member list. Symlink targets must stay
+# inside the staging root; modes are normalized; root installs get root:root.
+# On success STAGE_DIR names the validated tree.
+stage_payload() { # stage_payload <payload> <normalized-list> <name>
+  _sp_payload=$1; _sp_list=$2; _sp_name=$3
+  STAGE_DIR=
+  _sp_root=${ROOT%/}
+  _sp_stage=
+  if command -v mktemp >/dev/null 2>&1; then
+    _sp_stage=$(mktemp -d "$_sp_root/.ingot-stage.XXXXXX" 2>/dev/null) || _sp_stage=
+  fi
+  if [ -z "$_sp_stage" ]; then
+    _sp_try=0
+    while [ "$_sp_try" -lt 50 ]; do
+      _sp_stage="$_sp_root/.ingot-stage.$$.$(date +%s).$_sp_try"
+      if mkdir -m 0700 "$_sp_stage" 2>/dev/null; then break; fi
+      _sp_stage=
+      _sp_try=$((_sp_try + 1))
+    done
+    [ -n "$_sp_stage" ] || return 1
+  fi
+  chmod 0700 "$_sp_stage" 2>/dev/null || :
+  if ! ( cd "$_sp_stage" && umask 022 && tar -xzf "$_sp_payload" $TAR_SAFE_XOPTS ); then
+    echo "ingot: unpacking $_sp_name failed; the install was not changed" >&2
+    rm -rf "$_sp_stage"
     return 1
-  }
+  fi
 
-  # Normalise modes from the verified payload: dirs 0755, executable files
-  # 0755, everything else 0644. Symlinks keep their target, never their mode.
-  while IFS= read -r _sc_line; do
-    _sc_line=${_sc_line%"$CR"}
-    [ -n "$_sc_line" ] || continue
-    valid_record_path "$_sc_line" || continue
-    case $_sc_line in
-      */) chmod 0755 "$_sc_stage/$_sc_line" 2>/dev/null || : ;;
-      *)  [ -L "$_sc_stage/$_sc_line" ] && continue
-          if [ -x "$_sc_stage/$_sc_line" ]; then
-            chmod 0755 "$_sc_stage/$_sc_line" 2>/dev/null || :
-          else
-            chmod 0644 "$_sc_stage/$_sc_line" 2>/dev/null || :
+  if find "$_sp_stage" ! -type f ! -type d ! -type l 2>/dev/null | grep -q .; then
+    echo "ingot: $_sp_name payload contains a special file; refusing" >&2
+    rm -rf "$_sp_stage"; return 1
+  fi
+
+  _sp_bad=0
+  while IFS= read -r _sp_line; do
+    _sp_line=${_sp_line%"$CR"}
+    [ -n "$_sp_line" ] || continue
+    valid_record_path "$_sp_line" || { _sp_bad=1; break; }
+    case $_sp_line in
+      */)
+        _sp_rel=${_sp_line%/}
+        if [ -L "$_sp_stage/$_sp_rel" ] || [ ! -d "$_sp_stage/$_sp_rel" ]; then
+          _sp_bad=1; break
+        fi
+        chmod 0755 "$_sp_stage/$_sp_rel" 2>/dev/null || :
+        ;;
+      *)
+        _sp_rel=$_sp_line
+        if [ -L "$_sp_stage/$_sp_rel" ]; then
+          _sp_target=$(readlink "$_sp_stage/$_sp_rel") || { _sp_bad=1; break; }
+          _sp_linkdir=${_sp_rel%/*}
+          [ "$_sp_linkdir" = "$_sp_rel" ] && _sp_linkdir=
+          valid_symlink_target "$_sp_linkdir" "$_sp_target" || { _sp_bad=1; break; }
+          if [ "$(id -u)" -eq 0 ]; then
+            chown -h root:root "$_sp_stage/$_sp_rel" 2>/dev/null || :
           fi
-          ;;
+        elif [ -f "$_sp_stage/$_sp_rel" ]; then
+          if [ -x "$_sp_stage/$_sp_rel" ]; then
+            chmod 0755 "$_sp_stage/$_sp_rel" 2>/dev/null || :
+          else
+            chmod 0644 "$_sp_stage/$_sp_rel" 2>/dev/null || :
+          fi
+          if [ "$(id -u)" -eq 0 ]; then
+            chown root:root "$_sp_stage/$_sp_rel" 2>/dev/null || :
+          fi
+        else
+          _sp_bad=1; break
+        fi
+        ;;
     esac
-  done < "$_sc_mf"
-
-  # A root install must not leave user-owned executables in /usr.
-  if [ "$(id -u)" -eq 0 ]; then
-    while IFS= read -r _sc_line; do
-      _sc_line=${_sc_line%"$CR"}
-      [ -n "$_sc_line" ] || continue
-      valid_record_path "$_sc_line" || continue
-      if [ -L "$_sc_stage/$_sc_line" ]; then
-        chown -h root:root "$_sc_stage/$_sc_line" 2>/dev/null || :
-      else
-        chown root:root "$_sc_stage/$_sc_line" 2>/dev/null || :
-      fi
-    done < "$_sc_mf"
-  fi
-
-  if ! cp -a "$_sc_stage/." "$ROOT/"; then
-    echo "ingot: could not install $_sc_name into $ROOT" >&2
-    rm -rf "$_sc_stage"
+  done < "$_sp_list"
+  if [ "$_sp_bad" = 1 ]; then
+    echo "ingot: $_sp_name payload failed staging checks; refusing" >&2
+    rm -rf "$_sp_stage"
     return 1
   fi
-  rm -rf "$_sc_stage"
+  STAGE_DIR=$_sp_stage
+  return 0
+}
+
+# ---- write-ahead transaction journal --------------------------------------
+# Every change to the live tree is preceded by a checked journal record in a
+# private workspace under $MAN, and every backup has a stable name (old.N) so
+# recovery can tell "move never happened" from "move completed".
+journal_add_dir() { # journal_add_dir <dir> <kind> [fields...]
+  _jad_dir=$1; shift
+  [ -n "${1:-}" ] || return 1
+  [ -d "$_jad_dir" ] || return 1
+  _jad_line=$1; shift
+  for _jad_arg in "$@"; do
+    _jad_line="$_jad_line$TAB$_jad_arg"
+  done
+  printf '%s\n' "$_jad_line" >> "$_jad_dir/journal" || return 1
+  return 0
+}
+
+journal_add() {
+  journal_add_dir "$TXN_DIR" "$@"
+}
+
+journal_has_dir() { # <dir> <exact-line>
+  [ -f "$1/journal" ] || return 1
+  grep -Fqx -e "$2" "$1/journal" 2>/dev/null
+}
+
+txn_dir_has_backup_for_path() { # <dir> <path>
+  [ -f "$1/journal" ] || return 1
+  awk -F "$TAB" -v p="$2" '$1 == "backup" && $2 == p { f = 1 } END { exit(f ? 0 : 1) }' "$1/journal"
+}
+
+txn_dir_has_copy_for_path() { # <dir> <path>
+  [ -f "$1/journal" ] || return 1
+  awk -F "$TAB" -v p="$2" '$1 == "copy" && $2 == p { f = 1 } END { exit(f ? 0 : 1) }' "$1/journal"
+}
+
+# Allocate a fresh private workspace under $MAN. Never reuse or delete an
+# existing .txn.* directory: it may be the only copy of recovery backups.
+new_txn_dir() {
+  _nt_try=0
+  if command -v mktemp >/dev/null 2>&1; then
+    _nt_dir=$(mktemp -d "$MAN/.txn.XXXXXX" 2>/dev/null) || _nt_dir=
+    if [ -n "$_nt_dir" ] && [ -d "$_nt_dir" ]; then
+      chmod 0700 "$_nt_dir" 2>/dev/null || :
+      printf '%s\n' "$_nt_dir"
+      return 0
+    fi
+  fi
+  while [ "$_nt_try" -lt 50 ]; do
+    _nt_dir="$MAN/.txn.$$.$(date +%s).$_nt_try"
+    if mkdir -m 0700 "$_nt_dir" 2>/dev/null; then
+      printf '%s\n' "$_nt_dir"
+      return 0
+    fi
+    _nt_try=$((_nt_try + 1))
+  done
+  return 1
+}
+
+# Roll back one transaction workspace from its journal. Idempotent: completion
+# markers are appended so a second recovery run never deletes an original that
+# an earlier pass already restored. Returns 1 when restoration is incomplete;
+# the caller must keep the workspace in that case.
+rollback_txn_dir() { # rollback_txn_dir <workspace>
+  _rbd_dir=$1
+  _rbd_journal="$_rbd_dir/journal"
+  _rbd_fail=0
+  if [ ! -f "$_rbd_journal" ]; then
+    return 0
+  fi
+
+  # 1. Restore backed-up originals (symlinks included: test -e || -L).
+  while IFS="$TAB" read -r _rbd_kind _rbd_path _rbd_old; do
+    [ "$_rbd_kind" = backup ] || continue
+    [ -n "$_rbd_path" ] && [ -n "$_rbd_old" ] || { _rbd_fail=1; continue; }
+    _rbd_marker=$(printf 'rollback-restored%s%s' "$TAB" "$_rbd_old")
+    if journal_has_dir "$_rbd_dir" "$_rbd_marker"; then continue; fi
+    _rbd_bak="$_rbd_dir/$_rbd_old"
+    _rbd_dst="$ROOT/$_rbd_path"
+    if [ -e "$_rbd_bak" ] || [ -L "$_rbd_bak" ]; then
+      if [ -e "$_rbd_dst" ] || [ -L "$_rbd_dst" ]; then
+        if [ -d "$_rbd_dst" ] && [ ! -L "$_rbd_dst" ]; then
+          echo "ingot: could not restore $_rbd_path (destination is a directory)" >&2
+          _rbd_fail=1; continue
+        fi
+        if ! rm -f "$_rbd_dst"; then
+          echo "ingot: could not clear $_rbd_path before restoring it" >&2
+          _rbd_fail=1; continue
+        fi
+      fi
+      if ! mv "$_rbd_bak" "$_rbd_dst"; then
+        echo "ingot: could not restore $_rbd_path; backup kept at $_rbd_bak" >&2
+        _rbd_fail=1; continue
+      fi
+      if ! journal_add_dir "$_rbd_dir" rollback-restored "$_rbd_old"; then
+        echo "ingot: restored $_rbd_path but could not record it" >&2
+        _rbd_fail=1; continue
+      fi
+    else
+      if [ -e "$_rbd_dst" ] || [ -L "$_rbd_dst" ]; then
+        # The backup record is written before the move. If no copy was made
+        # either, the original never left the destination.
+        if txn_dir_has_copy_for_path "$_rbd_dir" "$_rbd_path"; then
+          echo "ingot: backup for $_rbd_path is missing from $_rbd_dir" >&2
+          _rbd_fail=1
+        fi
+      else
+        echo "ingot: backup for $_rbd_path is missing from $_rbd_dir" >&2
+        _rbd_fail=1
+      fi
+    fi
+  done < "$_rbd_journal"
+
+  # 2. Remove newly copied files (including partial copies) that had no backup.
+  # Paths that had a backup are owned by step 1: restoring the backup replaces
+  # the new copy, and a second pass must not delete the restored original.
+  while IFS="$TAB" read -r _rbd_kind _rbd_path _rbd_extra; do
+    [ "$_rbd_kind" = copy ] || continue
+    [ -n "$_rbd_path" ] || continue
+    if txn_dir_has_backup_for_path "$_rbd_dir" "$_rbd_path"; then continue; fi
+    _rbd_marker=$(printf 'rollback-removed-copy%s%s' "$TAB" "$_rbd_path")
+    if journal_has_dir "$_rbd_dir" "$_rbd_marker"; then continue; fi
+    _rbd_dst="$ROOT/$_rbd_path"
+    if [ -e "$_rbd_dst" ] || [ -L "$_rbd_dst" ]; then
+      if [ -d "$_rbd_dst" ] && [ ! -L "$_rbd_dst" ]; then
+        echo "ingot: could not remove $_rbd_path (directory) during rollback" >&2
+        _rbd_fail=1; continue
+      fi
+      if ! rm -f "$_rbd_dst"; then
+        echo "ingot: could not remove $_rbd_path during rollback" >&2
+        _rbd_fail=1; continue
+      fi
+    fi
+    if ! journal_add_dir "$_rbd_dir" rollback-removed-copy "$_rbd_path"; then
+      _rbd_fail=1
+    fi
+  done < "$_rbd_journal"
+
+  # 3. Remove directories created by this transaction, deepest first. Only
+  # directories with a post-mkdir marker are ours to remove.
+  _rbd_rev="$_rbd_dir/.rollback.newdirs.$$"
+  if awk -F "$TAB" '$1 == "newdir-created" { print $2 }' "$_rbd_journal" \
+       | awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' > "$_rbd_rev"; then
+    while IFS= read -r _rbd_path; do
+      [ -n "$_rbd_path" ] || continue
+      _rbd_marker=$(printf 'rollback-removed-dir%s%s' "$TAB" "$_rbd_path")
+      if journal_has_dir "$_rbd_dir" "$_rbd_marker"; then continue; fi
+      _rbd_dst="$ROOT/$_rbd_path"
+      if [ ! -e "$_rbd_dst" ] && [ ! -L "$_rbd_dst" ]; then
+        journal_add_dir "$_rbd_dir" rollback-removed-dir "$_rbd_path" || _rbd_fail=1
+        continue
+      fi
+      if [ -L "$_rbd_dst" ] || [ ! -d "$_rbd_dst" ]; then
+        echo "ingot: could not remove created directory $_rbd_path during rollback" >&2
+        _rbd_fail=1; continue
+      fi
+      if ! rmdir "$_rbd_dst" 2>/dev/null; then
+        echo "ingot: could not remove created directory $_rbd_path during rollback" >&2
+        _rbd_fail=1; continue
+      fi
+      if ! journal_add_dir "$_rbd_dir" rollback-removed-dir "$_rbd_path"; then
+        _rbd_fail=1
+      fi
+    done < "$_rbd_rev"
+  else
+    echo "ingot: could not read created directories during rollback" >&2
+    _rbd_fail=1
+  fi
+  rm -f "$_rbd_rev" 2>/dev/null || :
+  [ "$_rbd_fail" = 0 ]
+}
+
+txn_dir_record_info() { # extract latest publish/committed/pruned records
+  _tdr_name=; _tdr_sha=; _tdr_ino=; _tdr_committed=0; _tdr_pruned=0
+  [ -f "$1/journal" ] || return 1
+  while IFS="$TAB" read -r _tdr_kind _tdr_a _tdr_b _tdr_c; do
+    case "$_tdr_kind" in
+      publish)   _tdr_name=$_tdr_a; _tdr_sha=$_tdr_b; _tdr_ino=$_tdr_c ;;
+      committed) _tdr_name=$_tdr_a; _tdr_sha=$_tdr_b; _tdr_committed=1 ;;
+      pruned)    _tdr_pruned=1 ;;
+    esac
+  done < "$1/journal"
+  return 0
+}
+
+# A publication is committed only when the committed marker is present or the
+# destination is the very inode that was staged in the workspace (checked by
+# digest as well). Comparing only the digest would misread an untouched old
+# record that happens to have the same bytes as the pending one.
+txn_dir_is_committed() { # <dir>; committed marker or inode-visible publication
+  txn_dir_record_info "$1" || return 1
+  [ "$_tdr_committed" = 1 ] && return 0
+  [ -n "$_tdr_name" ] && [ -n "$_tdr_sha" ] && [ -n "$_tdr_ino" ] || return 1
+  valid_name "$_tdr_name" || return 1
+  _tdi_dest="$MAN/$_tdr_name.installed"
+  [ -f "$_tdi_dest" ] || return 1
+  [ "$(path_inode "$_tdi_dest")" = "$_tdr_ino" ] || return 1
+  [ "$(sha256sum "$_tdi_dest" 2>/dev/null | awk '{print $1}')" = "$_tdr_sha" ]
+}
+
+# Delete paths an old manifest listed that the new manifest dropped, unless
+# another installed package or the base image still owns them.
+prune_old_manifest() { # prune_old_manifest <name> <old-manifest>
+  _pom_name=$1; _pom_old=$2
+  _pom_mf="$MAN/$_pom_name.installed"
+  [ -f "$_pom_mf" ] || return 1
+  _pom_paths="$_pom_old.paths.$$"
+  if ! sed -n '2,$p' "$_pom_old" > "$_pom_paths"; then
+    rm -f "$_pom_paths" 2>/dev/null || :
+    return 1
+  fi
+  _pom_failed=0
+  while IFS= read -r _pom_line; do
+    _pom_line=${_pom_line%"$CR"}
+    _pom_line=${_pom_line#./}
+    [ -n "$_pom_line" ] || continue
+    case "$_pom_line" in */) continue ;; esac
+    valid_record_path "$_pom_line" || continue
+    if grep -Fqx -e "$_pom_line" "$_pom_mf" 2>/dev/null; then continue; fi
+    if ! safe_unlink "$_pom_line" "$_pom_mf"; then
+      _pom_failed=1
+    fi
+  done < "$_pom_paths"
+  rm -f "$_pom_paths" 2>/dev/null || :
+  [ "$_pom_failed" = 0 ]
+}
+
+# Called with the manifest lock held, before any new mutation. Reconciles
+# workspaces left by a killed/crashed installer: committed publications are
+# finalized, uncommitted ones are rolled back, and an incomplete rollback
+# keeps its workspace and blocks new work so no original is discarded.
+recover_transactions() {
+  for _rt_dir in "$MAN"/.txn.*; do
+    [ -d "$_rt_dir" ] || continue
+    [ -L "$_rt_dir" ] && continue
+    if [ ! -f "$_rt_dir/journal" ]; then
+      if [ -z "$(ls -A "$_rt_dir" 2>/dev/null)" ]; then
+        rm -rf "$_rt_dir" 2>/dev/null || :
+      fi
+      continue
+    fi
+    if txn_dir_is_committed "$_rt_dir"; then
+      txn_dir_record_info "$_rt_dir"
+      if [ -f "$_rt_dir/old.manifest" ] && [ "$_tdr_pruned" != 1 ]; then
+        if ! prune_old_manifest "$_tdr_name" "$_rt_dir/old.manifest"; then
+          echo "ingot: could not finish pruning old files for $_tdr_name; recovery data kept in $_rt_dir" >&2
+          return 1
+        fi
+        journal_add_dir "$_rt_dir" pruned "$_tdr_name" >/dev/null 2>&1 || :
+      fi
+      echo "ingot: finalized committed transaction in $_rt_dir" >&2
+      rm -rf "$_rt_dir" 2>/dev/null || {
+        echo "ingot: could not remove completed workspace $_rt_dir" >&2
+        return 1
+      }
+    else
+      echo "ingot: recovering interrupted transaction in $_rt_dir" >&2
+      if rollback_txn_dir "$_rt_dir"; then
+        rm -rf "$_rt_dir" 2>/dev/null || :
+      else
+        echo "ingot: rollback incomplete; recovery data kept in $_rt_dir" >&2
+        return 1
+      fi
+    fi
+  done
+  for _rt_stage in "$ROOT"/.ingot-stage.*; do
+    [ -d "$_rt_stage" ] || continue
+    [ -L "$_rt_stage" ] && continue
+    rm -rf "$_rt_stage" 2>/dev/null || :
+  done
+  return 0
+}
+
+# Make sure every existing ancestor of <rel> under $ROOT is a real directory,
+# never a symlink or plain file, creating missing directories with checked
+# write-ahead journal records so a failed transaction can remove them.
+ensure_dest_parents() { # ensure_dest_parents <rel>; needs TXN_DIR
+  _ep_rel=$1
+  _ep_dir=${_ep_rel%/*}
+  [ "$_ep_dir" = "$_ep_rel" ] && return 0
+  _ep_pref=
+  _ep_rest=$_ep_dir
+  while :; do
+    case "$_ep_rest" in
+      */*) _ep_part=${_ep_rest%%/*}; _ep_rest=${_ep_rest#*/} ;;
+      *)   _ep_part=$_ep_rest; _ep_rest= ;;
+    esac
+    if [ -z "$_ep_pref" ]; then _ep_pref=$_ep_part; else _ep_pref="$_ep_pref/$_ep_part"; fi
+    _ep_dst="$ROOT/$_ep_pref"
+    if [ -L "$_ep_dst" ]; then
+      echo "ingot: refusing to install through symlink $_ep_pref" >&2
+      return 1
+    elif [ -d "$_ep_dst" ]; then
+      :
+    elif [ -e "$_ep_dst" ]; then
+      echo "ingot: refusing to install through non-directory $_ep_pref" >&2
+      return 1
+    else
+      if ! journal_add newdir "$_ep_pref"; then
+        echo "ingot: could not record new directory $_ep_pref" >&2
+        return 1
+      fi
+      if ! mkdir "$_ep_dst"; then
+        return 1
+      fi
+      chmod 0755 "$_ep_dst" 2>/dev/null || :
+      if ! journal_add newdir-created "$_ep_pref"; then
+        rmdir "$_ep_dst" 2>/dev/null || :
+        echo "ingot: could not record created directory $_ep_pref" >&2
+        return 1
+      fi
+    fi
+    [ -n "$_ep_rest" ] || break
+  done
+  return 0
+}
+
+# Undo a partial transaction: restore displaced originals, drop copied files,
+# remove directories this transaction created. If restoration is incomplete the
+# workspace is preserved (TXN_PRESERVE=1) and must not be deleted.
+rollback_txn() {
+  [ "${TXN_ACTIVE:-0}" = 1 ] || return 0
+  if [ -z "${TXN_DIR:-}" ] || [ ! -d "$TXN_DIR" ]; then
+    echo "ingot: transaction workspace is missing; cannot roll back" >&2
+    TXN_ACTIVE=0
+    TXN_PRESERVE=1
+    return 1
+  fi
+  if rollback_txn_dir "$TXN_DIR"; then
+    TXN_ACTIVE=0
+    return 0
+  fi
+  TXN_PRESERVE=1
+  echo "ingot: rollback incomplete; recovery data kept in $TXN_DIR" >&2
+  return 1
+}
+
+# Shared end-of-transaction cleanup: keep the workspace when rollback could
+# not restore everything, otherwise remove it; always release lock and staging.
+preserve_or_remove_txn() {
+  if [ "${TXN_PRESERVE:-0}" = 1 ] && [ -n "${TXN_DIR:-}" ]; then
+    echo "ingot: transaction recovery data kept in $TXN_DIR" >&2
+  elif [ -n "${TXN_DIR:-}" ]; then
+    rm -rf "$TXN_DIR" 2>/dev/null || :
+  fi
+  release_lock
+  [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
+  [ -n "${_ci_list:-}" ] && rm -f "$_ci_list"
+  _ci_list=
+  TXN_DIR=; STAGE_DIR=; MANIFEST_LIST=; TXN_NAME=
+  TXN_ACTIVE=0; TXN_COMMITTING=0; TXN_PRESERVE=0
+  TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=; TXN_INO=
+}
+
+install_cleanup() {
+  if [ "${TXN_ACTIVE:-0}" = 1 ]; then
+    if txn_commit_visible; then
+      echo "ingot: package record committed; installed files kept" >&2
+      if [ -n "${TXN_DIR:-}" ] && [ -n "${TXN_NAME:-}" ] \
+         && [ -n "${TXN_EXPECT_SHA:-}" ]; then
+        journal_add_dir "$TXN_DIR" committed "$TXN_NAME" "$TXN_EXPECT_SHA" \
+          >/dev/null 2>&1 || :
+      fi
+      TXN_ACTIVE=0
+      TXN_COMMITTING=0
+    else
+      echo "ingot: install interrupted; rolling back" >&2
+      rollback_txn || :
+    fi
+  fi
+  preserve_or_remove_txn
+}
+
+# Copy the staged tree into $ROOT entry by entry. Existing destination files
+# and symlinks are moved into a backup directory before replacement; any error
+# rolls every replaced/created path back. The caller holds the manifest lock.
+txn_apply() { # txn_apply <name>
+  _ta_name=$1
+  _ta_seq=0
+  _ta_failed=0
+  # Directories first so parents exist and can be created safely.
+  while IFS= read -r _ta_line; do
+    _ta_line=${_ta_line%"$CR"}
+    case "$_ta_line" in
+      */) ;;
+      *) continue ;;
+    esac
+    _ta_rel=${_ta_line%/}
+    [ -n "$_ta_rel" ] || continue
+    ensure_dest_parents "$_ta_rel" || { _ta_failed=1; break; }
+    _ta_dst="$ROOT/$_ta_rel"
+    if [ -L "$_ta_dst" ]; then
+      echo "ingot: refusing to replace symlink directory $_ta_rel" >&2
+      _ta_failed=1; break
+    elif [ -d "$_ta_dst" ]; then
+      :
+    elif [ -e "$_ta_dst" ]; then
+      echo "ingot: refusing to replace non-directory $_ta_rel" >&2
+      _ta_failed=1; break
+    else
+      if ! journal_add newdir "$_ta_rel"; then
+        echo "ingot: could not record new directory $_ta_rel" >&2
+        _ta_failed=1; break
+      fi
+      if ! mkdir "$_ta_dst"; then
+        _ta_failed=1; break
+      fi
+      chmod 0755 "$_ta_dst" 2>/dev/null || :
+      if ! journal_add newdir-created "$_ta_rel"; then
+        rmdir "$_ta_dst" 2>/dev/null || :
+        echo "ingot: could not record created directory $_ta_rel" >&2
+        _ta_failed=1; break
+      fi
+    fi
+  done < "$MANIFEST_LIST"
+  # Then regular files and symlinks. Each live change is preceded by a
+  # checked journal record: backup intent (with the stable old.N name) before
+  # displacing an original, copy intent before writing the replacement.
+  if [ "$_ta_failed" = 0 ]; then
+    while IFS= read -r _ta_line; do
+      _ta_line=${_ta_line%"$CR"}
+      [ -n "$_ta_line" ] || continue
+      case "$_ta_line" in */) continue ;; esac
+      _ta_rel=$_ta_line
+      ensure_dest_parents "$_ta_rel" || { _ta_failed=1; break; }
+      _ta_dst="$ROOT/$_ta_rel"
+      if [ -d "$_ta_dst" ] && [ ! -L "$_ta_dst" ]; then
+        echo "ingot: refusing to replace directory $_ta_rel with a file" >&2
+        _ta_failed=1; break
+      fi
+      if [ -L "$_ta_dst" ] || [ -e "$_ta_dst" ]; then
+        _ta_seq=$((_ta_seq + 1))
+        _ta_old="old.$_ta_seq"
+        if ! journal_add backup "$_ta_rel" "$_ta_old"; then
+          echo "ingot: could not record a backup path for $_ta_rel" >&2
+          _ta_failed=1; break
+        fi
+        if ! mv "$_ta_dst" "$TXN_DIR/$_ta_old"; then
+          echo "ingot: could not back up $_ta_rel" >&2
+          _ta_failed=1; break
+        fi
+      fi
+      if ! journal_add copy "$_ta_rel"; then
+        echo "ingot: could not record the install path for $_ta_rel" >&2
+        _ta_failed=1; break
+      fi
+      if ! cp -a "$STAGE_DIR/$_ta_rel" "$_ta_dst"; then
+        echo "ingot: could not install $_ta_rel into $ROOT" >&2
+        _ta_failed=1; break
+      fi
+    done < "$MANIFEST_LIST"
+  fi
+  if [ "$_ta_failed" = 1 ]; then
+    echo "ingot: could not install $_ta_name into $ROOT; rolling back" >&2
+    rollback_txn || :
+    return 1
+  fi
   return 0
 }
 
 # ---- commands -------------------------------------------------------------
 
-cmd_install() { # cmd_install <name> [force] — force installs over an existing tree
+cmd_install() { # cmd_install <name> [force] - force installs over an existing tree
   name=$1
   force=${2:-}
   valid_name "$name" || { echo "ingot: invalid package name '$name'" >&2; return 1; }
@@ -594,14 +1616,28 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     echo "ingot: $name is already installed"
     return 0
   fi
-  mkdir -p "$MAN"
+  mkdir -p "$MAN" 2>/dev/null || return 1
+
+  STAGE_DIR=; TXN_DIR=; TXN_ACTIVE=0; MANIFEST_LIST=; TXN_NAME=
+  TXN_COMMITTING=0; TXN_PRESERVE=0
+  TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=; TXN_INO=
+  _ci_list=
+  trap 'install_cleanup' EXIT
+  trap 'install_cleanup; exit 1' HUP INT TERM
+
+  _ci_depth=${INGOT_INSTALL_DEPTH:-0}
+  if ! is_uint "$_ci_depth" || [ "$_ci_depth" -ge "$MAX_DEP_DEPTH" ]; then
+    echo "ingot: dependency nesting too deep for $name; refusing" >&2
+    return 1
+  fi
 
   meta=$(fetch_meta "$name") || return 1
 # $meta is a private temp file; every exit path below removes it.
 
   url=$(jget url "$meta")
-  if [ -z "$url" ] || printf '%s' "$url" | grep -q '[[:space:]]'; then
-    echo "ingot: $name metadata has no usable 'url'" >&2; rm -f "$meta"; return 1
+  if [ -z "$url" ] || ! valid_url "$url"; then
+    echo "ingot: $name metadata has no usable https 'url'; refusing" >&2
+    rm -f "$meta"; return 1
   fi
   want=$(jget sha256 "$meta")
   if ! printf '%s' "$want" | grep -E -q '^[0-9a-fA-F]{64}$'; then
@@ -609,8 +1645,14 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     rm -f "$meta"; return 1
   fi
   version=$(jget version "$meta")
-  if [ -z "$version" ] || printf '%s' "$version" | grep -q '[[:space:]|]'; then
+  if [ -z "$version" ] || [ "${#version}" -gt 128 ] \
+     || printf '%s' "$version" | LC_ALL=C grep -q '[[:space:][:cntrl:]|]'; then
     echo "ingot: $name metadata has an invalid version" >&2; rm -f "$meta"; return 1
+  fi
+  size=$(jget size "$meta")
+  if ! valid_size "$size"; then
+    echo "ingot: $name metadata has an invalid size; refusing" >&2
+    rm -f "$meta"; return 1
   fi
 
 # Dependencies first, depth-first; the subshell is load-bearing because POSIX sh
@@ -621,17 +1663,25 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
     for dep in $deps; do
       [ -n "$dep" ] || continue
       valid_name "$dep" || { echo "ingot: $name has an invalid dependency '$dep'" >&2; rm -f "$meta"; return 1; }
-# A dependency is never forced; the installed guard must still stop recursion.
-      ( force=; cmd_install "$dep" ) || { rm -f "$meta"; return 1; }
+# A dependency is never forced; the installed guard must still stop recursion,
+# and INGOT_INSTALL_DEPTH caps dependency cycles that never reach a leaf.
+      ( force=; INGOT_INSTALL_DEPTH=$(( _ci_depth + 1 )); export INGOT_INSTALL_DEPTH; cmd_install "$dep" ) \
+        || { rm -f "$meta"; return 1; }
     done
   fi
 
 # Fetch from the REAL url in the JSON; size draws a bar, sha256 is checked at
 # each source so a mirror serving an error page falls through to the next one.
+# The signed size is also the cumulative transfer cap for the payload.
   payload=$(make_tmp ingot-payload) || { rm -f "$meta"; return 1; }
-  size=$(jget size "$meta")
   echo "ingot: installing $name $version" >&2
-  if ! dl "$payload" "$url" "$size" "$want"; then
+  if ! dl "$payload" "$url" "$size" "$want" "$size"; then
+    rm -f "$meta" "$payload"; return 1
+  fi
+
+  _ci_actual=$(file_size "$payload")
+  if ! is_uint "$_ci_actual" || [ "$_ci_actual" -ne "$size" ]; then
+    echo "ingot: $name payload size does not match metadata; refusing" >&2
     rm -f "$meta" "$payload"; return 1
   fi
 
@@ -647,55 +1697,142 @@ cmd_install() { # cmd_install <name> [force] — force installs over an existing
   fi
   [ -t 2 ] && echo "ingot: checksum ok" >&2
 
-  check_payload "$payload" "$name" || { rm -f "$meta" "$payload"; return 1; }
+  _ci_list=$(make_tmp "ingot-$name-list") || { rm -f "$meta" "$payload"; return 1; }
+  if ! check_payload "$payload" "$name" "$_ci_list"; then
+    rm -f "$meta" "$payload" "$_ci_list"; _ci_list=
+    return 1
+  fi
 
-# Manifest first, via mktemp + locked rename: interrupted installs must not
-# claim success, and two concurrent installs cannot clobber one another.
-  mf_tmp=$(make_tmp "ingot-$name-manifest") || { rm -f "$meta" "$payload"; return 1; }
-  {
-    printf '%s|%s|%s|%s\n' "$name" "$version" "$url" "$want"
-    tar -tzf "$payload" 2>/dev/null | sed 's|^\./||' | tr -d '\r'
-  } > "$mf_tmp"
+# Hold the manifest lock from before the first mutation through staging,
+# snapshot, copy, manifest rename and prune. acquire_lock reconciles any
+# interrupted transaction (and stale lock) before we proceed.
+  if ! acquire_lock; then
+    rm -f "$meta" "$payload" "$_ci_list"; _ci_list=
+    return 1
+  fi
+  if [ -f "$MAN/$name.installed" ] && [ -z "$force" ]; then
+    echo "ingot: $name is already installed"
+    release_lock
+    rm -f "$meta" "$payload" "$_ci_list"; _ci_list=
+    return 0
+  fi
+  if ! stage_payload "$payload" "$_ci_list" "$name"; then
+    release_lock
+    rm -f "$meta" "$payload" "$_ci_list"; _ci_list=
+    return 1
+  fi
+  rm -f "$payload" "$meta"
+  payload=; meta=
 
-# Keep the old list to prune files the new payload omits.
+# Every transaction gets a fresh private workspace; an existing .txn.* may be
+# the only copy of an interrupted operation and is never reused or deleted.
+  _ci_txn=$(new_txn_dir) || _ci_txn=
+  if [ -z "$_ci_txn" ]; then
+    echo "ingot: could not create the transaction workspace" >&2
+    rm -f "$_ci_list"; _ci_list=
+    preserve_or_remove_txn
+    return 1
+  fi
+  TXN_DIR=$_ci_txn
+  if ! { : > "$TXN_DIR/journal" && journal_add begin "$name"; }; then
+    echo "ingot: could not initialise the transaction journal" >&2
+    rm -f "$_ci_list"; _ci_list=
+    preserve_or_remove_txn
+    return 1
+  fi
+# Snapshot the old record under the lock so it reflects the manifest being
+# replaced; keep it in the workspace to prune files the new payload omits.
   oldmf=
-  if [ -n "$force" ] && [ -f "$MAN/$name.installed" ]; then
-    oldmf=$(make_tmp "ingot-$name-old") || oldmf=
-    if [ -n "$oldmf" ]; then
-      cp "$MAN/$name.installed" "$oldmf" || oldmf=
+  if [ -f "$MAN/$name.installed" ]; then
+    if ! cp "$MAN/$name.installed" "$TXN_DIR/old.manifest"; then
+      echo "ingot: could not snapshot the old package record for $name" >&2
+      rm -f "$_ci_list"; _ci_list=
+      preserve_or_remove_txn
+      return 1
     fi
+    oldmf="$TXN_DIR/old.manifest"
   fi
+# The pending manifest is written inside the same-filesystem workspace so the
+# final rename is atomic; it never lives on a separate /tmp mount.
+  if ! {
+    printf '%s|%s|%s|%s\n' "$name" "$version" "$url" "$want"
+    cat "$_ci_list"
+  } > "$TXN_DIR/manifest.new"; then
+    echo "ingot: could not write the package record for $name" >&2
+    rm -f "$_ci_list"; _ci_list=
+    preserve_or_remove_txn
+    return 1
+  fi
+  TXN_TMP="$TXN_DIR/manifest.new"
+  TXN_DEST="$MAN/$name.installed"
+  TXN_EXPECT_SHA=$(sha256sum "$TXN_TMP" 2>/dev/null | awk '{print $1}')
+  TXN_INO=$(path_inode "$TXN_TMP")
+  if [ -z "$TXN_EXPECT_SHA" ] || [ -z "$TXN_INO" ]; then
+    echo "ingot: could not fingerprint the package record for $name" >&2
+    TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=; TXN_INO=
+    rm -f "$_ci_list"; _ci_list=
+    preserve_or_remove_txn
+    return 1
+  fi
+  TXN_NAME=$name
+  TXN_ACTIVE=1
+  MANIFEST_LIST=$_ci_list
 
-# Every fallible step ran before this line, so a failed transfer cannot turn an
-# update into an uninstall. Files land from a staged tree, not directly in /.
-  if ! stage_and_copy "$payload" "$mf_tmp" "$name"; then
-    rm -f "$meta" "$payload" "$mf_tmp" "$oldmf"
+  if ! txn_apply "$name"; then
+    rm -f "$_ci_list"; _ci_list=
+    preserve_or_remove_txn
     return 1
   fi
 
-  if ! commit_manifest "$mf_tmp" "$name"; then
-# The payload may already be on disk, but the old record is still authoritative.
-    rm -f "$meta" "$payload" "$oldmf"
+# Record the pending publication (digest and staged inode) before the single
+# atomic rename. Recovery uses the inode to tell a published record from an
+# untouched old record that happens to contain identical bytes.
+  if ! journal_add publish "$name" "$TXN_EXPECT_SHA" "$TXN_INO"; then
+    echo "ingot: could not record the package record publication for $name" >&2
+    rollback_txn || :
+    rm -f "$_ci_list"; _ci_list=
+    preserve_or_remove_txn
     return 1
+  fi
+  TXN_COMMITTING=1
+  if ! commit_manifest "$TXN_TMP" "$name"; then
+    if txn_commit_visible; then
+      journal_add committed "$name" "$TXN_EXPECT_SHA" >/dev/null 2>&1 || :
+      TXN_ACTIVE=0
+      TXN_COMMITTING=0
+      TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=; TXN_INO=
+    else
+      TXN_COMMITTING=0
+      TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=; TXN_INO=
+      rollback_txn || :
+      rm -f "$_ci_list"; _ci_list=
+      preserve_or_remove_txn
+      return 1
+    fi
+  else
+    if ! journal_add committed "$name" "$TXN_EXPECT_SHA"; then
+      echo "ingot: could not record the committed state for $name; recovery data kept" >&2
+      TXN_PRESERVE=1
+    fi
+    TXN_ACTIVE=0
+    TXN_COMMITTING=0
+    TXN_TMP=; TXN_DEST=; TXN_EXPECT_SHA=; TXN_INO=
   fi
 
 # Prune paths the old version shipped but the new one does not; never delete a
 # path another installed record (or the base image) still claims. Directories
 # stay since another package may still use them.
   if [ -n "$oldmf" ]; then
-    sed -n '2,$p' "$oldmf" | while IFS= read -r line; do
-      line=${line%"$CR"}
-      line=${line#./}
-      [ -n "$line" ] || continue
-      case "$line" in */) continue ;; esac
-      valid_record_path "$line" || continue
-      grep -Fqx -e "$line" "$MAN/$name.installed" 2>/dev/null && continue
-      safe_unlink "$line" "$MAN/$name.installed"
-    done
-    rm -f "$oldmf"
+    if ! prune_old_manifest "$name" "$oldmf"; then
+      echo "ingot: could not finish pruning old files for $name; recovery data kept in $TXN_DIR" >&2
+      TXN_PRESERVE=1
+    else
+      journal_add pruned "$name" >/dev/null 2>&1 || TXN_PRESERVE=1
+    fi
   fi
 
-  rm -f "$meta" "$payload"
+  rm -f "$_ci_list"; _ci_list=
+  preserve_or_remove_txn
   echo "ingot: installed $name"
 
   fastfetch_branding "$name"
@@ -756,20 +1893,53 @@ COPPER_CONFIG
   return 0
 }
 
+# Release the manifest lock and any temporary list if removal is interrupted.
+remove_cleanup() {
+  [ -n "${_rm_lines:-}" ] && rm -f "$_rm_lines"
+  _rm_lines=
+  release_lock
+}
+
 cmd_remove() { # cmd_remove <name>
   name=$1
   valid_name "$name" || { echo "ingot: invalid package name '$name'" >&2; return 1; }
   require_root remove || return 1
-  mf="$MAN/$name.installed"
-  [ -f "$mf" ] || { echo "ingot: $name is not installed" >&2; return 1; }
-  validate_manifest "$mf" || {
-    echo "ingot: $name has a damaged record; refusing to delete files" >&2
+  mkdir -p "$MAN" 2>/dev/null || return 1
+  _rm_lines=
+  trap 'remove_cleanup' EXIT
+  trap 'remove_cleanup; exit 1' HUP INT TERM
+  if ! acquire_lock; then
+    remove_cleanup
+    trap - EXIT HUP INT TERM
     return 1
-  }
+  fi
+  mf="$MAN/$name.installed"
+  if [ ! -f "$mf" ]; then
+    echo "ingot: $name is not installed" >&2
+    remove_cleanup
+    trap - EXIT HUP INT TERM
+    return 1
+  fi
+  if ! validate_manifest "$mf"; then
+    echo "ingot: $name has a damaged record; refusing to delete files" >&2
+    remove_cleanup
+    trap - EXIT HUP INT TERM
+    return 1
+  fi
 # Reverse order puts files before their dirs. Directories stay: another
 # package may still hold files there. Shared/base-owned files stay too.
-  _rm_lines=$(make_tmp ingot-remove) || return 1
-  sed -n '2,$p' "$mf" | awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' > "$_rm_lines"
+  _rm_lines=$(make_tmp ingot-remove) || _rm_lines=
+  if [ -z "$_rm_lines" ]; then
+    remove_cleanup
+    trap - EXIT HUP INT TERM
+    return 1
+  fi
+  if ! sed -n '2,$p' "$mf" | awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) print a[i] }' > "$_rm_lines"; then
+    echo "ingot: could not prepare the removal list for $name" >&2
+    remove_cleanup
+    trap - EXIT HUP INT TERM
+    return 1
+  fi
   while IFS= read -r line; do
     line=${line%"$CR"}
     line=${line#./}
@@ -778,9 +1948,30 @@ cmd_remove() { # cmd_remove <name>
     valid_record_path "$line" || continue
     safe_unlink "$line" "$mf"
   done < "$_rm_lines"
-  rm -f "$_rm_lines"
+  rm -f "$_rm_lines"; _rm_lines=
   rm -f "$mf"
   echo "ingot: removed $name"
+  remove_cleanup
+  trap - EXIT HUP INT TERM
+  return 0
+}
+
+cmd_index() { # cmd_index — print the signed package index to stdout
+  _idx_repo=$(repo_base) || return 1
+  _idx_tmp=$(make_tmp ingot-index) || return 1
+  dl_name=index
+  if ! fetch_verified_meta "$_idx_tmp" "$_idx_repo/iso/copper/pkg/index.json"; then
+    dl_name=
+    rm -f "$_idx_tmp"
+    return 1
+  fi
+  dl_name=
+  if ! cat "$_idx_tmp"; then
+    rm -f "$_idx_tmp"
+    return 1
+  fi
+  rm -f "$_idx_tmp"
+  return 0
 }
 
 cmd_info() { # cmd_info <name> — show the package's JSON then clean up
@@ -797,9 +1988,13 @@ cmd_search() { # cmd_search <term> — names+groups matching, straight from inde
 # Match names literally with -F -e: a '-' or '[' term is not a grep option or
 # regex, and the temp path cannot be steered by a '/'.
   tmp=$(make_tmp ingot-search) || return 1
-  if ! dl "$tmp" "$repo_url/iso/copper/pkg/index.json"; then
+  _search_repo=$(repo_base) || { rm -f "$tmp"; return 1; }
+  dl_name=index
+  if ! fetch_verified_meta "$tmp" "$_search_repo/iso/copper/pkg/index.json"; then
+    dl_name=
     rm -f "$tmp"; return 1
   fi
+  dl_name=
   grep -iF -e "$term" < "$tmp" | sed 's/[{}",:]//g' || true
   rm -f "$tmp"
 }
@@ -904,7 +2099,7 @@ bulk() { # bulk <command> <name>...
 }
 
 usage() {
-  echo "usage: ingot <install|remove|update|reinstall|inspect|info|search|list> <name>..."
+  echo "usage: ingot <install|remove|update|reinstall|inspect|info|search|index|list> <name>..."
   echo "  install  <name>... fetch each one's JSON from the repo, download the"
   echo "                   real payload, verify sha256, unpack into $ROOT"
   echo "  remove   <name>... delete the files those installs recorded"
@@ -914,6 +2109,7 @@ usage() {
   echo "  inspect  <name>  show the installed record: version, url, sha256, files"
   echo "  info     <name>  print the package's JSON from the repo"
   echo "  search   <term>  grep the package index"
+  echo "  index            print the verified package index JSON"
   echo "  list             list installed packages and versions"
   echo
   echo "install/remove/update/reinstall write into / and need root:"
@@ -931,6 +2127,7 @@ case "$1" in
   inspect)    [ $# -eq 2 ] || { usage; exit 1; }; cmd_inspect "$2" ;;
   info)       [ $# -eq 2 ] || { usage; exit 1; }; cmd_info "$2" ;;
   search)     [ $# -eq 2 ] || { usage; exit 1; }; cmd_search "$2" ;;
+  index)      [ $# -eq 1 ] || { usage; exit 1; }; cmd_index ;;
   list)       [ $# -eq 1 ] || { usage; exit 1; }; cmd_list ;;
   *)          usage; exit 1 ;;
 esac

@@ -11,6 +11,28 @@ if ! command -v nmcli >/dev/null 2>&1; then
     exit 1
 fi
 
+# A signal during a hidden password prompt must not leave the terminal with
+# echo disabled or in another altered state for the shell that resumes
+# afterwards. Capture the terminal's original settings only when stdin really
+# is a terminal, and restore that exact state; piped input never touches stty.
+TTY_SAVED=
+save_tty() {
+    TTY_SAVED=
+    if [ -t 0 ]; then
+        TTY_SAVED=$(stty -g 2>/dev/null) || TTY_SAVED=
+    fi
+}
+restore_tty() {
+    if [ -n "$TTY_SAVED" ]; then
+        stty "$TTY_SAVED" 2>/dev/null || true
+        TTY_SAVED=
+    fi
+}
+trap restore_tty EXIT
+trap 'restore_tty; exit 129' HUP
+trap 'restore_tty; exit 130' INT
+trap 'restore_tty; exit 143' TERM
+
 wait_for_service() {
     unit=$1
     i=0
@@ -29,6 +51,18 @@ if ! systemctl is-active --quiet NetworkManager; then
         exit 1
     fi
 fi
+
+profile_name_exists() {
+    nmcli -t -f NAME connection show 2>/dev/null | grep -Fxq "$1"
+}
+
+unique_profile_name() {
+    name=$1
+    while profile_name_exists "$name"; do
+        name="${name}x"
+    done
+    printf '%s' "$name"
+}
 
 wifi_device() {
     nmcli -t -f DEVICE,TYPE device status | awk -F: '$2 == "wifi" { print $1; exit }'
@@ -68,6 +102,9 @@ while :; do
             [ -n "$ssid" ] || continue
             echo "NetworkManager will ask for a password if needed."
             if nmcli --ask device wifi connect "$ssid" ifname "$dev"; then
+                # The station join replaces any AP on this radio; do not leave
+                # stale hotspot forwarding permission behind.
+                copper-hotspot-auth clear >/dev/null 2>&1 || true
                 echo "Connected to $ssid."
             else
                 echo "Could not connect to $ssid. You can retry or choose another option."
@@ -77,25 +114,96 @@ while :; do
             printf 'Hotspot name (SSID): '
             IFS= read -r ssid || exit 0
             [ -n "$ssid" ] || continue
-            printf 'Hotspot password (at least 8 characters): '
-            stty -echo
-            IFS= read -r password || { stty echo; exit 0; }
-            stty echo
-            printf '\n'
-            if [ "${#password}" -lt 8 ]; then
-                echo "Password must contain at least 8 characters."
+            case "$ssid" in
+                *[[:cntrl:]]*)
+                    echo "Hotspot name must be printable text."
+                    continue ;;
+            esac
+            if [ "$(printf '%s' "$ssid" | LC_ALL=C wc -c)" -gt 32 ]; then
+                echo "Hotspot name is longer than 32 bytes."
                 continue
             fi
-            if nmcli device wifi hotspot ifname "$dev" con-name Copper-Hotspot \
-                    ssid "$ssid" password "$password"; then
-                echo "Hotspot '$ssid' is running."
-            else
+            printf 'Hotspot password (8 to 63 characters): '
+            save_tty
+            if [ -n "$TTY_SAVED" ]; then
+                stty -echo 2>/dev/null || true
+            fi
+            if ! IFS= read -r password; then
+                restore_tty
+                printf '\n'
+                exit 0
+            fi
+            restore_tty
+            printf '\n'
+            if [ "${#password}" -lt 8 ] || [ "${#password}" -gt 63 ]; then
+                echo "Password must contain 8 to 63 characters."
+                unset password
+                continue
+            fi
+            if ! copper-hotspot-auth clear; then
+                echo "The Copper firewall is not ready; refusing to start an unfiltered hotspot."
+                unset password
+                continue
+            fi
+            old_uuid=$(nmcli -t -f UUID,NAME connection show 2>/dev/null \
+                | awk -F: '$2 == "Copper-Hotspot" { print $1; exit }')
+            candidate_name=$(unique_profile_name "Copper-Hotspot-candidate-$$")
+            candidate_uuid=
+            start_ok=0
+            if nmcli connection add type wifi ifname "$dev" con-name "$candidate_name" \
+                    ssid "$ssid" 802-11-wireless.mode ap ipv4.method shared \
+                    ipv6.method ignore wifi-sec.key-mgmt wpa-psk >/dev/null 2>&1; then
+                candidate_uuid=$(nmcli -t -f UUID connection show "$candidate_name" 2>/dev/null | head -n1)
+                if [ -n "$candidate_uuid" ] \
+                   && printf '%s\n' "$password" \
+                        | nmcli --ask connection up uuid "$candidate_uuid" >/dev/null 2>&1 \
+                   && nmcli -t -f UUID connection show --active 2>/dev/null \
+                        | grep -Fxq "$candidate_uuid" \
+                   && copper-hotspot-auth allow "$dev"; then
+                    start_ok=1
+                fi
+            fi
+            if [ "$start_ok" -eq 1 ]; then
+                renamed=0
+                if [ -n "$old_uuid" ] && [ "$old_uuid" != "$candidate_uuid" ]; then
+                    old_backup=$(unique_profile_name "Copper-Hotspot-old-$$")
+                    if nmcli connection modify uuid "$old_uuid" connection.id "$old_backup" >/dev/null 2>&1; then
+                        if nmcli connection modify uuid "$candidate_uuid" connection.id "Copper-Hotspot" >/dev/null 2>&1; then
+                            renamed=1
+                            nmcli connection delete uuid "$old_uuid" >/dev/null 2>&1 || true
+                        else
+                            nmcli connection modify uuid "$old_uuid" connection.id "Copper-Hotspot" >/dev/null 2>&1 || true
+                        fi
+                    fi
+                elif nmcli connection modify uuid "$candidate_uuid" connection.id "Copper-Hotspot" >/dev/null 2>&1; then
+                    renamed=1
+                fi
+                if [ "$renamed" -eq 1 ]; then
+                    echo "Hotspot '$ssid' is running."
+                else
+                    start_ok=0
+                fi
+            fi
+            if [ "$start_ok" -ne 1 ]; then
+                if [ -n "$candidate_uuid" ]; then
+                    nmcli connection down uuid "$candidate_uuid" >/dev/null 2>&1 || true
+                    nmcli connection delete uuid "$candidate_uuid" >/dev/null 2>&1 || true
+                elif [ -n "$candidate_name" ]; then
+                    # The add succeeded but its UUID could not be read. Remove
+                    # the candidate by name so a failed start cannot leave a
+                    # half-created profile behind.
+                    nmcli connection delete id "$candidate_name" >/dev/null 2>&1 || true
+                fi
+                copper-hotspot-auth clear >/dev/null 2>&1 || true
                 echo "Could not start the hotspot. Check that this adapter supports AP mode."
             fi
             unset password
             ;;
         3)
-            nmcli connection down id Copper-Hotspot || echo "No active Copper hotspot."
+            copper-hotspot-auth clear >/dev/null 2>&1 || true
+            if ! nmcli connection down id Copper-Hotspot; then
+                echo "No active Copper hotspot."
+            fi
             ;;
         4)
             if ! command -v iwctl >/dev/null 2>&1; then

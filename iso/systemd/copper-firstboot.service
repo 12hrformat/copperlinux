@@ -33,6 +33,17 @@ StandardError=tty
 TTYPath=/dev/console
 TTYReset=yes
 TTYVHangup=no
+# Writes /etc (account databases, copper.conf) and /home, so /etc and /home stay
+# writable: ProtectSystem=yes only makes /usr and /boot read-only, and
+# ProtectHome= must stay off or the new user's home would be hidden.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=copper.target

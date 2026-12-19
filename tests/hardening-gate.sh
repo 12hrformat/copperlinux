@@ -147,7 +147,7 @@ has iso/firstboot/copper-firstboot.c 'if (*h == '\''-'\'') return 0;' \
     "the wizard rejects a leading-dash hostname"
 has iso/firstboot/copper-firstboot.c 'if (*z == '\''-'\'') return 0;' \
     "the wizard rejects a leading-dash timezone"
-has iso/firstboot/copper-firstboot.c 'chmod(home, 0755);' \
+has iso/firstboot/copper-firstboot.c 'chmod(home, 0755) != 0' \
     "the direct account path clears home's setgid bit"
 has iso/firstboot/copper-firstboot.c '/bin/busybox chmod 0755 /home/%s' \
     "the adduser path clears home's setgid bit"

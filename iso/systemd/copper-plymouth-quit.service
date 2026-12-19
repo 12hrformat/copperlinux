@@ -19,6 +19,15 @@ Before=copper-firstboot.service copper-console.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/copper-splash-quit
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LimitCORE=0
 
 [Install]
 WantedBy=copper.target

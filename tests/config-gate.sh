@@ -64,8 +64,12 @@ has iso/network/copper-wifi 'device wifi list ifname' \
     "the first-boot Wi-Fi menu can scan for networks"
 has iso/network/copper-wifi 'device wifi connect' \
     "the first-boot Wi-Fi menu can connect to a network"
-has iso/network/copper-wifi 'nmcli device wifi hotspot' \
-    "the first-boot Wi-Fi menu can create a hotspot"
+has iso/network/copper-wifi 'connection add type wifi' \
+    "the first-boot Wi-Fi menu can create a hotspot profile"
+has iso/network/copper-wifi '802-11-wireless.mode ap' \
+    "the hotspot profile runs in AP mode"
+has iso/network/copper-wifi 'nmcli --ask connection up uuid "$candidate_uuid"' \
+    "the hotspot profile asks for its password on stdin after activating a candidate"
 has iso/network/copper-wifi 'iwctl' \
     "the first-boot Wi-Fi menu also offers iwctl"
 has iso/network/copper-wifi 'systemctl start NetworkManager' \
@@ -165,15 +169,15 @@ has iso/firstboot/copper-firstboot.c 'const char *audio_word = "pulseaudio";' \
     "the default audio server is PulseAudio"
 hasnt iso/firstboot/copper-firstboot.c 'init_word' \
     "the wizard does not select or write an init"
-has iso/firstboot/copper-firstboot.c 'fprintf(d, "xfce\n");' \
+has iso/firstboot/copper-firstboot.c 'write_file("/etc/copper-desktop", "xfce\n", 0644)' \
     "the default desktop marker is xfce"
-has iso/firstboot/copper-firstboot.c 'fprintf(c, "shell=%s\n", shell_word)' \
+has iso/firstboot/copper-firstboot.c '"shell=%s\n"' \
     "the wizard still writes shell= to /etc/copper.conf"
-has iso/firstboot/copper-firstboot.c 'fprintf(c, "audio=%s\n", audio_word)' \
+has iso/firstboot/copper-firstboot.c '"audio=%s\n"' \
     "the wizard still writes audio= to /etc/copper.conf"
 has iso/firstboot/copper-firstboot.c '-s %s %s' \
     "adduser gets the default login shell"
-has iso/firstboot/copper-firstboot.c 'create_user_direct(user, shell_path)' \
+has iso/firstboot/copper-firstboot.c 'create_user_direct_impl(user, shell_path, owned_gid)' \
     "the direct passwd writer gets the default login shell"
 has iso/firstboot/copper-firstboot.c 'cp -a /etc/skel/.zshrc' \
     "the new home still gets .zshrc for later"
