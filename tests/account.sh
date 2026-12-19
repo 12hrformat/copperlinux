@@ -91,6 +91,9 @@ exit 1
 EOF
 chmod +x "$ROOT/no-busybox"
 mkdir -p "$ROOT/home"
+# Run the driver from $ROOT under /tmp: the private /home bind would hide a
+# driver living in the repo when the checkout is under /home (CI runners).
+cp "$DRIVER" "$ROOT/driver.py"
 
 
 # Guarantee it: the writes above end with newlines, which is the *healthy* state,
@@ -112,7 +115,7 @@ out=$(unshare --mount --uts --propagation private /bin/sh -c "
         mount --bind '$ROOT/no-busybox' /bin/busybox || { echo 'busybox bind failed'; exit 1; }
     fi
     cd /tmp
-    exec python3 '$DRIVER' '$WIZ'
+    exec python3 '$ROOT/driver.py' '$WIZ'
 " 2>&1)
 rc=$?
 

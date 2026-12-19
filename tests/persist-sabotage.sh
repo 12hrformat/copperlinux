@@ -22,7 +22,15 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-fails=0
+# Each case runs the whole gate in its own mount namespace and private root,
+# so cases can run beside one another. Most of a case is the wizard waiting on
+# terminal timing, so the cases sleep side by side instead of queueing up.
+JOBS=${PERSIST_SABOTAGE_JOBS:-4}
+case "$JOBS" in ''|*[!0-9]*|0) JOBS=1 ;; esac
+RESULTS=$(mktemp -d /tmp/persist-sabotage-results.XXXXXX) || exit 1
+trap 'rm -rf "$RESULTS"' EXIT
+ncase=0
+active=0
 
 # edit <file> <old> <new> — exact, single replacement, or fail loudly.
 edit() {
@@ -40,25 +48,38 @@ PY
 #   Compiles the sabotaged wizard and runs the real persistence gate at it.
 run_case() {
     label=$1; old=$2; new=$3; expect=$4
-    T=$(mktemp -d /tmp/persist-sabotage.XXXXXX) || exit 1
-    mkdir -p "$T/iso/firstboot"
-    cp "$REPO/iso/firstboot/copper-firstboot.c" "$T/iso/firstboot/copper-firstboot.c"
-    if ! msg=$(edit "$T/iso/firstboot/copper-firstboot.c" "$old" "$new" 2>&1); then
-        echo "BROKEN sabotage (did not apply): $label -- $msg"
-        fails=$((fails + 1)); rm -rf "$T"; return
+    ncase=$((ncase + 1))
+    idx=$ncase
+    (
+        fail=0
+        T=$(mktemp -d /tmp/persist-sabotage.XXXXXX) || exit 1
+        mkdir -p "$T/iso/firstboot"
+        cp "$REPO/iso/firstboot/copper-firstboot.c" "$T/iso/firstboot/copper-firstboot.c"
+        if ! msg=$(edit "$T/iso/firstboot/copper-firstboot.c" "$old" "$new" 2>&1); then
+            echo "BROKEN sabotage (did not apply): $label -- $msg"
+            fail=$((fail + 1))
+        else
+            # A private ROOT so concurrent/interrupted runs cannot collide.
+            out=$(PERSIST_SRC="$T/iso/firstboot/copper-firstboot.c" \
+                  PERSIST_ROOT="$T/root" COPPER_FIRSTBOOT_TIMEOUT=10 \
+                  bash "$REPO/tests/persist.sh" 2>&1); rc=$?
+            if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -qE "$expect"; then
+                echo "  ok    gate rejects: $label"
+            else
+                echo "  FAIL  gate MISSED: $label (rc=$rc, expected to see: $expect)"
+                printf '%s\n' "$out" | grep -E '^FAIL' | head -4 | sed 's/^/          /'
+                fail=$((fail + 1))
+            fi
+        fi
+        printf '%s\n' "$fail" > "$RESULTS/$idx.fail"
+        rm -rf "$T"
+        exit 0
+    ) > "$RESULTS/$idx.out" 2>&1 &
+    active=$((active + 1))
+    if [ "$active" -ge "$JOBS" ]; then
+        wait -n || :
+        active=$((active - 1))
     fi
-    # A private ROOT so concurrent/interrupted runs cannot collide.
-    out=$(PERSIST_SRC="$T/iso/firstboot/copper-firstboot.c" \
-          PERSIST_ROOT="$T/root" COPPER_FIRSTBOOT_TIMEOUT=10 \
-          bash "$REPO/tests/persist.sh" 2>&1); rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -qE "$expect"; then
-        echo "  ok    gate rejects: $label"
-    else
-        echo "  FAIL  gate MISSED: $label (rc=$rc, expected to see: $expect)"
-        printf '%s\n' "$out" | grep -E '^FAIL' | head -4 | sed 's/^/          /'
-        fails=$((fails + 1))
-    fi
-    rm -rf "$T"
 }
 
 echo "sabotaging persistence, one decision at a time:"
@@ -222,7 +243,7 @@ run_case "copper.persist=off loses its explanation" \
     }
 ' \
     '' \
-    "persist=off marker prints copper.persist=off"
+    "persist=off marker did not explain the boot decision"
 
 # 15. ignoring the recorded failure reason lets a requested-but-unresolved disk
 # fall through into the scan and auto-format path the boot already ruled out.
@@ -230,6 +251,15 @@ run_case "a blocked persistence reason falls through to the scan" \
     'if (strcmp(boot_persist_reason, "none") != 0) {' \
     'if (0) {' \
     "mount-failed marker"
+
+wait
+fails=0
+idx=1
+while [ "$idx" -le "$ncase" ]; do
+    cat "$RESULTS/$idx.out"
+    fails=$((fails + $(cat "$RESULTS/$idx.fail" 2>/dev/null || echo 1)))
+    idx=$((idx + 1))
+done
 
 echo
 if [ "$fails" -eq 0 ]; then
