@@ -119,6 +119,11 @@ say "initramfs up, medium is $MEDIA"
 
 # The device the upper actually landed on. Empty means RAM.
 UPPER_DEV=""
+# What was asked for, where the writable layer landed, and why. Written to
+# /var/lib/copper/live-boot so firstboot knows whether it may offer a disk.
+PERSIST_ARG=""
+PERSIST_KIND=auto
+PERSIST_REASON=none
 _upper_use_candidate() {
     cand=$1
     [ -n "$cand" ] || return 1
@@ -186,6 +191,288 @@ _valid_persist_arg() {
     return 0
 }
 
+# --- partition selectors: PARTUUID= and PARTLABEL= ------------------------
+# BusyBox findfs/blkid only resolve filesystem LABEL=/UUID=. Read the GPT or
+# MBR partition table straight from the disk for the two partition tags.
+# Only partitions the kernel lists in sysfs are considered, the entry's start
+# sector must agree with the kernel's, and an ambiguous table resolves to
+# nothing so an explicit selector can never drift onto another disk.
+
+_hex_at() { # FILE OFFSET LEN -> lowercase hex, failing on a short read
+    _ha=$(/bin/busybox hexdump -v -s "$2" -n "$3" -e '1/1 "%02x"' "$1" 2>/dev/null) || return 1
+    [ "${#_ha}" -eq $(( $3 * 2 )) ] || return 1
+    printf '%s' "$_ha"
+}
+
+_hex_take() { # HEX COUNT -> first COUNT chars
+    [ -n "$1" ] || return 1
+    printf '%s' "$1" | /bin/busybox cut -c "1-$2"
+}
+
+_hex_drop() { # HEX COUNT -> drop first COUNT chars
+    printf '%s' "$1" | /bin/busybox cut -c "$(( $2 + 1 ))-"
+}
+
+_hex_reverse_bytes() {
+    _hr_in=$1
+    _hr_out=
+    while [ -n "$_hr_in" ]; do
+        _hr_rest=${_hr_in#??}
+        _hr_out="${_hr_in%"$_hr_rest"}$_hr_out"
+        _hr_in=$_hr_rest
+    done
+    printf '%s' "$_hr_out"
+}
+
+_hex_uint_be() { # big-endian hex -> decimal, refusing 8-byte values above 2^63-1
+    [ -n "$1" ] && [ "${#1}" -le 16 ] || return 1
+    if [ "${#1}" -eq 16 ]; then
+        _hu_first=${1%"${1#??}"}
+        [ $((0x$_hu_first)) -lt 128 ] || return 1
+    fi
+    printf '%d' "$((0x$1))"
+}
+
+_hex_uint_le() { # little-endian hex bytes -> decimal
+    _hl=$(_hex_reverse_bytes "$1") || return 1
+    _hex_uint_be "$_hl"
+}
+
+_utf8_byte() { # code point 0..255 -> that raw byte on stdout
+    printf "\\$(printf '%03o' "$1")"
+}
+
+_part_block_size() { # disk -> bytes per logical sector (512 if unreadable)
+    _pb=
+    { read -r _pb < "/sys/class/block/$1/queue/logical_block_size"; } 2>/dev/null || :
+    case "$_pb" in
+        512|1024|2048|4096) printf '%s' "$_pb" ;;
+        *) printf '%s' 512 ;;
+    esac
+}
+
+_part_parent_disk() { # partition -> whole-disk name from sysfs
+    _pp_link=/sys/class/block/$1
+    [ -e "$_pp_link" ] || return 1
+    _pp_real=$(/bin/busybox readlink -f "$_pp_link" 2>/dev/null) || return 1
+    case "$_pp_real" in */block/*/*) ;; *) return 1 ;; esac
+    _pp_parent=${_pp_real%/*}
+    _pp_disk=${_pp_parent##*/}
+    [ -n "$_pp_disk" ] && [ "$_pp_disk" != "$1" ] || return 1
+    printf '%s' "$_pp_disk"
+}
+
+_part_attrs() { # partition -> _PART_DISK _PART_NUM _PART_START _PART_BS _PART_SCALE
+    _PART_DISK=$(_part_parent_disk "$1") || return 1
+    _PART_NUM=
+    { read -r _PART_NUM < "/sys/class/block/$1/partition"; } 2>/dev/null || return 1
+    case "$_PART_NUM" in ''|*[!0-9]*) return 1 ;; esac
+    _PART_START=
+    { read -r _PART_START < "/sys/class/block/$1/start"; } 2>/dev/null || return 1
+    case "$_PART_START" in ''|*[!0-9]*) return 1 ;; esac
+    _PART_BS=$(_part_block_size "$_PART_DISK")
+    _PART_SCALE=$(( _PART_BS / 512 ))
+    return 0
+}
+
+_part_gpt_entry() { # partition -> 128-byte entry as hex, verified against sysfs
+    _part_attrs "$1" || return 1
+    _ge_hdr=$(_hex_at "/dev/$_PART_DISK" "$_PART_BS" 92) || return 1
+    [ "$(_hex_take "$_ge_hdr" 16)" = "4546492050415254" ] || return 1
+    _ge_el=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_ge_hdr" 144)" 16)") || return 1
+    _ge_ne=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_ge_hdr" 160)" 8)") || return 1
+    _ge_es=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_ge_hdr" 168)" 8)") || return 1
+    [ "$_ge_es" -eq 128 ] || return 1
+    [ "$_ge_ne" -gt 0 ] && [ "$_ge_ne" -le 1024 ] || return 1
+    [ "$_ge_el" -gt 0 ] && [ "$_ge_el" -le 4294967295 ] || return 1
+    [ "$_PART_NUM" -ge 1 ] && [ "$_PART_NUM" -le "$_ge_ne" ] || return 1
+    _ge_entry=$(_hex_at "/dev/$_PART_DISK" "$(( _ge_el * _PART_BS + (_PART_NUM - 1) * 128 ))" 128) || return 1
+    _ge_type=$(_hex_take "$_ge_entry" 32)
+    case "$_ge_type" in *[!0]*) ;; *) return 1 ;; esac
+    _ge_slba=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_ge_entry" 64)" 16)") || return 1
+    [ "$(( _ge_slba * _PART_SCALE ))" -eq "$_PART_START" ] || return 1
+    printf '%s' "$_ge_entry"
+}
+
+_part_gpt_uuid() { # partition -> mixed-endian GPT partition GUID
+    _gu_entry=$(_part_gpt_entry "$1") || return 1
+    _gu_uid=$(_hex_take "$(_hex_drop "$_gu_entry" 32)" 32)
+    case "$_gu_uid" in *[!0]*) ;; *) return 1 ;; esac
+    _gu_r0=$(_hex_reverse_bytes "$(_hex_take "$_gu_uid" 8)")
+    _gu_r1=$(_hex_reverse_bytes "$(_hex_take "$(_hex_drop "$_gu_uid" 8)" 4)")
+    _gu_r2=$(_hex_reverse_bytes "$(_hex_take "$(_hex_drop "$_gu_uid" 12)" 4)")
+    _gu_tail=$(_hex_drop "$_gu_uid" 16)
+    printf '%s-%s-%s-%s-%s' "$_gu_r0" "$_gu_r1" "$_gu_r2" \
+        "$(_hex_take "$_gu_tail" 4)" "$(_hex_drop "$_gu_tail" 4)"
+}
+
+_part_gpt_label() { # partition -> UTF-8 partition name, trailing spaces trimmed
+    _gl_entry=$(_part_gpt_entry "$1") || return 1
+    _gl_rest=$(_hex_take "$(_hex_drop "$_gl_entry" 112)" 144)
+    _gl_out=
+    _gl_count=0
+    while [ -n "$_gl_rest" ] && [ "$_gl_count" -lt 36 ]; do
+        _gl_lo=${_gl_rest%"${_gl_rest#??}"}
+        _gl_rest=${_gl_rest#??}
+        _gl_hi=${_gl_rest%"${_gl_rest#??}"}
+        _gl_rest=${_gl_rest#??}
+        _gl_unit=$(( 0x$_gl_lo + 256 * 0x$_gl_hi ))
+        [ "$_gl_unit" -eq 0 ] && break
+        _gl_count=$(( _gl_count + 1 ))
+        if [ "$_gl_unit" -ge 55296 ] && [ "$_gl_unit" -le 57343 ]; then
+            [ "$_gl_unit" -le 56319 ] && [ -n "$_gl_rest" ] || return 1
+            _gl_lo2=${_gl_rest%"${_gl_rest#??}"}
+            _gl_rest=${_gl_rest#??}
+            _gl_hi2=${_gl_rest%"${_gl_rest#??}"}
+            _gl_rest=${_gl_rest#??}
+            _gl_unit2=$(( 0x$_gl_lo2 + 256 * 0x$_gl_hi2 ))
+            [ "$_gl_unit2" -ge 56320 ] && [ "$_gl_unit2" -le 57343 ] || return 1
+            _gl_count=$(( _gl_count + 1 ))
+            _gl_cp=$(( 65536 + (_gl_unit - 55296) * 1024 + (_gl_unit2 - 56320) ))
+            _gl_out="$_gl_out$(_utf8_byte "$(( 240 | (_gl_cp >> 18) ))")$(_utf8_byte "$(( 128 | ((_gl_cp >> 12) & 63) ))")$(_utf8_byte "$(( 128 | ((_gl_cp >> 6) & 63) ))")$(_utf8_byte "$(( 128 | (_gl_cp & 63) ))")"
+        elif [ "$_gl_unit" -lt 128 ]; then
+            _gl_out="$_gl_out$(_utf8_byte "$_gl_unit")"
+        elif [ "$_gl_unit" -lt 2048 ]; then
+            _gl_out="$_gl_out$(_utf8_byte "$(( 192 | (_gl_unit >> 6) ))")$(_utf8_byte "$(( 128 | (_gl_unit & 63) ))")"
+        else
+            _gl_out="$_gl_out$(_utf8_byte "$(( 224 | (_gl_unit >> 12) ))")$(_utf8_byte "$(( 128 | ((_gl_unit >> 6) & 63) ))")$(_utf8_byte "$(( 128 | (_gl_unit & 63) ))")"
+        fi
+    done
+    while :; do
+        case "$_gl_out" in
+            *' ') _gl_out=${_gl_out% } ;;
+            *) break ;;
+        esac
+    done
+    printf '%s' "$_gl_out"
+}
+
+_part_mbr_entry_ok() { # 32 hex chars of a 16-byte MBR entry: boot flag 00/80
+    _me_st=$(_hex_take "$1" 2)
+    [ "$_me_st" = "00" ] || [ "$_me_st" = "80" ]
+}
+
+_part_mbr_uuid() { # partition -> <disk-signature>-<partition-number>
+    _part_attrs "$1" || return 1
+    _mu_mbr=$(_hex_at "/dev/$_PART_DISK" 0 512) || return 1
+    [ "$(_hex_take "$(_hex_drop "$_mu_mbr" 1020)" 4)" = "55aa" ] || return 1
+    _mu_dsig_hex=$(_hex_take "$(_hex_drop "$_mu_mbr" 880)" 8)
+    _mu_dsig=$(_hex_uint_le "$_mu_dsig_hex") || return 1
+    [ "$_mu_dsig" -gt 0 ] || return 1
+    _mu_sigstr=$(printf '%08x' "$((0x$(_hex_reverse_bytes "$_mu_dsig_hex")))")
+    if [ "$_PART_NUM" -ge 1 ] && [ "$_PART_NUM" -le 4 ]; then
+        _mu_ent=$(_hex_take "$(_hex_drop "$_mu_mbr" "$(( (446 + 16 * (_PART_NUM - 1)) * 2 ))")" 32)
+        _part_mbr_entry_ok "$_mu_ent" || return 1
+        _mu_type=$(_hex_take "$(_hex_drop "$_mu_ent" 8)" 2)
+        [ "$_mu_type" != "00" ] && [ "$_mu_type" != "ee" ] || return 1
+        _mu_start=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_mu_ent" 16)" 8)") || return 1
+        _mu_size=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_mu_ent" 24)" 8)") || return 1
+        [ "$_mu_size" -gt 0 ] || return 1
+        [ "$(( _mu_start * _PART_SCALE ))" -eq "$_PART_START" ] || return 1
+        printf '%s-%02x' "$_mu_sigstr" "$_PART_NUM"
+        return 0
+    fi
+    [ "$_PART_NUM" -ge 5 ] || return 1
+    _mu_ext_base=
+    _mu_i=1
+    while [ "$_mu_i" -le 4 ]; do
+        _mu_pe=$(_hex_take "$(_hex_drop "$_mu_mbr" "$(( (446 + 16 * (_mu_i - 1)) * 2 ))")" 32)
+        _mu_pt=$(_hex_take "$(_hex_drop "$_mu_pe" 8)" 2)
+        case "$_mu_pt" in
+            05|0f|85)
+                _mu_ps=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_mu_pe" 16)" 8)") || return 1
+                _mu_pz=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_mu_pe" 24)" 8)") || return 1
+                if [ "$_mu_ps" -gt 0 ] && [ "$_mu_pz" -gt 0 ]; then
+                    _mu_ext_base=$_mu_ps
+                    break
+                fi
+                ;;
+        esac
+        _mu_i=$(( _mu_i + 1 ))
+    done
+    [ -n "$_mu_ext_base" ] || return 1
+    _mu_ebr_lba=$_mu_ext_base
+    _mu_idx=5
+    _mu_guard=0
+    while [ "$_mu_guard" -lt 128 ] && [ "$_mu_idx" -le "$_PART_NUM" ]; do
+        _mu_ebr=$(_hex_at "/dev/$_PART_DISK" "$(( _mu_ebr_lba * _PART_BS ))" 512) || return 1
+        [ "$(_hex_take "$(_hex_drop "$_mu_ebr" 1020)" 4)" = "55aa" ] || return 1
+        _mu_e0=$(_hex_take "$(_hex_drop "$_mu_ebr" 892)" 32)
+        _part_mbr_entry_ok "$_mu_e0" || return 1
+        _mu_t0=$(_hex_take "$(_hex_drop "$_mu_e0" 8)" 2)
+        _mu_s0=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_mu_e0" 16)" 8)") || return 1
+        _mu_z0=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_mu_e0" 24)" 8)") || return 1
+        if [ "$_mu_t0" != "00" ] && [ "$_mu_z0" -gt 0 ]; then
+            if [ "$_mu_idx" -eq "$_PART_NUM" ]; then
+                [ "$_mu_t0" != "ee" ] || return 1
+                [ "$(( (_mu_ebr_lba + _mu_s0) * _PART_SCALE ))" -eq "$_PART_START" ] || return 1
+                printf '%s-%02x' "$_mu_sigstr" "$_PART_NUM"
+                return 0
+            fi
+            _mu_idx=$(( _mu_idx + 1 ))
+        fi
+        _mu_e1=$(_hex_take "$(_hex_drop "$_mu_ebr" 924)" 32)
+        _part_mbr_entry_ok "$_mu_e1" || return 1
+        _mu_t1=$(_hex_take "$(_hex_drop "$_mu_e1" 8)" 2)
+        case "$_mu_t1" in 05|0f|85) ;; *) return 1 ;; esac
+        _mu_s1=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_mu_e1" 16)" 8)") || return 1
+        _mu_z1=$(_hex_uint_le "$(_hex_take "$(_hex_drop "$_mu_e1" 24)" 8)") || return 1
+        [ "$_mu_s1" -gt 0 ] && [ "$_mu_z1" -gt 0 ] || return 1
+        _mu_next=$(( _mu_ext_base + _mu_s1 ))
+        [ "$_mu_next" -gt "$_mu_ebr_lba" ] || return 1
+        _mu_ebr_lba=$_mu_next
+        _mu_guard=$(( _mu_guard + 1 ))
+    done
+    return 1
+}
+
+_part_value() { # partition PARTUUID|PARTLABEL -> tag value if that table has it
+    _pv_v=
+    case "$2" in
+        PARTUUID)
+            _pv_v=$(_part_gpt_uuid "$1" 2>/dev/null) && [ -n "$_pv_v" ] && {
+                printf '%s' "$_pv_v"; return 0; }
+            _pv_v=$(_part_mbr_uuid "$1" 2>/dev/null) && [ -n "$_pv_v" ] && {
+                printf '%s' "$_pv_v"; return 0; }
+            return 1 ;;
+        PARTLABEL)
+            _pv_v=$(_part_gpt_label "$1" 2>/dev/null) || return 1
+            [ -n "$_pv_v" ] || return 1
+            printf '%s' "$_pv_v" ;;
+        *) return 1 ;;
+    esac
+}
+
+_resolve_part_selector() { # PARTUUID=...|PARTLABEL=... -> exactly one /dev node
+    _rs_sel=$1
+    _rs_kind=${_rs_sel%%=*}
+    _rs_want=${_rs_sel#*=}
+    case "$_rs_kind" in PARTUUID|PARTLABEL) ;; *) return 1 ;; esac
+    [ -n "$_rs_want" ] || return 1
+    if [ "$_rs_kind" = PARTUUID ]; then
+        _rs_want=$(printf '%s' "$_rs_want" | /bin/busybox sed 'y/ABCDEF/abcdef/')
+    fi
+    _rs_found=
+    _rs_count=0
+    for _rs_link in /sys/class/block/*; do
+        [ -e "$_rs_link/partition" ] || continue
+        _rs_name=${_rs_link##*/}
+        [ -e "/dev/$_rs_name" ] || continue
+        _rs_val=$(_part_value "$_rs_name" "$_rs_kind") || continue
+        [ -n "$_rs_val" ] || continue
+        if [ "$_rs_kind" = PARTUUID ]; then
+            [ "$_rs_val" = "$_rs_want" ] || continue
+        else
+            [ "$_rs_val" = "$_rs_want" ] || continue
+        fi
+        _rs_count=$(( _rs_count + 1 ))
+        _rs_found="/dev/$_rs_name"
+    done
+    [ "$_rs_count" -eq 1 ] || return 1
+    printf '%s' "$_rs_found"
+    return 0
+}
+
 _upper_mount() {
     dev=$1
     fstype=$(/bin/busybox blkid "$dev" 2>/dev/null | /bin/busybox sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')
@@ -215,9 +502,12 @@ find_upper_once() {
             [ -n "$cand" ] || cand=$(/bin/busybox blkid -L COPPER 2>/dev/null || :)
             [ -n "$cand" ] || cand=/dev/disk/by-label/COPPER
             ;;
-        LABEL=*|UUID=*|PARTLABEL=*|PARTUUID=*)
+        LABEL=*|UUID=*)
             cand=$(/bin/busybox findfs "$persist_arg" 2>/dev/null || :)
             [ -n "$cand" ] || cand=$(/bin/busybox blkid -t "$persist_arg" -o device 2>/dev/null | /bin/busybox sed -n '1p')
+            ;;
+        PARTLABEL=*|PARTUUID=*)
+            cand=$(_resolve_part_selector "$persist_arg" 2>/dev/null || :)
             ;;
         /dev/*)
             cand=$persist_arg
@@ -266,11 +556,27 @@ find_upper() {
     for arg in $cmdline; do
         case "$arg" in copper.persist=*) persist_arg=${arg#copper.persist=} ;; esac
     done
-    [ "$persist_arg" = "off" ] && return 1
-    if ! _valid_persist_arg "$persist_arg"; then
-        notice "ignoring invalid copper.persist= value; running this session in RAM"
-        return 1
-    fi
+    PERSIST_ARG=$persist_arg
+    case "$persist_arg" in
+        ''|auto)
+            PERSIST_KIND=auto
+            ;;
+        off)
+            PERSIST_KIND=off
+            PERSIST_REASON=off
+            say "persistence disabled by copper.persist=off -- running this session in RAM"
+            return 1
+            ;;
+        *)
+            if ! _valid_persist_arg "$persist_arg"; then
+                PERSIST_KIND=invalid
+                PERSIST_REASON=invalid
+                notice "ignoring invalid copper.persist= value; running this session in RAM"
+                return 1
+            fi
+            PERSIST_KIND=selector
+            ;;
+    esac
 
     # Some disks (USB/SATA) appear after devtmpfs mount; retry briefly. A
     # spinning SATA disk can take longer than an NVMe namespace, which is why
@@ -283,6 +589,12 @@ find_upper() {
         [ "$tries" -le 0 ] && break
         /bin/busybox sleep 1
     done
+    if [ "$PERSIST_KIND" = selector ]; then
+        PERSIST_REASON=unresolved
+        notice "copper.persist=$persist_arg matched no usable persistence device; running this session in RAM"
+    else
+        PERSIST_REASON=none
+    fi
     return 1
 }
 
@@ -290,14 +602,17 @@ if find_upper; then
     if ! _upper_mount "$UPPER_DEV"; then
         notice "$UPPER_DEV would not mount -- running this session in RAM"
         UPPER_DEV=""
+        PERSIST_REASON=mount-failed
     elif [ -L /mnt/upper/upper ] || [ -L /mnt/upper/work ]; then
         # A pre-planted symlink in the upper directory could redirect overlay
         # writes outside the writable layer. Refuse the disk and run in RAM.
         notice "$UPPER_DEV has symlinked upper/ or work/ directories; refusing it and running in RAM"
         /bin/busybox umount /mnt/upper 2>/dev/null || rescue "cannot unmount the rejected writable layer"
         UPPER_DEV=""
+        PERSIST_REASON=rejected
     fi
     if [ -n "$UPPER_DEV" ]; then
+        PERSIST_REASON=mounted
         say "persistent upper: $UPPER_DEV carries the COPPER label"
     fi
 fi
@@ -376,14 +691,42 @@ else
     /bin/busybox chmod 1777 /mnt/merged/tmp/.X11-unix 2>/dev/null
 fi
 
-# Tell the wizard which disc we booted from and where the writable layer landed.
-# The file goes on the overlay, not /run, because systemd mounts a fresh tmpfs
-# over /run during startup and would bury it.
-/bin/busybox mkdir -p /mnt/merged/var/lib/copper
-{
-    echo "media=$MEDIA"
-    echo "upper=${UPPER_DEV:-ram}"
-} > /mnt/merged/var/lib/copper/live-boot
+# Tell the wizard which disc we booted from, where the writable layer landed,
+# and how the persistence decision was reached. The file goes on the overlay,
+# not /run, because systemd mounts a fresh tmpfs over /run during startup and
+# would bury it. Write via a fresh temp name and rename so a symlink planted
+# in a persistent upper is replaced, never followed.
+write_live_marker() {
+    if [ -L /mnt/merged/var ] || [ -L /mnt/merged/var/lib ] \
+       || [ -L /mnt/merged/var/lib/copper ]; then
+        rescue "the live boot marker directory is a symlink; refusing to write through it"
+    fi
+    /bin/busybox mkdir -p /mnt/merged/var/lib/copper \
+        || rescue "cannot create /var/lib/copper for the live boot marker"
+    _marker_state=ram
+    [ -n "$UPPER_DEV" ] && _marker_state=mounted
+    _marker=/mnt/merged/var/lib/copper/live-boot
+    _marker_tmp=/mnt/merged/var/lib/copper/.live-boot.$$
+    /bin/busybox rm -f "$_marker_tmp" 2>/dev/null || :
+    set -C
+    if {
+        echo "media=$MEDIA"
+        echo "upper=${UPPER_DEV:-ram}"
+        echo "persist=$PERSIST_KIND"
+        echo "persist_state=$_marker_state"
+        echo "persist_reason=$PERSIST_REASON"
+    } > "$_marker_tmp" 2>/dev/null; then
+        set +C
+        /bin/busybox chmod 0644 "$_marker_tmp" \
+            || rescue "cannot set permissions on the live boot marker"
+        /bin/busybox mv -f "$_marker_tmp" "$_marker" \
+            || rescue "cannot publish the live boot marker"
+    else
+        set +C
+        rescue "cannot write the live boot marker $_marker"
+    fi
+}
+write_live_marker
 
 # systemd is the sole PID 1. Fail to rescue with a clear message if the
 # merged image is incomplete; never silently boot another init.

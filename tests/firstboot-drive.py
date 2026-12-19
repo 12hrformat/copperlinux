@@ -21,6 +21,7 @@ Prints the whole transcript, because when this fails the reason is always in
 what was asked and what it said back.
 """
 import fcntl
+import math
 import os
 import pty
 import re
@@ -69,9 +70,12 @@ for _arg in sys.argv[2:]:
 try:
     _timeout = float(os.environ.get("COPPER_FIRSTBOOT_TIMEOUT", "120"))
 except ValueError:
-    _timeout = 120.0
-if _timeout <= 0:
-    _timeout = 120.0
+    print("=== invalid COPPER_FIRSTBOOT_TIMEOUT: not a number", flush=True)
+    sys.exit(3)
+if not math.isfinite(_timeout) or _timeout <= 0:
+    print("=== invalid COPPER_FIRSTBOOT_TIMEOUT: must be finite and > 0",
+          flush=True)
+    sys.exit(3)
 
 # Plain mode: same ordered answers, no pty. Used to exercise prompts shown when
 # stdin/stdout is not a terminal (for example the administrator y/n question).
@@ -122,22 +126,35 @@ search_from = 0
 sent_at = 0.0
 deadline = time.time() + _timeout
 exited = False
+timed_out = False
+eof = False
+status = None
 
-while time.time() < deadline:
-    r, _, _ = select.select([master], [], [], 0.2)
-    if r:
+while not exited:
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        timed_out = True
+        break
+    if eof:
+        # The child side closed; give it a moment to be reaped.
+        time.sleep(min(0.05, remaining))
+        readable = []
+    else:
+        readable, _, _ = select.select([master], [], [], min(0.2, remaining))
+    if readable:
         try:
             chunk = os.read(master, 65536)
         except OSError:
-            break
-        if not chunk:
-            break
-        out += chunk
+            chunk = b""
+        if chunk:
+            out += chunk
+        else:
+            eof = True
 
     # Answer only when the prompt we are waiting for has appeared since the last
     # answer, and only once the wizard has been quiet, so a redraw in progress
     # cannot catch the answer mid-flight.
-    if step < len(STEPS):
+    if step < len(STEPS) and not eof:
         want, answer = STEPS[step]
         window = out[search_from:].decode("utf-8", "replace")
         # strip escapes so a prompt broken across cursor moves still matches
@@ -152,9 +169,10 @@ while time.time() < deadline:
             sent_at = time.time()
             continue
 
-    done, _ = os.waitpid(pid, os.WNOHANG)
+    done, st = os.waitpid(pid, os.WNOHANG)
     if done == pid:
         exited = True
+        status = st
         for _ in range(30):
             r, _, _ = select.select([master], [], [], 0.1)
             if not r:
@@ -169,9 +187,14 @@ while time.time() < deadline:
         break
 
 if not exited:
+    timed_out = True
     try:
         os.kill(pid, signal.SIGKILL)
     except OSError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
         pass
 
 text = out.decode("utf-8", "replace")
@@ -184,9 +207,20 @@ for line in text.splitlines():
 
 print()
 print(f"=== answered {step} of {len(STEPS)} prompts"
-      f"{'' if exited else '  (process still running at timeout)'}")
+      f"{'  (killed at timeout)' if timed_out else ''}")
+if timed_out:
+    print(f"=== TIMEOUT: process did not exit within {_timeout:g}s and was killed")
+    sys.exit(4)
 
 if step < len(STEPS):
     print(f"=== NEVER SAW: {STEPS[step][0]!r}")
     sys.exit(2)
+if not os.WIFEXITED(status):
+    signo = os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0
+    print(f"=== child ended abnormally (signal {signo})")
+    sys.exit(5)
+rc = os.WEXITSTATUS(status)
+if rc != 0:
+    print(f"=== child exited nonzero: {rc}")
+    sys.exit(rc)
 sys.exit(0)

@@ -77,11 +77,21 @@ printf 'root:!:19000:0:99999:7:::\nseeduser:!:19000:0:99999:7:::\n' > "$ROOT/etc
 
 # The assertions below target create_user_direct(), the fallback used when
 # busybox adduser fails. On a host with a working /bin/busybox, adduser would
-# take the other path (and chpasswd would replace the locked shadow field), so
-# hide busybox inside this private mount namespace to exercise the fallback
-# deterministically on every host.
-printf '#!/bin/sh\nexit 1\n' > "$ROOT/no-busybox"
+# take the other path, so hide busybox inside this private mount namespace to
+# exercise the fallback deterministically on every host. chpasswd still has to
+# succeed: it drains its stdin record and exits 0, while every account-mutating
+# applet fails so the direct writer is the one that creates the account.
+cat > "$ROOT/no-busybox" <<'EOF'
+#!/bin/sh
+if [ "$1" = "chpasswd" ]; then
+    cat >/dev/null
+    exit 0
+fi
+exit 1
+EOF
 chmod +x "$ROOT/no-busybox"
+mkdir -p "$ROOT/home"
+
 
 # Guarantee it: the writes above end with newlines, which is the *healthy* state,
 # so strip the final byte to create the fault we are testing for.
@@ -93,10 +103,13 @@ done
 echo
 
 # ---------------------------------------------------------------- run it
-out=$(unshare --mount --propagation private /bin/sh -c "
+# --uts gives sethostname() a private namespace; /home is bound to the
+# disposable $ROOT/home so the new account's home never lands on the host.
+out=$(unshare --mount --uts --propagation private /bin/sh -c "
     mount --bind '$ROOT/etc' /etc || { echo 'bind mount failed'; exit 1; }
+    mount --bind '$ROOT/home' /home || { echo 'home bind mount failed'; exit 1; }
     if [ -e /bin/busybox ]; then
-        mount --bind '$ROOT/no-busybox' /bin/busybox || true
+        mount --bind '$ROOT/no-busybox' /bin/busybox || { echo 'busybox bind failed'; exit 1; }
     fi
     cd /tmp
     exec python3 '$DRIVER' '$WIZ'
@@ -197,10 +210,10 @@ if [ -n "$bo_uid" ]; then
     fi
 
     home=$(printf '%s' "$bo_line" | cut -d: -f6)
-    if [ -d "$home" ]; then
-        ok "$home exists"
+    if [ "$home" = "/home/bo" ] && [ -d "$ROOT$home" ]; then
+        ok "$home exists (disposable $ROOT$home)"
     else
-        bad "$home was not created"
+        bad "$home was not created under $ROOT"
     fi
 fi
 
