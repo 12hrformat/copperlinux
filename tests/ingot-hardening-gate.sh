@@ -8,6 +8,7 @@
 # Run: bash tests/ingot-hardening-gate.sh
 
 set -u
+unset INGOT_ALLOW_INSECURE_HTTP
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 INGOT="$REPO/iso/rootfs-overlay/usr/bin/ingot"
@@ -17,9 +18,11 @@ for tool in python3 wget tar openssl sha256sum; do
 done
 REAL_MV=$(command -v mv)
 REAL_CP=$(command -v cp)
+REAL_RM=$(command -v rm)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ingot-hardening.XXXXXX") || exit 1
 PORT=$(( 28000 + ($$ % 7000) ))
+PORT2=$(( PORT + 1 ))
 REPO_ROOT="$WORK/repo"
 PAGES="$REPO_ROOT/iso/copper/pkg/test"
 PAYLOADS="$REPO_ROOT/payloads"
@@ -30,8 +33,36 @@ ok()  { printf '  ok   %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf '  FAIL %s%s\n' "$1" "${2:+ -- $2}"; fail=$((fail + 1)); }
 
 SRV=
-cleanup() { [ -n "$SRV" ] && kill "$SRV" 2>/dev/null; rm -rf "$WORK"; }
+SLOWSRV=
+cleanup() {
+  [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
+  [ -n "$SLOWSRV" ] && kill "$SLOWSRV" 2>/dev/null
+  rm -rf "$WORK"
+}
 trap cleanup EXIT INT TERM
+
+# A server that accepts requests and stalls, to exercise the wall-clock cap.
+cat > "$WORK/slowserver.py" <<'PY'
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(32)
+while True:
+    c, _ = s.accept()
+    try:
+        c.recv(4096)
+        time.sleep(60)
+    except Exception:
+        pass
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
+PY
+python3 "$WORK/slowserver.py" "$PORT2" >/dev/null 2>&1 &
+SLOWSRV=$!
 
 # ---- throwaway signing keys and helpers -----------------------------------
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/key.pem" 2>/dev/null || exit 1
@@ -56,6 +87,10 @@ tar -czf "$PAYLOADS/symlinkdest.tar.gz" -C "$WORK/stage-sym" usr
 mkdir -p "$WORK/stage-ow/etc"
 printf 'inside\n' > "$WORK/stage-ow/etc/target"
 tar -czf "$PAYLOADS/overwrite.tar.gz" -C "$WORK/stage-ow" etc
+
+mkdir -p "$WORK/stage-removelock/usr/bin"
+printf 'remove me\n' > "$WORK/stage-removelock/usr/bin/removelock"
+tar -czf "$PAYLOADS/removelock.tar.gz" -C "$WORK/stage-removelock" usr
 
 # ---- craft malicious and ordered archives with python tarfile -------------
 python3 - "$PAYLOADS" "$WORK" <<'PY'
@@ -166,6 +201,12 @@ with new("commitpkg.tar.gz") as tf:
     add(tf, "usr/share/commitpkg/", typ=tarfile.DIRTYPE, mode=0o755)
     add(tf, "usr/bin/keep", b"new\n")
     add(tf, "usr/share/commitpkg/new.txt", b"new file\n")
+
+with new("symlinkrestore.tar.gz") as tf:
+    add(tf, "usr/", typ=tarfile.DIRTYPE, mode=0o755)
+    add(tf, "usr/bin/", typ=tarfile.DIRTYPE, mode=0o755)
+    add(tf, "usr/bin/link", typ=tarfile.SYMTYPE, mode=0o777, linkname="target")
+    add(tf, "usr/bin/zconflict", b"file\n")
 PY
 
 # ---- signed pages and index ----------------------------------------------
@@ -218,7 +259,7 @@ EOF
 
 for p in validpkg symlinkdest overwrite abs ups symabs symrel nestedlink \
          hardlink fifo chardev tabname newname dbpath dup dotpkg \
-         rollbackpkg partialpkg commitpkg; do
+         rollbackpkg partialpkg commitpkg symlinkrestore removelock; do
   publish_tar "$p" "1.0"
 done
 
@@ -228,11 +269,25 @@ sha_real=$(sha256sum "$PAYLOADS/validpkg.tar.gz" | awk '{print $1}')
 publish_broken sizebad "1.0" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" "$((size_real + 1))" "$sha_real"
 
 publish_broken sizehuge "1.0" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" 4294967297 "$sha_real"
+publish_broken leadzero "1.0" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" 010 "$sha_real"
+publish_broken sizezero "1.0" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" 0 "$sha_real"
 publish_broken urlhttp "1.0" "http://example.com/evil.tar.gz" 10 "$sha_real"
 publish_broken badversion "1.0|evil" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" 10 "$sha_real"
 publish_broken badsha "1.0" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" 10 "zzzz"
 publish_broken baddep "1.0" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" 10 "$sha_real"
 publish_broken badsize "1.0" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" "notanumber" "$sha_real"
+
+# A served payload larger than the signed size must be cut off during transfer.
+cp "$PAYLOADS/validpkg.tar.gz" "$PAYLOADS/overcap.tar.gz"
+dd if=/dev/zero bs=1048576 count=4 >> "$PAYLOADS/overcap.tar.gz" 2>/dev/null
+publish_broken overcap "1.0" "http://127.0.0.1:$PORT/payloads/overcap.tar.gz" "$size_real" "$sha_real"
+
+# A metadata signature larger than MAX_SIG_BYTES must be refused before verify.
+publish_broken bigsig "1.0" "http://127.0.0.1:$PORT/payloads/validpkg.tar.gz" "$size_real" "$sha_real"
+dd if=/dev/zero bs=1024 count=9 >> "$PAGES/bigsig.sig" 2>/dev/null
+
+# A metadata page pointing at a payload server that never responds.
+publish_broken slowpkg "1.0" "http://127.0.0.1:$PORT2/slow.tar.gz" 10 "$sha_real"
 
 # name/category mismatches with valid signatures.
 cat > "$PAGES/namemismatch" <<EOF
@@ -259,7 +314,7 @@ EOF
   sign_file "$PAGES/$c"
 done
 
-names="validpkg symlinkdest overwrite abs ups symabs symrel nestedlink hardlink fifo chardev tabname newname dbpath dup dotpkg rollbackpkg partialpkg commitpkg sizebad sizehuge urlhttp badversion badsha baddep badsize namemismatch badcategory cycle-a cycle-b"
+names="validpkg symlinkdest overwrite abs ups symabs symrel nestedlink hardlink fifo chardev tabname newname dbpath dup dotpkg rollbackpkg partialpkg commitpkg symlinkrestore removelock sizebad sizehuge leadzero sizezero urlhttp badversion badsha baddep badsize overcap bigsig slowpkg namemismatch badcategory cycle-a cycle-b"
 {
   printf '{\n'
   first=1
@@ -306,8 +361,10 @@ run_root() { # run_root <root> <args...>
 }
 
 no_stage_left() { # no_stage_left <root> <label>
-  if find "$1" -maxdepth 1 \( -name '.ingot-stage.*' -o -name '.txn.*' \) -print -quit 2>/dev/null | grep -q .; then
-    bad "$2: staging/transaction directory cleaned" "$(find "$1" -maxdepth 1 -name '.ingot-*' -print 2>/dev/null | tr '\n' ' ')"
+  local r=$1 label=$2
+  if find "$r" -maxdepth 1 \( -name '.ingot-stage.*' -o -name '.txn.*' \) -print -quit 2>/dev/null | grep -q . \
+     || find "$r/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null | grep -q .; then
+    bad "$2: staging/transaction directory cleaned" "$(find "$r" "$r/var/lib/ingot" -maxdepth 1 \( -name '.ingot-stage.*' -o -name '.txn.*' \) -print 2>/dev/null | tr '\n' ' ')"
   else
     ok "$2: staging/transaction directory cleaned"
   fi
@@ -444,6 +501,8 @@ expect_refused metadata-bad-version badversion "invalid version"
 expect_refused metadata-bad-sha badsha "no valid sha256"
 expect_refused metadata-bad-dep baddep "invalid dependency"
 expect_refused metadata-huge-size sizehuge "invalid size"
+expect_refused metadata-leading-zero-size leadzero "invalid size"
+expect_refused metadata-zero-size sizezero "invalid size"
 expect_refused metadata-bad-size badsize "invalid size"
 expect_refused metadata-http-payload urlhttp "usable https"
 expect_refused payload-size-mismatch sizebad "size does not match"
@@ -485,7 +544,8 @@ for case in abs ups symabs symrel nestedlink hardlink fifo chardev tabname \
     bad "archive-$case is refused" "rc=$rc out=$out"
   fi
   if [ ! -e "$R/var/lib/ingot/$case.installed" ] \
-     && [ ! -e "$WORK/abs-escape" ] && [ ! -e "$WORK/roots/escape-ups" ]; then
+     && [ ! -e "$WORK/abs-escape" ] && [ ! -e "$WORK/roots/escape-ups" ] \
+     && [ -z "$(find "$R" -path "$R/var/lib/ingot" -prune -o \( -type f -o -type l \) -print -quit 2>/dev/null)" ]; then
     ok "archive-$case installed nothing and escaped nothing"
   else
     bad "archive-$case installed nothing and escaped nothing"
@@ -725,12 +785,270 @@ fi
 # ---- forced-install snapshot happens under the manifest lock ---------------
 if awk '/^cmd_install\(\)/,/^}/' "$INGOT" | awk '
   /acquire_lock/ { lock = NR }
-  /make_tmp "ingot-\$name-old"/ { snap = NR }
-  END { exit (lock && snap && snap > lock) ? 0 : 1 }'; then
-  ok "forced-install snapshot is taken after acquiring the lock"
+  /old\.manifest/ { snap = NR }
+  END { exit (lock && snap && snap > lock) ? 0 : 1 }' \
+   && ! grep -q 'make_tmp "ingot-\$name-old"' "$INGOT"; then
+  ok "forced-install snapshot is taken inside the locked workspace"
 else
-  bad "forced-install snapshot is taken after acquiring the lock"
+  bad "forced-install snapshot is taken inside the locked workspace"
 fi
+
+# ---- recovery of an interrupted transaction on the next locked command -----
+R=$(new_root rollback-preserved-recover)
+mkdir -p "$R/usr/bin/zconflict" "$WORK/failrestore2-bin"
+printf 'old\n' > "$R/usr/bin/keep"
+printf 'keepdir\n' > "$R/usr/bin/zconflict/inside"
+cat > "$WORK/failrestore2-bin/mv" <<EOF
+#!/bin/sh
+for last; do :; done
+case "\$last" in
+  */usr/bin/keep) exit 1 ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+chmod +x "$WORK/failrestore2-bin/mv"
+out=$(PATH="$WORK/failrestore2-bin:$PATH" run_root "$R" install rollbackpkg 2>&1); rc=$?
+txn=$(find "$R/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)
+out2=$(run_root "$R" install validpkg 2>&1); rc2=$?
+if [ "$rc" -ne 0 ] && [ -n "$txn" ] && [ "$rc2" -eq 0 ] \
+   && printf '%s' "$out2" | grep -q 'recovering interrupted transaction' \
+   && [ "$(cat "$R/usr/bin/keep" 2>/dev/null)" = old ] \
+   && [ "$(cat "$R/usr/bin/zconflict/inside" 2>/dev/null)" = keepdir ] \
+   && [ -f "$R/usr/bin/validtool" ] \
+   && [ ! -e "$R/var/lib/ingot/rollbackpkg.installed" ] \
+   && [ ! -e "$R/var/lib/ingot/.lock" ] \
+   && [ -z "$(find "$R/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ]; then
+  ok "next locked command recovers a preserved interrupted transaction"
+else
+  bad "next locked command recovers a preserved interrupted transaction" "rc=$rc rc2=$rc2 out=$out2 txn=$txn"
+fi
+
+# ---- rollback restores a displaced relative symlink ------------------------
+R=$(new_root rollback-symlink)
+mkdir -p "$R/usr/bin/zconflict"
+printf 'target-original\n' > "$R/usr/bin/target"
+ln -s target "$R/usr/bin/link"
+printf 'keepdir\n' > "$R/usr/bin/zconflict/inside"
+out=$(run_root "$R" install symlinkrestore 2>&1); rc=$?
+if [ "$rc" -ne 0 ] \
+   && [ -L "$R/usr/bin/link" ] \
+   && [ "$(readlink "$R/usr/bin/link")" = target ] \
+   && [ "$(cat "$R/usr/bin/target")" = target-original ] \
+   && [ "$(cat "$R/usr/bin/zconflict/inside")" = keepdir ] \
+   && [ ! -e "$R/var/lib/ingot/symlinkrestore.installed" ] \
+   && [ ! -e "$R/var/lib/ingot/.lock" ] \
+   && [ -z "$(find "$R/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ]; then
+  ok "rollback restores a displaced relative symlink"
+else
+  bad "rollback restores a displaced relative symlink" "rc=$rc out=$out link=$(readlink "$R/usr/bin/link" 2>/dev/null)"
+fi
+
+# Shared dead-owner lock setup for crash-recovery cases.
+dead_pid=999999
+while [ -d "/proc/$dead_pid" ]; do dead_pid=$((dead_pid - 1)); done
+make_dead_lock() { # make_dead_lock <man-dir>
+  mkdir -m 0700 "$1/.lock"
+  printf 'pid=%s\nstart=1\n' "$dead_pid" > "$1/.lock/owner"
+}
+dummy_sha=$(printf '0%.0s' $(seq 1 64))
+
+# ---- stale lock: interrupted uncommitted copy is rolled back ---------------
+R=$(new_root stale-uncommitted)
+MAN_R="$R/var/lib/ingot"
+mkdir -p "$MAN_R" "$R/usr/bin" "$R/usr/crashdir"
+TXN="$MAN_R/.txn.crashed"
+mkdir -m 0700 "$TXN"
+{
+  printf 'begin\tvalidpkg\n'
+  printf 'newdir\tusr/crashdir\n'
+  printf 'newdir-created\tusr/crashdir\n'
+  printf 'backup\tusr/bin/keep\told.1\n'
+  printf 'copy\tusr/bin/keep\n'
+  printf 'copy\tusr/bin/fresh\n'
+} > "$TXN/journal"
+printf 'old-crash\n' > "$TXN/old.1"
+printf 'new-crash\n' > "$R/usr/bin/keep"
+printf 'new-fresh\n' > "$R/usr/bin/fresh"
+make_dead_lock "$MAN_R"
+out=$(run_root "$R" install validpkg 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'recovering interrupted transaction' \
+   && [ "$(cat "$R/usr/bin/keep" 2>/dev/null)" = old-crash ] \
+   && [ ! -e "$R/usr/bin/fresh" ] \
+   && [ ! -e "$R/usr/crashdir" ] \
+   && [ -f "$R/usr/bin/validtool" ] \
+   && [ ! -e "$MAN_R/.lock" ] \
+   && [ -z "$(find "$MAN_R" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ]; then
+  ok "stale lock with an uncommitted journal is recovered by rollback"
+else
+  bad "stale lock with an uncommitted journal is recovered by rollback" "rc=$rc out=$out keep=$(cat "$R/usr/bin/keep" 2>/dev/null)"
+fi
+
+# ---- stale lock: published inode is recognized and pruned ------------------
+R=$(new_root stale-committed)
+MAN_R="$R/var/lib/ingot"
+mkdir -p "$MAN_R" "$R/usr/bin"
+printf 'commitcrash|1.0|http://example.invalid/x|%s\nusr/bin/kept\n' "$dummy_sha" > "$MAN_R/commitcrash.installed"
+printf 'newkept\n' > "$R/usr/bin/kept"
+printf 'oldprune\n' > "$R/usr/bin/oldfile"
+TXN="$MAN_R/.txn.committedcrash"
+mkdir -m 0700 "$TXN"
+printf 'commitcrash|1.0|http://example.invalid/x|%s\nusr/bin/oldfile\n' "$dummy_sha" > "$TXN/old.manifest"
+txn_sha=$(sha256sum "$MAN_R/commitcrash.installed" | awk '{print $1}')
+txn_ino=$(ls -di "$MAN_R/commitcrash.installed" | awk '{print $1}')
+{
+  printf 'begin\tcommitcrash\n'
+  printf 'publish\tcommitcrash\t%s\t%s\n' "$txn_sha" "$txn_ino"
+} > "$TXN/journal"
+make_dead_lock "$MAN_R"
+out=$(run_root "$R" install validpkg 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'finalized committed transaction' \
+   && [ ! -e "$R/usr/bin/oldfile" ] \
+   && [ "$(cat "$R/usr/bin/kept" 2>/dev/null)" = newkept ] \
+   && [ -f "$MAN_R/commitcrash.installed" ] \
+   && [ -f "$R/usr/bin/validtool" ] \
+   && [ ! -e "$MAN_R/.lock" ] \
+   && [ -z "$(find "$MAN_R" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ]; then
+  ok "stale lock with a published inode finalizes the committed transaction"
+else
+  bad "stale lock with a published inode finalizes the committed transaction" "rc=$rc out=$out"
+fi
+
+# ---- identical old/new manifest bytes are not mistaken for publication -----
+R=$(new_root stale-same-digest)
+MAN_R="$R/var/lib/ingot"
+mkdir -p "$MAN_R" "$R/usr/bin"
+printf 'samedigest|1.0|http://example.invalid/x|%s\nusr/bin/keep\n' "$dummy_sha" > "$MAN_R/samedigest.installed"
+TXN="$MAN_R/.txn.samedigest"
+mkdir -m 0700 "$TXN"
+printf 'samedigest|1.0|http://example.invalid/x|%s\nusr/bin/keep\n' "$dummy_sha" > "$TXN/manifest.new"
+printf 'old-original\n' > "$TXN/old.1"
+printf 'partial-new\n' > "$R/usr/bin/keep"
+txn_sha=$(sha256sum "$TXN/manifest.new" | awk '{print $1}')
+txn_ino=$(ls -di "$TXN/manifest.new" | awk '{print $1}')
+{
+  printf 'begin\tsamedigest\n'
+  printf 'backup\tusr/bin/keep\told.1\n'
+  printf 'copy\tusr/bin/keep\n'
+  printf 'publish\tsamedigest\t%s\t%s\n' "$txn_sha" "$txn_ino"
+} > "$TXN/journal"
+make_dead_lock "$MAN_R"
+out=$(run_root "$R" install validpkg 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'recovering interrupted transaction' \
+   && ! printf '%s' "$out" | grep -q 'finalized committed transaction' \
+   && [ "$(cat "$R/usr/bin/keep" 2>/dev/null)" = old-original ] \
+   && [ -f "$MAN_R/samedigest.installed" ] \
+   && [ -f "$R/usr/bin/validtool" ] \
+   && [ -z "$(find "$MAN_R" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ]; then
+  ok "same-digest old record is not mistaken for a committed publication"
+else
+  bad "same-digest old record is not mistaken for a committed publication" "rc=$rc out=$out keep=$(cat "$R/usr/bin/keep" 2>/dev/null)"
+fi
+
+# ---- fresh workspace never reuses or deletes an existing .txn entry --------
+R=$(new_root preserve-foreign-workspace)
+mkdir -p "$R/var/lib/ingot/.txn.foreign"
+printf 'precious\n' > "$R/var/lib/ingot/.txn.foreign/old.1"
+out=$(run_root "$R" install validpkg 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$R/var/lib/ingot/.txn.foreign/old.1" 2>/dev/null)" = precious ] \
+   && [ -f "$R/usr/bin/validtool" ]; then
+  ok "fresh transaction workspace leaves an existing recovery workspace untouched"
+else
+  bad "fresh transaction workspace leaves an existing recovery workspace untouched" "rc=$rc out=$out"
+fi
+
+# ---- removal holds the manifest lock across unlink and record removal ------
+R=$(new_root remove-holds-lock)
+if run_root "$R" install removelock >/dev/null 2>&1; then
+  mkdir -p "$WORK/lockcheck-bin"
+  cat > "$WORK/lockcheck-bin/rm" <<EOF
+#!/bin/sh
+if [ -f "$R/var/lib/ingot/.lock/owner" ]; then
+  : > "$WORK/remove-lock-seen"
+fi
+exec "$REAL_RM" "\$@"
+EOF
+  chmod +x "$WORK/lockcheck-bin/rm"
+  rm -f "$WORK/remove-lock-seen"
+  out=$(PATH="$WORK/lockcheck-bin:$PATH" run_root "$R" remove removelock 2>&1); rc=$?
+  if [ "$rc" -eq 0 ] && [ -f "$WORK/remove-lock-seen" ] \
+     && [ ! -e "$R/usr/bin/removelock" ] \
+     && [ ! -e "$R/var/lib/ingot/removelock.installed" ] \
+     && [ ! -e "$R/var/lib/ingot/.lock" ]; then
+    ok "removal holds the manifest lock until the record is gone"
+  else
+    bad "removal holds the manifest lock until the record is gone" "rc=$rc out=$out"
+  fi
+else
+  bad "removal holds the manifest lock until the record is gone" "removelock install failed"
+fi
+if awk '/^cmd_remove\(\)/,/^}/' "$INGOT" | awk '
+  /acquire_lock/ { lock = NR }
+  /validate_manifest/ { readmf = NR }
+  END { exit (lock && readmf && readmf > lock) ? 0 : 1 }'; then
+  ok "cmd_remove acquires the lock before validating the record"
+else
+  bad "cmd_remove acquires the lock before validating the record"
+fi
+
+# ---- download byte limits, signature limit, and wall-clock cap -------------
+R=$(new_root download-cap)
+mkdir -p "$R/tmp"
+out=$(INGOT_REPO="$REPO_URL" INGOT_ROOT="$R" TMPDIR="$R/tmp" sh "$INGOT" install overcap 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'byte limit' \
+   && [ ! -e "$R/usr/bin/validtool" ] \
+   && [ ! -e "$R/var/lib/ingot/overcap.installed" ] \
+   && [ ! -e "$R/var/lib/ingot/.lock" ] \
+   && [ -z "$(find "$R/tmp" -name 'ingot-payload.*' -print -quit 2>/dev/null)" ] \
+   && [ -z "$(find "$R" -maxdepth 1 -name '.ingot-stage.*' -print -quit 2>/dev/null)" ]; then
+  ok "oversized payload is cut off at the signed size and cleaned up"
+else
+  bad "oversized payload is cut off at the signed size and cleaned up" "rc=$rc out=${out: -300}"
+fi
+
+R=$(new_root signature-cap)
+out=$(run_root "$R" install bigsig 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'unexpected size' \
+   && [ ! -e "$R/usr/bin/validtool" ] \
+   && [ ! -e "$R/var/lib/ingot/bigsig.installed" ] \
+   && [ ! -e "$R/var/lib/ingot/.lock" ] \
+   && [ -z "$(find "$R/var/lib/ingot" -maxdepth 1 -name '.txn.*' -print -quit 2>/dev/null)" ]; then
+  ok "oversized metadata signature is refused before verification"
+else
+  bad "oversized metadata signature is refused before verification" "rc=$rc out=${out: -300}"
+fi
+
+R=$(new_root download-timeout)
+out=$(INGOT_DOWNLOAD_TIMEOUT=1 INGOT_REPO="$REPO_URL" INGOT_ROOT="$R" sh "$INGOT" install slowpkg 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'timed out after 1s' \
+   && [ ! -e "$R/var/lib/ingot/slowpkg.installed" ] \
+   && [ ! -e "$R/var/lib/ingot/.lock" ] \
+   && [ -z "$(find "$R" -maxdepth 1 -name '.ingot-stage.*' -print -quit 2>/dev/null)" ]; then
+  ok "stalled download is stopped at the wall-clock limit"
+else
+  bad "stalled download is stopped at the wall-clock limit" "rc=$rc out=${out: -300}"
+fi
+
+# ---- index command prints only the verified JSON ---------------------------
+R=$(new_root index-command)
+out=$(run_root "$R" index 2>"$WORK/index.err"); rc=$?
+if [ "$rc" -eq 0 ] && [ "$out" = "$(cat "$REPO_ROOT/iso/copper/pkg/index.json")" ] \
+   && [ ! -e "$R/var/lib/ingot/.lock" ]; then
+  ok "index command prints the verified package index JSON"
+else
+  bad "index command prints the verified package index JSON" "rc=$rc out=${out:0:120} err=$(cat "$WORK/index.err")"
+fi
+cp "$REPO_ROOT/iso/copper/pkg/index.json" "$WORK/pristine/index.json"
+cp "$REPO_ROOT/iso/copper/pkg/index.json.sig" "$WORK/pristine/index.json.sig"
+printf '\n' >> "$REPO_ROOT/iso/copper/pkg/index.json"
+out=$(run_root "$R" index 2>"$WORK/index-tamper.err"); rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$out" ] \
+   && grep -q 'signature is missing or invalid' "$WORK/index-tamper.err"; then
+  ok "index command refuses a tampered index signature"
+else
+  bad "index command refuses a tampered index signature" "rc=$rc out=$out err=$(cat "$WORK/index-tamper.err")"
+fi
+cp "$WORK/pristine/index.json" "$REPO_ROOT/iso/copper/pkg/index.json"
+cp "$WORK/pristine/index.json.sig" "$REPO_ROOT/iso/copper/pkg/index.json.sig"
 
 # ---- metadata size cap (last: replaces the index) -------------------------
 python3 - "$REPO_ROOT/iso/copper/pkg/index.json" <<'PY'

@@ -6,6 +6,8 @@
 # Needs python3, wget, tar, openssl and sha256sum; no root, no writes outside $WORK.
 
 set -u
+# Keep an inherited insecure-HTTP override from weakening this gate.
+unset INGOT_ALLOW_INSECURE_HTTP
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 INGOT="$REPO/iso/rootfs-overlay/usr/bin/ingot"
