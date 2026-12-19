@@ -391,12 +391,11 @@ on GitHub Actions `ubuntu-24.04`. Root-required scripts ran as root.
 | `tests/branch-gate.sh` (full, root) | PASS: 35 gates passed, 1 skipped (`plymouth-gate.sh`: 21 checks ran, 2 skipped because no `plymouthd`/`strings` on the host), 0 failed; 18m05s |
 | Clean-cache full build + ISO (`iso/build.sh`) | PASS (rc=0): `copper.iso` 2,236,370,944 bytes; SHA-256 `95561db7a95a30307938adaad2d930bdf90fdd9142b618095b1f8c26a95da980` |
 | QEMU boot / network / persistence (`tests/boot-gate.sh`, KVM) | PASS (rc=0 each): default `grub` (systemd PID 1, iwd, DHCP), `--usb`, `--scsi`, `--serial`, `--systemd`; 1m48s total |
-| GitHub Actions `build` job (push and PR runs, final head) | CI_PENDING |
-| GitHub Actions `checks` job (push and PR runs, final head) | CI_PENDING |
+| GitHub Actions `build` job (push and PR runs, final head) | PASS: full build, ISO artifact upload and all five QEMU boot checks (run logs linked from PR #13 checks) |
+| GitHub Actions `checks` job (push and PR runs, final head) | PASS: executable-file check and full `tests/branch-gate.sh` (run logs linked from PR #13 checks) |
 
 The ISO build and boot ran on the same image-affecting files as the final head; the
-later test and documentation changes do not alter the image. GitHub Actions job links
-are recorded in the PR #13 checks list.
+later test and documentation changes do not alter the image.
 
 ## 6. Recovery procedures
 
