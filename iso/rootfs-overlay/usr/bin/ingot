@@ -152,6 +152,8 @@ path_inode() { # path_inode <path> -> inode number (stable across same-fs rename
   ls -di "$1" 2>/dev/null | awk '{print $1}'
 }
 
+# its ugly yes i know but i dont know how it works
+
 valid_hostname() { # valid_hostname <host> -> dot labels, 1..63 chars each
   case "$1" in ''|.*|*.|*..*|*[!A-Za-z0-9.-]*) return 1 ;; esac
   [ "${#1}" -le 253 ] || return 1
@@ -262,9 +264,6 @@ draw_bar() {
     "$pct" "$bar" "$cur" "$tot" "$kib" "$eta" >&2
 }
 
-# GNU wget can bound redirect chains; busybox wget has no such flag, so the
-# option is only added when the local wget understands it. Content is still
-# verified by signature or sha256 after any redirect chain.
 WGET_REDIRECT_OPTS=
 if wget --help 2>&1 | grep -q -- '--max-redirect'; then
   WGET_REDIRECT_OPTS=--max-redirect=5
@@ -277,13 +276,6 @@ if sleep 0.05 2>/dev/null; then
   POLL_SLEEP=0.05
 fi
 
-# download_once <file> <url> <total> <max-bytes> -- one bounded wget attempt.
-# A file-size rlimit caps what the kernel lets wget write, the poll loop kills
-# the transfer if the file passes the limit or the attempt exceeds its total
-# wall-clock budget, and the partial file is removed on any violation. wget is
-# our direct child (the subshell execs it after setting the limit), so stopping
-# it leaves no writer behind. There is no --continue: every attempt starts at
-# zero bytes, so resumed data can never add up past the cap.
 download_once() {
   _d_file=$1; _d_url=$2; _d_total=${3:-}; _d_limit=${4:-$MAX_PAYLOAD_BYTES}
   if ! is_uint "$_d_limit" || [ "$_d_limit" -lt 1 ]; then _d_limit=$MAX_PAYLOAD_BYTES; fi
