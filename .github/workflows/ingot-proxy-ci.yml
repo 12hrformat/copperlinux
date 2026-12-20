@@ -83,6 +83,31 @@ jobs:
 
           echo "BusyBox: $(busybox | head -n 1)"
           echo "Copper-compatible applet path: $RUNNER_TEMP/copper-bin"
+      - name: Diagnose proxy DNS and connectivity
+        shell: bash
+        run: |
+          for host in \
+            gh-proxy.com \
+            ghfast.top \
+            ghfile.geekertao.top \
+            gh.ddlc.top \
+            github.com
+          do
+            echo ""
+            echo "========== $host =========="
+
+            if getent ahosts "$host"; then
+              echo "DNS: RESOLVED"
+            else
+              echo "DNS: FAILED"
+            fi
+
+            curl -sS -L -o /dev/null \
+              --connect-timeout 5 \
+              --max-time 15 \
+              -w "HTTP: %{http_code} | IP: %{remote_ip} | Time: %{time_total}s\n" \
+              "https://$host/" || true
+          done
 
       - name: Install a real package through this proxy using Ingot
         id: test
