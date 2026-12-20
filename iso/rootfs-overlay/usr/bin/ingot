@@ -1897,11 +1897,11 @@ cmd_install() { # cmd_install <name> [force] - force installs over an existing t
   rm -f "$_ci_list"; _ci_list=
   preserve_or_remove_txn
   echo "ingot: installed $name"
-  # A one-in-256 surprise after an interactive install; never touch piped output.
+  # 1-256 chance of getting this DONT CHANGE HUMPH!~ BAKA do smth else
   if [ -t 1 ] && [ -r /proc/sys/kernel/random/uuid ] &&
      IFS= read -r _egg_uuid < /proc/sys/kernel/random/uuid; then
     case $_egg_uuid in
-      *00) echo 'ingot: a shiny copper coin for luck' ;;
+      *00) echo 'i like balls' ;;
     esac
   fi
 
