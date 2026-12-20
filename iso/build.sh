@@ -104,6 +104,7 @@ lint_scripts() {
            "$ROOT/rootfs-overlay/usr/bin/copper-audio" \
            "$ROOT/rootfs-overlay/usr/bin/mimetype" \
            "$ROOT/rootfs-overlay/usr/bin/edex-ui-launch" \
+           "$ROOT/rootfs-overlay/usr/bin/copper-desktop" \
            "$ROOT/startxfce.sh" "$ROOT/startniri.sh" "$ROOT/starthyprland.sh" \
            "$ROOT/bootloaders/grub/provider.sh"; do
     sh -n "$s" || { echo "build.sh: syntax error in $s"; exit 1; }
@@ -1090,6 +1091,11 @@ build_copper() {
 build_rootfs() {
   echo "==> rootfs config"
   cp -a "$ROOT/rootfs-overlay/." "$TGT/"
+  install -m 0755 "$ROOT/rootfs-overlay/usr/bin/copper-desktop" "$TGT/usr/bin/copper-desktop"
+  [ -r "$TGT/usr/share/copper/hyprland-overlay/.config/hypr/custom.lua" ] || {
+    echo "rootfs: Copper Hyprland defaults are missing" >&2
+    exit 1
+  }
   # The cached work tree may contain the final /var/run -> /run compatibility
   # link from a previous image stage. Keep /var/run a directory while later
   # package roots (notably gui-root) are merged into this staged root.
@@ -3074,6 +3080,15 @@ EOF
       echo "systemd: $want is not a symlink; the unit would not start" >&2
       exit 1
     fi
+    # Absolute unit links refer to the staged image, not the build host.
+    local unit_target
+    unit_target=$(readlink "$TGT/etc/systemd/system/$want")
+    case "$unit_target" in
+      /*) [ -f "$TGT$unit_target" ] || {
+        echo "systemd: $want points to missing $unit_target" >&2; exit 1; } ;;
+      *) [ -f "$(dirname "$TGT/etc/systemd/system/$want")/$unit_target" ] || {
+        echo "systemd: $want points to missing $unit_target" >&2; exit 1; } ;;
+    esac
   done
   if [ -x "$TGT/usr/sbin/NetworkManager" ]; then
     if [ ! -L "$TGT/etc/systemd/system/copper.target.wants/NetworkManager.service" ] ||

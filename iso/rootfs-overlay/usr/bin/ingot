@@ -1995,7 +1995,18 @@ cmd_search() { # cmd_search <term> — names+groups matching, straight from inde
     rm -f "$tmp"; return 1
   fi
   dl_name=
-  grep -iF -e "$term" < "$tmp" | sed 's/[{}",:]//g' || true
+  # Search the name and category fields literally. Printing complete rows
+  # also handles a leading dash without passing the term as a command option.
+  INGOT_SEARCH_TERM=$term awk -F'"' '
+    NF >= 4 {
+      q = tolower(ENVIRON["INGOT_SEARCH_TERM"])
+      if (index(tolower($2), q) || index(tolower($4), q)) {
+        print $2, $4
+        found = 1
+      }
+    }
+    END { if (!found) print "ingot: no packages matched" > "/dev/stderr" }
+  ' < "$tmp"
   rm -f "$tmp"
 }
 

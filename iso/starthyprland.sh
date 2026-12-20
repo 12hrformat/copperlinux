@@ -346,14 +346,14 @@ fi
 seed_added=0
 seed_config() {
     seed_added=0
-    seed_dir=$(mktemp -d "${TMPDIR:-/tmp}/starthyprland-seed.XXXXXX") || return 1
-    seed_list=$seed_dir/list
+    seed_tmp=$(mktemp -d "${TMPDIR:-/tmp}/starthyprland-seed.XXXXXX") || return 1
+    seed_list=$seed_tmp/list
     if [ ! -d "$SKEL" ]; then
-        rm -rf "$seed_dir"
+        rm -rf "$seed_tmp"
         return 1
     fi
     if ! ( cd "$SKEL" && find . \( -type f -o -type l \) ) > "$seed_list" 2>"$NULLDEV"; then
-        rm -rf "$seed_dir"
+        rm -rf "$seed_tmp"
         return 1
     fi
     while IFS= read -r seed_f; do
@@ -372,7 +372,7 @@ seed_config() {
             say "  could not copy $seed_rel into $HOME"
         fi
     done < "$seed_list"
-    rm -rf "$seed_dir"
+    rm -rf "$seed_tmp"
     return 0
 }
 
@@ -408,6 +408,16 @@ else
             say "  refers to; the shipped tree has them, and the session now does)"
         fi
     fi
+fi
+
+# The upstream ML4W based skeleton loads custom.lua when it exists.
+# Add Copper's defaults only for that layout and leave user overrides alone.
+copper_custom=${COPPER_HYPRLAND_CUSTOM:-/usr/share/copper/hyprland-overlay/.config/hypr/custom.lua}
+if [ -r "$copper_custom" ] && [ -f "$user_conf/hyprland.lua" ] &&
+   grep -qF 'require("custom")' "$user_conf/hyprland.lua" &&
+   [ ! -e "$user_conf/custom.lua" ] && [ ! -L "$user_conf/custom.lua" ]; then
+    cp "$copper_custom" "$user_conf/custom.lua" 2>"$NULLDEV" ||
+        say "could not copy Copper's optional Hyprland defaults"
 fi
 
 # Only missing ingot apps are offered; the manifest owns presence and install

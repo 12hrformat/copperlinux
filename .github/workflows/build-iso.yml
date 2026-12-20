@@ -76,6 +76,9 @@ jobs:
       - name: the gate suite
         run: sudo ./tests/branch-gate.sh
 
+      - name: Desktop recovery checks
+        run: sh tests/desktop-resilience-gate.sh
+
   build:
     runs-on: ubuntu-24.04
     permissions:

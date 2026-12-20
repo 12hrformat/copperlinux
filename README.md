@@ -54,6 +54,10 @@ Copper keeps the desktop choice simple. The current image includes XFCE and Niri
 
 Desktop sessions are started from the terminal. Run a launcher's `--check` option to check whether its required components are installed without starting the session.
 
+Use `copper-desktop` for automatic desktop fallback. See the
+[desktop recovery guide](docs/desktop-recovery.md) for configuration and
+troubleshooting, and [third party notices](THIRD_PARTY_NOTICES.md) for licenses.
+
 ## Ingot: Copper's package manager
 
 Ingot is Copper's own package manager. It reads the package index, downloads packages, checks their SHA-256 hashes, and installs them. It also supports removing and updating packages, searching, and handling dependencies.
