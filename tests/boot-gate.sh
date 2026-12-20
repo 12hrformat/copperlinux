@@ -203,8 +203,12 @@ grub)
              "$WORK/persist-root/upper/etc/systemd/system/iwd.service.d"
     printf 'gate-user\nBoot Gate\n' > "$WORK/persist-root/upper/etc/copper-firstboot.done"
     : > "$WORK/persist-root/upper/var/run/dbus/stale-runtime-marker"
+    # iwd's packaged unit sets DevicePolicy=closed. The kernel enforces that
+    # device cgroup policy through BPF, so the probe's shell must be granted
+    # the serial node explicitly or its echo exits 1 and iwd never reports.
     cat > "$WORK/persist-root/upper/etc/systemd/system/iwd.service.d/99-boot-gate.conf" <<'EOF'
 [Service]
+DeviceAllow=/dev/ttyS0 rw
 ExecStartPost=/bin/sh -c 'echo copper: boot-gate iwd active > /dev/ttyS0'
 ExecStopPost=/bin/sh -c 'echo copper: boot-gate iwd failed > /dev/ttyS0'
 EOF

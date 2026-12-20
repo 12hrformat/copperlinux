@@ -116,6 +116,8 @@ has "$REPO/tests/boot-gate.sh" 'ExecStartPost=/bin/sh -c' \
     "the QEMU boot test checks iwd's actual start result"
 has "$REPO/tests/boot-gate.sh" 'ExecStopPost=/bin/sh -c' \
     "the QEMU boot test reports iwd startup failure instead of a status-line timeout"
+has "$REPO/tests/boot-gate.sh" 'DeviceAllow=/dev/ttyS0 rw' \
+    "the QEMU boot test's probe can reach the serial console under DevicePolicy=closed"
 
 # Read the generated drop-ins, not the whole build script: build_iso asserts
 # these exact lines too, and a grep over the whole file would pass on the
