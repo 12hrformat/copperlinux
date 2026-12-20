@@ -494,6 +494,14 @@ fi
 # method, which change independently. 'image' components belong to the ISO:
 # report a missing one, never try to install it.
 missing=
+RUNTIME_PACKAGES=${COPPER_HYPRLAND_RUNTIME_PACKAGES:-/usr/share/copper/hyprland-runtime.packages}
+if [ -r "$RUNTIME_PACKAGES" ]; then
+    while read -r cname cprobe; do
+        case "$cname" in ''|'#'*) continue ;; esac
+        [ -n "$cprobe" ] && [ ! -e "$cprobe" ] || continue
+        missing="$missing $cname"
+    done < "$RUNTIME_PACKAGES"
+fi
 if [ -r "$APPS" ]; then
     while read -r cname cprobe corigin; do
         case "$cname" in ''|'#'*) continue ;; esac
@@ -532,8 +540,18 @@ if [ -n "$missing" ]; then
         failed=
         for c in $missing; do
             say "  $c ..."
-            if $SUDO $INGOT install "$c"; then
-                :
+            if $SUDO "$INGOT" install "$c"; then
+                # An installed record may outlive a deleted runtime file.
+                probe=
+                if [ -r "$RUNTIME_PACKAGES" ]; then
+                    probe=$(awk -v pkg="$c" '$1 == pkg { print $2; exit }' "$RUNTIME_PACKAGES")
+                fi
+                if [ -n "$probe" ] && [ ! -e "$probe" ]; then
+                    if ! $SUDO "$INGOT" reinstall "$c" || [ ! -e "$probe" ]; then
+                        say "  could not restore $probe from $c"
+                        failed=1
+                    fi
+                fi
             else
                 say "  could not install $c, continuing without it"
                 failed=1

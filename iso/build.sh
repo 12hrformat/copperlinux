@@ -195,7 +195,11 @@ fetch_sha256() { # fetch_sha256 <archive-basename> -> expected lowercase sha256
       echo 7454eb6935db17c6655576c2e1b0fabefd38b4d0936e0f87f48cd062ce91a057 ;;
     xz-5.4.6.tar.xz)
       echo b92d4e3a438affcf13362a1305cd9d94ed47ddda22e456a42791e630a5644f5c ;;
-    *) return 1 ;;
+    firefox-153.9.0esr.tar.xz)
+      echo 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99 ;;
+    *)
+      awk -v name="$1" '$1 == name { print $2; found=1; exit }
+        END { if (!found) exit 1 }' "$ROOT/hyprland-runtime.lock" ;;
   esac
 }
 
@@ -1584,6 +1588,7 @@ build_gui() {
 # The _seatd group, zsh and PipeWire are stage guarantees, not just package files: `build.sh iso` re-runs
 # rootfs and can erase the group, so a stamp-only guard would skip the repair. Include them in "already staged".
   if [ -e "$TGT/usr/bin/Xorg" ] && [ -e "$TGT/usr/bin/startxfce4" ] \
+     && [ -x "$TGT/usr/lib/firefox/firefox" ] \
      && [ -r "$TGT/usr/share/themes/Blacklight/index.theme" ] \
      && [ -r "$TGT/usr/share/copper/wallpapers/backlight-final.png" ] \
      && [ -x "$TGT/usr/bin/zsh" ] \
@@ -1609,19 +1614,27 @@ build_gui() {
     return
   fi
   echo "==> display stack (Xorg + XFCE)"
-  local DG="$DL/gui" status="$WORK/gui-status" STAGE="$WORK/gui-root" deb n
+  local DG="$DL/gui-noble" status="$WORK/gui-status" STAGE="$WORK/gui-root" deb n
   mkdir -p "$DG/partial"
   : > "$status"
 
-  # Package lists, refreshed when something is about to be downloaded
-  # anyway. A cold runner has none; a warm one re-reads them in seconds.
-  apt-get update -qq
+  # Resolve the image's packages from Noble even when the build host uses
+  # another distribution. Mixing host packages can require a newer glibc.
+  local GA="$WORK/gui-apt"
+  mkdir -p "$GA/sources.list.d" "$GA/lists/partial"
+  printf '%s\n' 'deb http://archive.ubuntu.com/ubuntu noble noble-updates noble-security main universe restricted multiverse' \
+    > "$GA/sources.list.d/noble.list"
+  local -a GOPT=(-o Dir::Etc::sourcelist=/dev/null
+    -o Dir::Etc::sourceparts="$GA/sources.list.d"
+    -o Dir::State::lists="$GA/lists" -o Acquire::Languages=none
+    -o Acquire::Retries=5)
+  apt-get "${GOPT[@]}" update -qq
 
 # Probe for an installable Candidate, not a name apt merely recognizes: firefox-esr on ubuntu is
 # Replaces-only and firefox on Kali is a dropped transitional.
   gui_carries() {
     local policy
-    policy=$(apt-cache policy "$1" 2>/dev/null) || return 1
+    policy=$(apt-cache "${GOPT[@]}" policy "$1" 2>/dev/null) || return 1
     grep -q '^ *Candidate: [^ (]' <<<"$policy"
   }
 
@@ -1733,14 +1746,7 @@ build_gui() {
     [ -n "$fusetools" ] || echo "  fuse" >&2
     exit 1
   fi
-# Ask apt for a browser Candidate: ubuntu knows firefox-esr only through Replaces, Kali carries it and
-# knows `firefox` only as a dropped transitional. The wrong probe shipped an image with no browser.
-  local browser="" p
-  for p in firefox-esr firefox; do
-    if gui_carries "$p"; then browser=$p; break; fi
-  done
-  [ -z "$browser" ] && echo "gui: no firefox package on this host" \
-    "(tried firefox-esr, firefox); the image will have no browser" >&2
+# Noble's Firefox package is a snap transition. Stage Mozilla's native ESR below.
 # openssl and ca-certificates are needed because busybox wget's TLS helper forks `openssl s_client` and
 # hangs on GitHub CDNs without it. e2fsprogs brings the real mkfs.ext4: busybox mke2fs makes ext2 with no
 # xattrs, which overlayfs rejects. Fonts cover the glyphs terminal tools draw, fontconfig supplies
@@ -1755,10 +1761,10 @@ build_gui() {
          fonts-dejavu-core fonts-noto-core fonts-noto-mono \
          fonts-noto-color-emoji fonts-symbola fonts-powerline fonts-font-awesome \
          fonts-hack fonts-jetbrains-mono fonts-firacode fonts-liberation \
-         fontconfig
+         fontconfig libheif1 libjpeg-turbo8 libdbus-glib-1-2 \
+         libgtk-3-0t64 libasound2t64 libx11-xcb1 libxtst6
   [ -n "$alsa" ] && set -- "$@" "$alsa"
   [ -n "$pixbuf" ] && set -- "$@" "$pixbuf"
-  [ -n "$browser" ] && set -- "$@" "$browser"
 # PulseAudio's daemon is the missing half of the audio stack: without it every client reports "no pulse
 # audio" even though the client libraries are staged.
   [ -n "$pulseaudio" ] && set -- "$@" "$pulseaudio"
@@ -1766,7 +1772,7 @@ build_gui() {
   [ -n "$vmtools" ] && set -- "$@" "$vmtools"
   set -- "$@" "$zsh" "$pipewire" "$pipewire_pulse" "$wireplumber"
   set -- "$@" "$fuselib" "$fusetools"
-  apt-get \
+  apt-get "${GOPT[@]}" \
     -o Dir::State::status="$status" \
     -o Dir::Cache::archives="$DG" \
     -o APT::Sandbox::User=root \
@@ -1790,6 +1796,25 @@ build_gui() {
   echo "  $n packages unpacked ($(du -sh "$STAGE" | cut -f1))"
 
   copy_stage_in "$STAGE" "$TGT"
+
+  # A warm tree may contain GLib from the build host. Replace the GLib
+  # family together so Firefox and the desktop use the Noble runtime.
+  local glib_file
+  for glib_file in "$STAGE"/usr/lib/x86_64-linux-gnu/lib{glib-2.0,gobject-2.0,gio-2.0,gmodule-2.0,gthread-2.0}*.so*; do
+    [ -e "$glib_file" ] || [ -L "$glib_file" ] || continue
+    cp -a -f "$glib_file" "$TGT/usr/lib/x86_64-linux-gnu/"
+  done
+
+  # Mozilla's native ESR archive works on the Noble glibc baseline.
+  local firefox_archive firefox_stage="$WORK/firefox-stage"
+  firefox_archive=$(fetch "https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/linux-x86_64/en-US/firefox-153.9.0esr.tar.xz")
+  rm -rf "$firefox_stage"
+  mkdir -p "$firefox_stage" "$TGT/usr/lib" "$TGT/usr/bin"
+  tar -xJf "$firefox_archive" -C "$firefox_stage"
+  [ -x "$firefox_stage/firefox/firefox" ] || { echo "gui: Firefox archive has no executable" >&2; exit 1; }
+  rm -rf "$TGT/usr/lib/firefox"
+  cp -a "$firefox_stage/firefox" "$TGT/usr/lib/firefox"
+  ln -sfn ../lib/firefox/firefox "$TGT/usr/bin/firefox"
 
   # NetworkManager owns Wi-Fi. Copper's existing udhcpc path continues to own
   # wired interfaces, avoiding two DHCP clients racing on Ethernet.
@@ -2126,7 +2151,7 @@ build_niri() {
     echo "niri: already staged, skipping"; return
   fi
   echo "==> niri session"
-  local DH="$DL/niri" STAGE="$WORK/niri-root" deb n
+  local DH="$DL/niri-noble" STAGE="$WORK/niri-root" deb n
   local HA="$WORK/niri-apt" status="$WORK/niri-status"
   local KEYRING="$HA/etc/apt/keyrings/praksharma-ubuntu-niri.gpg"
   mkdir -p "$DH/partial"
@@ -2163,17 +2188,10 @@ build_niri() {
   [ -s "$KEYRING" ] || { echo "niri: the PPA keyring came out empty" >&2; exit 1; }
   echo "  archive key verified ($NIRI_PPA_FPR)"
 
-# Use a private sourceparts dir (host sources plus the PPA) so apt never writes /etc/apt and later
-# stages cannot see the PPA and resolve differently.
-  if [ -d /etc/apt/sources.list.d ]; then
-    cp -a /etc/apt/sources.list.d/. "$HA/etc/apt/sources.list.d/" 2>/dev/null || :
-  fi
-  # If the host had nothing to copy (an unusual image), fall back to noble's
-  # own archive so the non-PPA half of the list still resolves.
-  if [ -z "$(ls -A "$HA/etc/apt/sources.list.d" 2>/dev/null)" ]; then
-    echo "deb http://archive.ubuntu.com/ubuntu noble main universe" \
-      > "$HA/etc/apt/sources.list.d/noble.list"
-  fi
+# Resolve against Noble and the Niri PPA only, regardless of the build host.
+  mkdir -p "$HA/lists/partial"
+  echo "deb http://archive.ubuntu.com/ubuntu noble noble-updates noble-security main universe restricted multiverse" \
+    > "$HA/etc/apt/sources.list.d/noble.list"
   echo "deb [signed-by=$KEYRING] $NIRI_PPA_URL noble main" \
     > "$HA/etc/apt/sources.list.d/praksharma-ubuntu-niri.list"
 
@@ -2183,6 +2201,7 @@ build_niri() {
   # warm runner re-reads its cached indexes instead of refetching them; the PPA
   # is simply one more source for apt-get update to fetch once.
   local -a AOPT=(
+    -o Dir::Etc::sourcelist=/dev/null -o Dir::State::lists="$HA/lists"
     -o Dir::Etc::sourceparts="$HA/etc/apt/sources.list.d"
     -o Dir::State::status="$status"
     -o Dir::Cache::archives="$DH"
@@ -2282,7 +2301,7 @@ build_niri() {
 # older base copy and leave niri unable to start. Stage the Layer Shell library by name too, or the bar
 # dies with undefined gtk_layer_try_force_commit.
   rm -rf "$WORK/niri-layer"; mkdir -p "$WORK/niri-layer"
-  ( cd "$WORK/niri-layer" && apt-get -o APT::Sandbox::User=root download libgtk-layer-shell0 ) \
+  ( cd "$WORK/niri-layer" && apt-get "${AOPT[@]}" download libgtk-layer-shell0 ) \
     >"$WORK/niri-layer.log" 2>&1 \
     || { echo "niri: could not fetch the Wayland Layer Shell library" >&2; cat "$WORK/niri-layer.log" >&2 2>/dev/null; exit 1; }
   for deb in "$WORK/niri-layer"/*.deb; do
@@ -3738,6 +3757,21 @@ security_fingerprint() {
 # 8. boot media (a pluggable provider turns the staged tree into an ISO)
 # ---------------------------------------------------------------
 build_iso() {
+  # Stage the same Hyprland payloads that Ingot uses. The lock file also
+  # makes cached builds independent of the build host's distribution.
+  local archive digest url file stage="$WORK/hyprland-stage"
+  rm -rf "$stage"; mkdir -p "$stage"
+  while read -r archive digest url; do
+    case "$archive" in ''|'#'*) continue ;; esac
+    file=$(fetch "$url")
+    tar -xzf "$file" -C "$stage"
+  done < "$ROOT/hyprland-runtime.lock"
+  cp -a -n "$stage"/. "$TGT"/
+  install -D -m 0644 "$ROOT/rootfs-overlay/usr/share/copper/hyprland-overlay/.config/hypr/custom.lua" \
+    "$TGT/usr/share/copper/hyprland-skel/.config/hypr/custom.lua"
+  [ -x "$TGT/usr/bin/Hyprland" ] && [ -x "$TGT/usr/bin/hyprland-dialog" ] || {
+    echo "iso: Hyprland or its GUI utilities were not staged" >&2; exit 1;
+  }
   # Check the final tree too, including cached stages and any optional
   # Hyprland installation. ELF dependencies can change between stages.
   local desktops=(/usr/bin/niri /usr/bin/xfce4-session)
