@@ -1,0 +1,29 @@
+#!/bin/sh
+# Start a requested desktop, trying installed alternatives after startup failures.
+set -u
+case "${1:-xfce}" in
+    xfce)     order="startxfce startniri starthyprland" ;;
+    niri)     order="startniri startxfce starthyprland" ;;
+    hyprland) order="starthyprland startxfce startniri" ;;
+    --help|-h)
+        echo "Usage: copper-desktop [xfce|niri|hyprland]"
+        exit 0 ;;
+    *) echo "Usage: copper-desktop [xfce|niri|hyprland]" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "copper-desktop: too many arguments" >&2; exit 2; }
+for launcher in $order; do
+    if ! command -v "$launcher" >/dev/null 2>&1; then
+        echo "copper-desktop: $launcher is unavailable" >&2
+        continue
+    fi
+    echo "copper-desktop: starting $launcher"
+    "$launcher" --no
+    status=$?
+    case "$status" in
+        20|21|22|23)
+            echo "copper-desktop: $launcher could not start (status $status); trying the next desktop" >&2 ;;
+        *) exit "$status" ;;
+    esac
+done
+echo "copper-desktop: no desktop could start; use a terminal launcher with --check" >&2
+exit 1

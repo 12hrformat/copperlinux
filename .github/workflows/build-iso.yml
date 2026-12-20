@@ -80,6 +80,9 @@ jobs:
       - name: the gate suite
         run: sudo ./tests/branch-gate.sh
 
+      - name: Desktop recovery checks
+        run: sh tests/desktop-resilience-gate.sh
+
   build:
     runs-on: ubuntu-24.04
     permissions:
@@ -165,6 +168,12 @@ jobs:
           path: iso/out/copper.iso
           if-no-files-found: error
           retention-days: 14
+
+      - name: Validate Ingot shell syntax
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox
+          busybox ash -n iso/rootfs-overlay/usr/bin/ingot
 
       - name: Install QEMU
         run: sudo apt-get install -y --no-install-recommends qemu-system-x86

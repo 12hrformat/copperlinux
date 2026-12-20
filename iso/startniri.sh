@@ -236,14 +236,14 @@ fi
 seed_added=0
 seed_config() {
     seed_added=0
-    seed_dir=$(mktemp -d "${TMPDIR:-/tmp}/startniri-seed.XXXXXX") || return 1
-    seed_list=$seed_dir/list
+    seed_tmp=$(mktemp -d "${TMPDIR:-/tmp}/startniri-seed.XXXXXX") || return 1
+    seed_list=$seed_tmp/list
     if [ ! -d "$SKEL" ]; then
-        rm -rf "$seed_dir"
+        rm -rf "$seed_tmp"
         return 1
     fi
     if ! ( cd "$SKEL" && find . \( -type f -o -type l \) ) > "$seed_list" 2>/dev/null; then
-        rm -rf "$seed_dir"
+        rm -rf "$seed_tmp"
         return 1
     fi
     while IFS= read -r seed_f; do
@@ -262,7 +262,7 @@ seed_config() {
             say "  could not copy $seed_rel into $HOME"
         fi
     done < "$seed_list"
-    rm -rf "$seed_dir"
+    rm -rf "$seed_tmp"
     return 0
 }
 
