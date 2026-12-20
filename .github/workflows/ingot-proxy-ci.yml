@@ -34,15 +34,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The default proxy and direct GitHub baseline gate this workflow.
+        # Other public mirrors are best-effort: they rate-limit and disappear.
         include:
           - name: "gh-proxy.com"
             mirrors: "https://gh-proxy.com"
           - name: "ghfast.top"
             mirrors: "https://ghfast.top"
+            optional: true
           - name: "ghfile.geekertao.top"
             mirrors: "https://ghfile.geekertao.top"
+            optional: true
           - name: "gh.ddlc.top (candidate)"
             mirrors: "https://gh.ddlc.top"
+            optional: true
           - name: "Direct GitHub baseline"
             mirrors: "none"
 
@@ -52,6 +57,7 @@ jobs:
       INGOT_DOWNLOAD_TIMEOUT: "120"
       TEST_PACKAGE: ${{ github.event.inputs.package || 'figlet' }}
       PROXY_NAME: ${{ matrix.name }}
+      OPTIONAL: ${{ matrix.optional == true }}
 
     steps:
       - name: Check out Copper Linux
@@ -149,7 +155,10 @@ jobs:
 
             if [ "$TEST_PACKAGE" = "figlet" ]; then
               test -x "$INGOT_ROOT/usr/bin/figlet"
-              "$INGOT_ROOT/usr/bin/figlet" "Copper CI proxy test" >/dev/null
+              test -r "$INGOT_ROOT/usr/share/figlet/standard.flf"
+              "$INGOT_ROOT/usr/bin/figlet" \
+                -f "$INGOT_ROOT/usr/share/figlet/standard.flf" \
+                "Copper CI proxy test" >/dev/null
             fi
 
             echo "PASS: $PROXY_NAME installed $TEST_PACKAGE in ${elapsed}s"
@@ -164,11 +173,19 @@ jobs:
             status=$?
             echo "FAIL: $PROXY_NAME could not install $TEST_PACKAGE (exit $status)" >&2
             {
-              echo "## FAIL: $PROXY_NAME"
+              if [ "${OPTIONAL:-false}" = "true" ]; then
+                echo "## FAIL (optional): $PROXY_NAME"
+              else
+                echo "## FAIL: $PROXY_NAME"
+              fi
               echo "- Package: \`$TEST_PACKAGE\`"
               echo "- Mirror: \`$INGOT_MIRRORS\`"
               echo "- Ingot exit code: $status"
               echo "- Inspect this job's log to distinguish metadata, transport, checksum, or extraction failure."
             } >> "$GITHUB_STEP_SUMMARY"
+            if [ "${OPTIONAL:-false}" = "true" ]; then
+              echo "::warning::$PROXY_NAME is an optional third-party mirror; failure is non-gating."
+              exit 0
+            fi
             exit "$status"
           fi

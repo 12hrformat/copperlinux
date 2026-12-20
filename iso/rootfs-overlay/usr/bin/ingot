@@ -398,6 +398,7 @@ dl_sources() {
     for _src_mp in $_src_mirrors; do
         printf '%s/%s\n' "$_src_mp" "$1"
     done
+    printf '%s\n' "$1"
 }
 
 # One source, up to the caller-selected number of fresh attempts.
