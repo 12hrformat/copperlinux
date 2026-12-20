@@ -420,6 +420,16 @@ hasnt iso/build.sh 'noble noble-updates noble-security' \
     "no one-line source packs several Noble suites into its distribution field"
 
 echo
+echo "config: package stages discard stale cached .debs before downloading"
+# A restored iso/work cache keeps apt archive directories from earlier runs.
+# When a package splits (linux-firmware -> linux-firmware-*), unpacking the
+# old .deb next to the newly resolved ones makes their payloads collide.
+has iso/build.sh 'rm -rf "$DG"; mkdir -p "$DG/partial"' \
+    "the GUI stage clears its cached apt archive directory before downloading"
+has iso/build.sh 'rm -rf "$DH"; mkdir -p "$DH/partial"' \
+    "the Niri stage clears its cached apt archive directory before downloading"
+
+echo
 echo "config: CI builds and boots the systemd-only image"
 has .github/workflows/build-iso.yml 'sudo bash iso/build.sh unified' \
     "the workflow builds the unified tree"

@@ -1085,6 +1085,26 @@ else
         "the guard no longer asks whether the tree still has the _seatd group"
 fi
 
+# ---------------- 8b. stages clear stale cached .debs before resolving ------
+# A restored iso/work cache keeps .debs from an earlier package split next to
+# the packages a new run resolves; unpacking both made linux-firmware's payloads
+# collide in build_gui. Clearing must happen before apt-get resolves this run.
+for spec in build_gui:DG build_niri:DH; do
+    fn=${spec%%:*}; var=${spec#*:}
+    fn_lines=$(extract "$fn")
+    clean_line=$(printf '%s\n' "$fn_lines" \
+        | grep -nF "rm -rf \"\$$var\"; mkdir -p \"\$$var/partial\"" \
+        | head -n1 | cut -d: -f1)
+    dl_line=$(printf '%s\n' "$fn_lines" \
+        | grep -nF -- '--download-only' | head -n1 | cut -d: -f1)
+    if [ -n "$clean_line" ] && [ -n "$dl_line" ] && [ "$clean_line" -lt "$dl_line" ]; then
+        ok "$fn clears its cached apt archive directory before downloading"
+    else
+        bad "$fn clears its cached apt archive directory before downloading" \
+            "clean line '$clean_line', download line '$dl_line'"
+    fi
+done
+
 # ---------------- 9. copy_stage_in merges package dirs over cached non-dirs --
 # A cached tree can hold an old symlink or file where the newer package has a
 # directory (linux-firmware's nvidia/ad10x). Plain cp -a -n failed the GUI stage

@@ -1701,7 +1701,12 @@ build_gui() {
   fi
   echo "==> display stack (Xorg + XFCE)"
   local DG="$DL/gui-noble" status="$WORK/gui-status" STAGE="$WORK/gui-root" deb n
-  mkdir -p "$DG/partial"
+  # Clear the cached apt archive directory: a restored iso/work cache can
+  # still hold .deb files from an older package split (for example the
+  # monolithic linux-firmware next to the newer linux-firmware-* packages),
+  # and unpacking both makes their payloads collide. Only this run's resolved
+  # packages may be unpacked.
+  rm -rf "$DG"; mkdir -p "$DG/partial"
   : > "$status"
 
   # Resolve the image's packages from Noble even when the build host uses
@@ -2242,7 +2247,9 @@ build_niri() {
   local DH="$DL/niri-noble" STAGE="$WORK/niri-root" deb n
   local HA="$WORK/niri-apt" status="$WORK/niri-status"
   local KEYRING="$HA/etc/apt/keyrings/praksharma-ubuntu-niri.gpg"
-  mkdir -p "$DH/partial"
+  # As in build_gui: drop .debs from an earlier cache restore so only the
+  # packages resolved in this run are unpacked.
+  rm -rf "$DH"; mkdir -p "$DH/partial"
   : > "$status"
 
   # ---- the archive key, by fingerprint ----------------------------------
