@@ -35,6 +35,7 @@ esac
 # how the gate points ingot at a scratch server, and how a user picks a mirror.
 DEFAULT_REPO='https://12hrformat.github.io/copper-ingot-repo'
 repo_url=$DEFAULT_REPO
+INGOT_MIRRORS=${INGOT_MIRRORS:-https://gh-proxy.com}
 [ -r /etc/ingot.conf ] && . /etc/ingot.conf
 [ -n "${INGOT_REPO:-}" ] && repo_url=$INGOT_REPO
 
