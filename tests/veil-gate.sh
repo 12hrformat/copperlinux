@@ -924,25 +924,31 @@ HAVE_NOBODY=0
 echo
 echo "=== non-root: help allowed, everything else refused"
 if command -v su >/dev/null 2>&1 && [ "$HAVE_NOBODY" = 1 ]; then
-    run_cap su -s /bin/sh nobody -c "PATH=/usr/bin:/bin; exec /bin/sh \"$CLI\" help"
+    # The checkout can live under a home directory nobody cannot traverse
+    # (GitHub-hosted runners do). Stage a root-owned 0755 copy in the 0711
+    # scratch dir so these probes test the CLI's root check, not checkout
+    # permissions or whatever mode Windows handed the working tree.
+    NONROOT_CLI="$BASE/copper-veil-nonroot"
+    cp -- "$CLI" "$NONROOT_CLI" && chown 0:0 "$NONROOT_CLI" && chmod 0755 "$NONROOT_CLI"
+    run_cap su -s /bin/sh nobody -c "PATH=/usr/bin:/bin; exec /bin/sh \"$NONROOT_CLI\" help"
     if [ "$RC" = 0 ] && grep -q '^usage: copper-veil' "$OUT"; then
         ok "non-root help exits 0 with usage"
     else
         bad "non-root help exits 0 with usage" "rc=$RC err=$(head -c 200 "$ERR" | tr '\n' '|')"
     fi
-    run_cap su -s /bin/sh nobody -c "PATH=/usr/bin:/bin; exec /bin/sh \"$CLI\" --help"
+    run_cap su -s /bin/sh nobody -c "PATH=/usr/bin:/bin; exec /bin/sh \"$NONROOT_CLI\" --help"
     if [ "$RC" = 0 ] && grep -q '^usage: copper-veil' "$OUT"; then
         ok "non-root --help exits 0"
     else
         bad "non-root --help exits 0" "rc=$RC"
     fi
-    run_cap su -s /bin/sh nobody -c "PATH=/usr/bin:/bin; exec /bin/sh \"$CLI\" status"
+    run_cap su -s /bin/sh nobody -c "PATH=/usr/bin:/bin; exec /bin/sh \"$NONROOT_CLI\" status"
     if [ "$RC" = 1 ] && grep -q 'must be run as root' "$ERR"; then
         ok "non-root status is refused before touching state"
     else
         bad "non-root status is refused before touching state" "rc=$RC err=$(head -c 200 "$ERR" | tr '\n' '|')"
     fi
-    run_cap su -s /bin/sh nobody -c "PATH=/usr/bin:/bin; COPPER_VEIL_STATE_DIR=$BASE/nonroot-state COPPER_VEIL_RUN_DIR=$BASE/nonroot-run COPPER_VEIL_WORKSPACE=$BASE/nonroot-ws COPPER_VEIL_LIB=$BASE/nonroot-lib exec /bin/sh \"$CLI\" create d --user nobody --network none --persistence persistent"
+    run_cap su -s /bin/sh nobody -c "PATH=/usr/bin:/bin; COPPER_VEIL_STATE_DIR=$BASE/nonroot-state COPPER_VEIL_RUN_DIR=$BASE/nonroot-run COPPER_VEIL_WORKSPACE=$BASE/nonroot-ws COPPER_VEIL_LIB=$BASE/nonroot-lib exec /bin/sh \"$NONROOT_CLI\" create d --user nobody --network none --persistence persistent"
     if [ "$RC" = 1 ] && grep -q 'must be run as root' "$ERR" && [ ! -e "$BASE/nonroot-state" ] && [ ! -e "$BASE/nonroot-run" ]; then
         ok "non-root create is refused and creates no state"
     else
