@@ -350,31 +350,44 @@ download_once() {
 # first and the direct URL last: <prefix>/https://github.com/<owner>/<repo>/releases/download/<tag>/<file>.
 # Only release assets are rewritten; Pages metadata is not throttled. INGOT_MIRRORS
 # overrides the list ("none" disables it) so tests exercise one source at a time.
-mirror_prefixes() {   # -> the mirrors to try, one per line
-  if [ -n "${INGOT_MIRRORS+x}" ]; then
-    case "$INGOT_MIRRORS" in
-      ''|none|off|no) return 0 ;;
+mirror_prefixes() {
+    if [ -n "${INGOT_MIRRORS+x}" ]; then
+        case "$INGOT_MIRRORS" in
+            ''|none|off|no) return 0 ;;
+        esac
+        printf '%s\n' $INGOT_MIRRORS
+        return 0
+    fi
+
+    printf '%s\n' \
+        https://gh-proxy.com \
+        https://ghfast.top \
+        https://ghfile.geekertao.top
+}
+
+dl_sources() {
+    case "$1" in
+        https://github.com/*/releases/download/*) ;;
+        *)
+            printf '%s\n' "$1"
+            return 0
+            ;;
     esac
-    printf '%s\n' $INGOT_MIRRORS
-    return 0
-  fi
-  printf '%s\n' https://gh-proxy.com https://xsadwsd.kdns.fr
+
+    _src_mirrors=$(mirror_prefixes)
+
+    if [ -z "$_src_mirrors" ]; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+
+    for _src_mp in $_src_mirrors; do
+        printf '%s/%s\n' "$_src_mp" "$1"
+    done
 }
 
-dl_sources() {   # dl_sources <url> -> candidates, best first, one per line
-  case "$1" in
-    https://github.com/*/releases/download/*) ;;
-    *) printf '%s\n' "$1"; return 0 ;;
-  esac
-  for _src_mp in $(mirror_prefixes); do
-    printf '%s/%s\n' "$_src_mp" "$1"
-  done
-  printf '%s\n' "$1"
-}
-
-# dl_attempt <file> <url> [size] [sha256] [max-bytes]
-# One source, up to five fresh shots. The file is removed before every attempt
-# so bytes from different servers or partial runs never add up past the cap.
+# One source, up to the caller-selected number of fresh attempts.
+# The file is removed before every attempt so partial downloads never accumulate.
 dl_attempt() {
   _a_file=$1; _a_url=$2; _a_total=${3:-}; _a_want=${4:-}; _a_limit=${5:-}
   if ! valid_url "$_a_url"; then
@@ -385,7 +398,11 @@ dl_attempt() {
     if [ -n "$_a_total" ]; then _a_limit=$_a_total; else _a_limit=$MAX_PAYLOAD_BYTES; fi
   fi
   rm -f "$_a_file" "$_a_file.wget-error"
-  _a_tries=5
+  _a_tries=${6:-5}
+
+ case "$_a_tries" in
+     ''|*[!0-9]*|0) _a_tries=5 ;;
+ esac
   while [ "$_a_tries" -gt 0 ]; do
     download_once "$_a_file" "$_a_url" "$_a_total" "$_a_limit"
     _a_rc=$?
@@ -425,23 +442,57 @@ dl_attempt() {
 # Returns 2 when a source exceeded its byte cap, so callers can give the
 # configured-limit diagnostic instead of a generic network error.
 dl() {
-  dl_file=$1; dl_url=$2; dl_total=${3:-}; dl_want=${4:-}; dl_limit=${5:-}
-  if [ -n "$dl_total" ]; then
-    _dl_label=${dl_name:-$(basename "$dl_url")}
-    echo "ingot: downloading $_dl_label ($(human_size "$dl_total"))" >&2
-  else
-    _dl_label=${dl_name:-$(basename "$dl_url")}
-    echo "ingot: fetching $_dl_label" >&2
-  fi
-  for _dl_src in $(dl_sources "$dl_url"); do
-    [ "$_dl_src" = "$dl_url" ] || echo "ingot: source $_dl_src" >&2
-    dl_attempt "$dl_file" "$_dl_src" "$dl_total" "$dl_want" "$dl_limit"
-    _dl_rc=$?
-    [ "$_dl_rc" -eq 0 ] && return 0
-    [ "$_dl_rc" -eq 2 ] && return 2
-  done
-  echo "ingot: download failed (${dl_name:-$dl_url})" >&2
-  return 1
+    dl_file=$1
+    dl_url=$2
+    dl_total=${3:-}
+    dl_want=${4:-}
+    dl_limit=${5:-}
+
+    if [ -n "$dl_total" ]; then
+        _dl_label=${dl_name:-$(basename "$dl_url")}
+        echo "ingot: downloading $_dl_label ($(human_size "$dl_total"))" >&2
+    else
+        _dl_label=${dl_name:-$(basename "$dl_url")}
+        echo "ingot: fetching $_dl_label" >&2
+    fi
+
+    # One attempt per proxy for the main GitHub Release download.
+    case "$dl_url" in
+        https://github.com/*/releases/download/*)
+            _dl_source_tries=1
+            ;;
+        *)
+            _dl_source_tries=5
+            ;;
+    esac
+
+    _dl_limit_hit=0
+
+    for _dl_src in $(dl_sources "$dl_url"); do
+        [ "$_dl_src" = "$dl_url" ] || \
+            echo "ingot: trying proxy $_dl_src" >&2
+
+        dl_attempt \
+            "$dl_file" \
+            "$_dl_src" \
+            "$dl_total" \
+            "$dl_want" \
+            "$dl_limit" \
+            "$_dl_source_tries"
+
+        _dl_rc=$?
+
+        [ "$_dl_rc" -eq 0 ] && return 0
+
+        # A failed source must not prevent trying another proxy.
+        [ "$_dl_rc" -eq 2 ] && _dl_limit_hit=1
+    done
+
+    echo "ingot: all download sources failed (${dl_name:-$dl_url})" >&2
+
+    [ "$_dl_limit_hit" -eq 1 ] && return 2
+
+    return 1
 }
 
 # ---- names, paths and metadata --------------------------------------------
