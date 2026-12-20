@@ -579,6 +579,30 @@ else
         "the include or a stamp input is gone from iso/build.sh"
 fi
 
+# The Copper Veil GUI has to be reachable from the shipped keymap, not just
+# from a desktop file that niri never shows.
+echo
+echo "=== case 25b: Copper Veil is bound in the shipped niri config ==="
+NIRI_SKEL="$REPO/iso/rootfs-overlay/usr/share/copper/niri-skel/.config/niri/config.kdl"
+if [ -s "$NIRI_SKEL" ]; then
+    ok "  the shipped niri config exists"
+else
+    bad "  the shipped niri config exists" "missing or empty: $NIRI_SKEL"
+fi
+if grep -qF 'Mod+Alt+V' "$NIRI_SKEL" &&
+   grep -qF 'spawn "/usr/bin/copper-veil-ui"' "$NIRI_SKEL"; then
+    ok "  Mod+Alt+V spawns /usr/bin/copper-veil-ui"
+else
+    bad "  Mod+Alt+V spawns /usr/bin/copper-veil-ui" \
+        "the Copper Veil bind or its spawn action is missing"
+fi
+if [ "$(grep -cF 'Mod+Alt+V' "$NIRI_SKEL")" = 1 ]; then
+    ok "  the Copper Veil bind is defined exactly once"
+else
+    bad "  the Copper Veil bind is defined exactly once" \
+        "Mod+Alt+V appears $(grep -cF 'Mod+Alt+V' "$NIRI_SKEL") times"
+fi
+
 echo
 echo "=== case 26: VMware with a render node keeps hardware rendering ==="
 # VMware with a render node must keep it: forcing llvmpipe left a live socket

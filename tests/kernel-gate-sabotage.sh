@@ -147,6 +147,21 @@ else
 fi
 rm -rf "$T"
 
+# 6. the Landlock active-LSM assertion is removed: CONFIG_LSM goes unchecked.
+run_case "the CONFIG_LSM assertion is removed" \
+    '  if ! grep -Eq '"'"'^CONFIG_LSM="landlock(,|")'"'"' "$cfg"; then
+    echo "kernel: CONFIG_LSM does not lead with landlock; Copper Veil needs it" >&2
+    exit 1
+  fi' \
+    '  :' \
+    "CONFIG_LSM"
+
+# 7. the LSM check accepts landlock anywhere in the list instead of leading it.
+run_case "CONFIG_LSM may list landlock second" \
+    '  if ! grep -Eq '"'"'^CONFIG_LSM="landlock(,|")'"'"' "$cfg"; then' \
+    '  if ! grep -Eq '"'"'^CONFIG_LSM="[^"]*landlock'"'"' "$cfg"; then' \
+    "CONFIG_LSM"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "kernel config sabotage suite: the gate catches every planted defect"

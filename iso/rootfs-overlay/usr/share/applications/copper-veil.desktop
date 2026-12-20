@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Copper Veil
+Comment=Privacy domains, leases, handoff and ledger
+Exec=/usr/bin/copper-veil-ui
+TryExec=/usr/bin/copper-veil-ui
+Terminal=false
+Categories=Settings;Security;System;
+StartupNotify=true

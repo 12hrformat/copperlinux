@@ -494,6 +494,8 @@ require_kernel_config() {
              SLAB_FREELIST_HARDENED SHUFFLE_PAGE_ALLOCATOR \
              INIT_ON_ALLOC_DEFAULT_ON RANDOM_KMALLOC_CACHES \
              SECCOMP SECCOMP_FILTER SECURITY_YAMA IPV6 \
+             NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS \
+             CGROUPS CGROUP_BPF BPF BPF_SYSCALL SECURITY SECURITY_LANDLOCK \
              NETFILTER NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 \
              NF_TABLES_IPV6 NF_CONNTRACK NFT_CT ; do
     grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
@@ -501,6 +503,14 @@ require_kernel_config() {
   if [ -n "$missing" ]; then
     echo "kernel: these hardening or firewall options did not survive" >&2
     echo "        olddefconfig:$missing" >&2
+    exit 1
+  fi
+
+  # Landlock compiled in is not enough: it must also be in the active LSM
+  # list, first so it stacks with the rest.  Copper Veil's last-line
+  # filesystem confinement fails closed if this is missing.
+  if ! grep -Eq '^CONFIG_LSM="landlock(,|")' "$cfg"; then
+    echo "kernel: CONFIG_LSM does not lead with landlock; Copper Veil needs it" >&2
     exit 1
   fi
 
@@ -583,6 +593,9 @@ build_kernel() {
       --enable SHUFFLE_PAGE_ALLOCATOR --enable INIT_ON_ALLOC_DEFAULT_ON \
       --enable RANDOM_KMALLOC_CACHES --enable SECCOMP --enable SECCOMP_FILTER \
       --enable SECURITY_YAMA --enable IPV6 \
+      --enable NAMESPACES --enable UTS_NS --enable IPC_NS --enable USER_NS \
+      --enable PID_NS --enable NET_NS --enable CGROUPS --enable CGROUP_BPF \
+      --enable BPF --enable BPF_SYSCALL --enable SECURITY --enable SECURITY_LANDLOCK \
       --enable NETFILTER --enable NF_TABLES --enable NF_TABLES_INET \
       --enable NF_TABLES_IPV4 --enable NF_TABLES_IPV6 \
       --enable NF_CONNTRACK --enable NFT_CT \
@@ -593,6 +606,8 @@ build_kernel() {
       --enable CRYPTO_AES --enable CRYPTO_DES --enable CRYPTO_CMAC --enable CRYPTO_HMAC \
       --enable CRYPTO_AES_NI_INTEL --enable CRYPTO_SHA1_SSSE3 --enable CRYPTO_SHA256_SSSE3 \
       --enable CRYPTO_SHA512_SSSE3
+    # Copper Veil needs Landlock in the active LSM list, not just compiled in.
+    scripts/config --set-str LSM "landlock,yama"
     # Discover driver tristates from the pinned kernel itself. With MODULES
     # disabled, eligible wireless drivers resolve to built-ins, and PCI/USB
     # IDs are matched by the kernel at probe time without a chipset allowlist.
@@ -1027,11 +1042,23 @@ build_copper() {
   # stage rebuild on every run.
   if [ -x "$TGT/usr/bin/copper-firstboot" ] \
      && [ -x "$TGT/usr/bin/xprobe" ] && [ -x "$TGT/sbin/shutdown" ] \
+     && [ -x "$TGT/usr/bin/copper-veil" ] \
+     && [ -x "$TGT/usr/bin/copper-veil-ui" ] \
+     && [ -x "$TGT/usr/lib/copper/veil/copper-veil-exec" ] \
+     && [ -x "$TGT/usr/lib/copper/veil/copper-veil-handoff" ] \
+     && [ -x "$TGT/usr/lib/copper/veil/copper-veil-pty" ] \
+     && [ -r "$TGT/usr/lib/copper/veil/ui/backend.py" ] \
+     && [ -r "$TGT/usr/lib/copper/veil/ui/main.py" ] \
+     && [ -r "$TGT/usr/lib/copper/veil/ui/view.py" ] \
      && stamped_skip "$WORK/copper.stamp" "$SELF" \
         "$ROOT/firstboot/copper-firstboot.c" \
         "$ROOT/startxfce.sh" "$ROOT/startniri.sh" \
         "$ROOT/x11/probe/xprobe.c" "$ROOT/shutdown.sh" \
-        "$ROOT/copper.sh"
+        "$ROOT/copper.sh" \
+        "$ROOT/veil/copper-veil" "$ROOT/veil/copper-veil-exec.c" \
+        "$ROOT/veil/copper-veil-handoff.c" "$ROOT/veil/copper-veil-pty.c" \
+        "$ROOT/veil/copper-veil-ui" "$ROOT/veil/ui/backend.py" \
+        "$ROOT/veil/ui/main.py" "$ROOT/veil/ui/view.py"
   then
     echo "copper: already built, skipping"; return
   fi
@@ -1044,6 +1071,31 @@ build_copper() {
      "$ROOT/x11/probe/xprobe.c"
 
   install -m 0755 "$ROOT/copper.sh" "$TGT/usr/bin/copper"
+
+  # Copper Veil: root-only CLI plus its three non-setuid helpers.  The helpers
+  # are ordinary root-owned executables invoked by systemd units and by the
+  # CLI; nothing here grants privilege by itself.
+  install -m 0755 "$ROOT/veil/copper-veil" "$TGT/usr/bin/copper-veil"
+  mkdir -p "$TGT/usr/lib/copper/veil"
+  $CC $CFLAGS -std=c11 -o "$TGT/usr/lib/copper/veil/copper-veil-exec" \
+     "$ROOT/veil/copper-veil-exec.c"
+  $CC $CFLAGS -std=c11 -o "$TGT/usr/lib/copper/veil/copper-veil-handoff" \
+     "$ROOT/veil/copper-veil-handoff.c"
+  $CC $CFLAGS -std=c11 -o "$TGT/usr/lib/copper/veil/copper-veil-pty" \
+     "$ROOT/veil/copper-veil-pty.c"
+  chmod 0755 "$TGT/usr/lib/copper/veil/copper-veil-exec" \
+             "$TGT/usr/lib/copper/veil/copper-veil-handoff" \
+             "$TGT/usr/lib/copper/veil/copper-veil-pty"
+
+  # Copper Veil desktop GUI: an unprivileged launcher plus root-owned Python
+  # modules.  None of these files is setuid; privileged actions still go
+  # through pkexec to /usr/bin/copper-veil.
+  install -m 0755 "$ROOT/veil/copper-veil-ui" "$TGT/usr/bin/copper-veil-ui"
+  mkdir -p "$TGT/usr/lib/copper/veil/ui"
+  chmod 0755 "$TGT/usr/lib/copper/veil/ui"
+  install -m 0644 "$ROOT/veil/ui/backend.py" "$TGT/usr/lib/copper/veil/ui/backend.py"
+  install -m 0644 "$ROOT/veil/ui/main.py" "$TGT/usr/lib/copper/veil/ui/main.py"
+  install -m 0644 "$ROOT/veil/ui/view.py" "$TGT/usr/lib/copper/veil/ui/view.py"
 
   # The XFCE launcher. It ships now, before XFCE does, because what it is for
   # today is failing informatively: it names the missing piece and returns a
@@ -1072,8 +1124,19 @@ build_copper() {
   for f in usr/bin/copper-firstboot \
            usr/bin/startxfce usr/bin/startniri \
            usr/bin/xprobe sbin/shutdown \
-           usr/bin/copper; do
+           usr/bin/copper usr/bin/copper-veil usr/bin/copper-veil-ui \
+           usr/lib/copper/veil/copper-veil-exec \
+           usr/lib/copper/veil/copper-veil-handoff \
+           usr/lib/copper/veil/copper-veil-pty; do
     if [ ! -x "$TGT/$f" ]; then
+      echo "copper: $f is missing from the staged rootfs" >&2
+      exit 1
+    fi
+  done
+  for f in usr/lib/copper/veil/ui/backend.py \
+           usr/lib/copper/veil/ui/main.py \
+           usr/lib/copper/veil/ui/view.py; do
+    if [ ! -r "$TGT/$f" ]; then
       echo "copper: $f is missing from the staged rootfs" >&2
       exit 1
     fi
@@ -1081,7 +1144,11 @@ build_copper() {
   stamp_set "$WORK/copper.stamp" "$SELF" \
     "$ROOT/firstboot/copper-firstboot.c" \
     "$ROOT/startxfce.sh" "$ROOT/startniri.sh" "$ROOT/x11/probe/xprobe.c" "$ROOT/shutdown.sh" \
-    "$ROOT/copper.sh"
+    "$ROOT/copper.sh" \
+    "$ROOT/veil/copper-veil" "$ROOT/veil/copper-veil-exec.c" \
+    "$ROOT/veil/copper-veil-handoff.c" "$ROOT/veil/copper-veil-pty.c" \
+    "$ROOT/veil/copper-veil-ui" "$ROOT/veil/ui/backend.py" \
+    "$ROOT/veil/ui/main.py" "$ROOT/veil/ui/view.py"
 }
 
 # ---------------------------------------------------------------
@@ -1400,6 +1467,8 @@ assert_shell_scripts_parse() {
     posix_files="iso/copper.sh
              iso/rootfs-overlay/usr/bin/ingot
              iso/rootfs-overlay/usr/bin/copper-audio
+             iso/veil/copper-veil
+             iso/veil/copper-veil-ui
              iso/copperinstaller/copperinstaller
              iso/systemd/copper-tty-clear iso/systemd/copper-console
              iso/systemd/copper-dhcp
@@ -1514,6 +1583,9 @@ build_gui() {
      && [ -x "$TGT/usr/bin/zsh" ] \
      && [ -x "$TGT/usr/bin/pipewire" ] \
      && [ -x "$TGT/usr/bin/wireplumber" ] \
+     && [ -x "$TGT/usr/bin/python3" ] \
+     && [ -r "$TGT/usr/lib/python3/dist-packages/gi/__init__.py" ] \
+     && [ -r "$TGT/usr/lib/x86_64-linux-gnu/girepository-1.0/Gtk-3.0.typelib" ] \
      && [ -x "$TGT/usr/bin/nmcli" ] \
      && [ -x "$TGT/usr/sbin/NetworkManager" ] \
      && [ -x "$TGT/usr/bin/iwctl" ] \
@@ -1673,6 +1745,7 @@ build_gui() {
          iputils-ping curl rfkill linux-firmware wireless-regdb \
          adwaita-icon-theme dmz-cursor-theme librsvg2-common openssl ca-certificates e2fsprogs \
          libc-bin make nano bash ncurses-base \
+         python3 python3-gi gir1.2-gtk-3.0 \
          fonts-dejavu-core fonts-noto-core fonts-noto-mono \
          fonts-noto-color-emoji fonts-symbola fonts-powerline fonts-font-awesome \
          fonts-hack fonts-jetbrains-mono fonts-firacode fonts-liberation \
@@ -1923,6 +1996,9 @@ EOF
            usr/bin/dbus-daemon usr/bin/dbus-launch \
            usr/bin/zsh usr/bin/pipewire usr/bin/pipewire-pulse \
            usr/bin/wireplumber \
+           usr/bin/python3 \
+           usr/lib/python3/dist-packages/gi/__init__.py \
+           usr/lib/x86_64-linux-gnu/girepository-1.0/Gtk-3.0.typelib \
            usr/bin/amixer usr/sbin/alsactl usr/bin/speaker-test \
            usr/bin/pactl usr/bin/pavucontrol bin/fusermount \
            etc/pulse/default.pa \
@@ -1934,6 +2010,14 @@ EOF
       exit 1
     fi
   done
+  # The Copper Veil GUI needs a runnable python3, PyGObject, and the GTK 3
+  # typelib; it is an unprivileged front end for the root-only CLI.
+  if [ ! -x "$TGT/usr/bin/python3" ] \
+     || [ ! -r "$TGT/usr/lib/python3/dist-packages/gi/__init__.py" ] \
+     || [ ! -r "$TGT/usr/lib/x86_64-linux-gnu/girepository-1.0/Gtk-3.0.typelib" ]; then
+    echo "gui: Copper Veil GUI runtime (python3 + python3-gi + gir1.2-gtk-3.0) is unusable" >&2
+    exit 1
+  fi
   # AppImages call fusermount as the logged-in (non-root) user. The kernel only
   # permits that when the helper is root-owned and setuid. The fuse package
   # ships it at /bin/fusermount (Copper's tree is deliberately not merged-usr),
@@ -3191,6 +3275,19 @@ EOF
   for cmd in usr/sbin/nft usr/bin/copper-firewall usr/bin/copper-hotspot-auth; do
     if [ ! -x "$TGT/$cmd" ]; then
       echo "systemd: $cmd is missing or not executable; the packet filter unit needs it" >&2
+      exit 1
+    fi
+  done
+  # Copper Veil runs sessions as transient systemd units and uses util-linux
+  # tools for locking and tmpfs mounts; every one must exist in the image.
+  for cmd in usr/bin/copper-veil \
+             usr/lib/copper/veil/copper-veil-exec \
+             usr/lib/copper/veil/copper-veil-handoff \
+             usr/lib/copper/veil/copper-veil-pty \
+             usr/bin/systemd-run usr/bin/systemctl usr/bin/flock \
+             usr/bin/mount usr/bin/umount; do
+    if [ ! -x "$TGT/$cmd" ]; then
+      echo "systemd: $cmd is missing or not executable; Copper Veil needs it" >&2
       exit 1
     fi
   done

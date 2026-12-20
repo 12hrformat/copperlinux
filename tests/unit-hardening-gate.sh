@@ -382,7 +382,9 @@ STACKPROTECTOR STACKPROTECTOR_STRONG STRICT_DEVMEM IO_STRICT_DEVMEM \
 SLAB_FREELIST_RANDOM SLAB_FREELIST_HARDENED SHUFFLE_PAGE_ALLOCATOR \
 INIT_ON_ALLOC_DEFAULT_ON RANDOM_KMALLOC_CACHES SECCOMP SECCOMP_FILTER \
 SECURITY_YAMA IPV6 NETFILTER NF_TABLES NF_TABLES_INET NF_TABLES_IPV4 \
-NF_TABLES_IPV6 NF_CONNTRACK NFT_CT"
+NF_TABLES_IPV6 NF_CONNTRACK NFT_CT \
+NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS \
+CGROUPS CGROUP_BPF BPF BPF_SYSCALL SECURITY SECURITY_LANDLOCK"
 for s in $ksyms; do
     if grep -qF -- "--enable $s" "$BUILD"; then
         ok "build_kernel enables $s"
@@ -399,6 +401,18 @@ if [ -z "$missing_assert" ]; then
     ok "require_kernel_config asserts every hardening symbol"
 else
     bad "require_kernel_config asserts every hardening symbol" "missing:$missing_assert"
+fi
+if grep -qF 'scripts/config --set-str LSM "landlock,yama"' "$BUILD"; then
+    ok "build_kernel sets the active LSM list to landlock,yama"
+else
+    bad "build_kernel sets the active LSM list to landlock,yama" \
+        "no --set-str LSM \"landlock,yama\" in iso/build.sh"
+fi
+if printf '%s\n' "$cfg_fn" | grep -qF 'CONFIG_LSM="landlock(,|")'; then
+    ok "require_kernel_config requires landlock to lead CONFIG_LSM"
+else
+    bad "require_kernel_config requires landlock to lead CONFIG_LSM" \
+        "no CONFIG_LSM leading-landlock assertion in require_kernel_config"
 fi
 
 echo

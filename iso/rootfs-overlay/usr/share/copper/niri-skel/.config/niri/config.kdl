@@ -210,6 +210,11 @@ binds {
     Mod+Shift+V { switch-focus-between-floating-and-tiling; }
     Mod+W       { toggle-column-tabbed-display; }
 
+    // Copper Veil: open the sandboxing/privacy configuration GUI.  The GUI is
+    // unprivileged; each action authenticates through polkit/pkexec to the
+    // root-only copper-veil CLI.
+    Mod+Alt+V   { spawn "/usr/bin/copper-veil-ui"; }
+
     // Escape hatch: a remote-desktop client may ask niri to stop processing
     // these binds; this one always works so the session can be recovered.
     Mod+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }

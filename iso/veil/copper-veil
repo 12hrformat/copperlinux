@@ -1,0 +1,2594 @@
+#!/bin/sh
+# Copper Veil: staged privacy domains, network isolation, privacy leases,
+# handoff and the privacy ledger.  Root-only CLI; no daemon, no setuid helper.
+#
+# See COPPER-VEIL.md for the architecture, threat model and exact v1 schema.
+
+set -u
+LC_ALL=C
+export LC_ALL
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+DEFAULT_STATE=/var/lib/copper/veil
+DEFAULT_RUN=/run/copper/veil
+DEFAULT_WS=/run/copper-veil
+DEFAULT_LIB=/usr/lib/copper/veil
+LEDGER_MAX=1048576
+LEDGER_KEEP=5
+EXEC_HELPER=copper-veil-exec
+HANDOFF_HELPER=copper-veil-handoff
+PTY_HELPER=copper-veil-pty
+
+STATE=${COPPER_VEIL_STATE_DIR:-$DEFAULT_STATE}
+RUN=${COPPER_VEIL_RUN_DIR:-$DEFAULT_RUN}
+WSROOT=${COPPER_VEIL_WORKSPACE:-$DEFAULT_WS}
+LIB=${COPPER_VEIL_LIB:-$DEFAULT_LIB}
+
+err() {
+    printf 'copper-veil: %s\n' "$*" >&2
+}
+
+die() {
+    err "$*"
+    exit 1
+}
+
+usage_fail() {
+    err "$*"
+    exit 2
+}
+
+usage() {
+    cat <<'EOF'
+usage: copper-veil <command> [arguments]
+
+Domain lifecycle (root only):
+  create NAME --user USER --network none|local|internet --persistence persistent|ephemeral
+  list
+  show NAME
+  policy NAME
+  set-network NAME none|local|internet
+  destroy NAME --yes
+  vanish NAME --yes
+
+Privacy leases:
+  lease grant DOMAIN --purpose TEXT --duration DUR [--reusable]
+  lease run UUID -- COMMAND [ARGS...]
+  lease list
+  lease show UUID
+  lease revoke UUID
+
+Handoff:
+  handoff --from DOMAIN --to DOMAIN --name FILE --yes
+
+Privacy ledger:
+  ledger show [N]
+  ledger rotate
+  ledger clear --yes
+
+Diagnostics:
+  status
+  snapshot [N]
+  help
+
+Environment overrides (clean absolute, mutually disjoint paths; tests/operators):
+  COPPER_VEIL_STATE_DIR  COPPER_VEIL_RUN_DIR  COPPER_VEIL_WORKSPACE  COPPER_VEIL_LIB
+EOF
+}
+
+# ---------------------------------------------------------------- path helpers
+
+clean_path() {
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    [ "$1" != "/" ] || return 1
+    case "$1" in
+        *[!A-Za-z0-9._/-]*|*//*|*/./*|*/../*|*/.|*/..|*/) return 1 ;;
+    esac
+    case "$1" in
+        /|/usr|/etc|/var|/run|/tmp|/home|/root|/proc|/sys|/dev|/bin|/sbin|/lib|/lib64)
+            return 1 ;;
+    esac
+    return 0
+}
+
+check_path_pair() {
+    [ "$1" != "$2" ] || die "paths overlap: $1 is used for two roles"
+    case "$1" in
+        "$2"/*) die "paths overlap: $1 is under $2" ;;
+    esac
+    case "$2" in
+        "$1"/*) die "paths overlap: $2 is under $1" ;;
+    esac
+}
+
+validate_paths() {
+    for _vpa in "$STATE" "$RUN" "$WSROOT" "$LIB"; do
+        clean_path "$_vpa" || die "unsafe path override: $_vpa"
+    done
+    check_path_pair "$STATE" "$RUN"
+    check_path_pair "$STATE" "$WSROOT"
+    check_path_pair "$STATE" "$LIB"
+    check_path_pair "$RUN" "$WSROOT"
+    check_path_pair "$RUN" "$LIB"
+    check_path_pair "$WSROOT" "$LIB"
+}
+
+# ensure_root_dir DIR MODE: create if absent, require real root-owned dir,
+# enforce the exact mode and verify it took effect.
+ensure_root_dir() {
+    _erd_dir=$1
+    _erd_mode=$2
+    if [ -L "$_erd_dir" ]; then
+        die "refusing symlink directory: $_erd_dir"
+    fi
+    if [ ! -e "$_erd_dir" ]; then
+        mkdir -p -- "$_erd_dir" || die "cannot create directory: $_erd_dir"
+    fi
+    [ -d "$_erd_dir" ] || die "not a directory: $_erd_dir"
+    [ "$(stat -c '%u:%g' "$_erd_dir")" = "0:0" ] \
+        || die "directory is not root:root: $_erd_dir"
+    chmod "$_erd_mode" "$_erd_dir" || die "cannot chmod $_erd_dir"
+    [ "$(stat -c '%a' "$_erd_dir")" = "$_erd_mode" ] \
+        || die "cannot enforce mode $_erd_mode on $_erd_dir"
+}
+
+ledger_file_check() {
+    _lfc=$1
+    if [ ! -e "$_lfc" ] && [ ! -L "$_lfc" ]; then
+        return 0
+    fi
+    [ ! -L "$_lfc" ] || { err "ledger path is a symlink: $_lfc"; return 1; }
+    [ -f "$_lfc" ] || { err "ledger path is not a regular file: $_lfc"; return 1; }
+    [ "$(stat -c '%u:%g' "$_lfc")" = "0:0" ] \
+        || { err "ledger file is not root:root: $_lfc"; return 1; }
+    [ "$(stat -c '%a' "$_lfc")" = "600" ] \
+        || { err "ledger file mode is not 600: $_lfc"; return 1; }
+    return 0
+}
+
+init_layout() {
+    ensure_root_dir "$STATE" 700
+    ensure_root_dir "$STATE/domains" 700
+    ensure_root_dir "$STATE/ledger" 700
+    ensure_root_dir "$RUN" 700
+    ensure_root_dir "$RUN/leases" 700
+    ensure_root_dir "$RUN/domains" 700
+    ensure_root_dir "$WSROOT" 711
+    ledger_file_check "$STATE/ledger/events.log" || exit 1
+    if [ -L "$STATE/.lock" ]; then
+        die "lock path is a symlink: $STATE/.lock"
+    fi
+    if [ -e "$STATE/.lock" ]; then
+        [ -f "$STATE/.lock" ] || die "lock path is not a regular file"
+        [ "$(stat -c '%u:%g' "$STATE/.lock")" = "0:0" ] \
+            || die "lock file is not root:root"
+    fi
+    exec 9>>"$STATE/.lock" || die "cannot open lock file"
+    chmod 600 "$STATE/.lock" || die "cannot chmod lock file"
+    [ "$(stat -c '%a' "$STATE/.lock")" = "600" ] \
+        || die "cannot enforce mode 600 on lock file"
+}
+
+lock_acquire() {
+    flock -x 9 || die "cannot lock state"
+}
+
+lock_release() {
+    flock -u 9 || true
+}
+
+# --------------------------------------------------------- validation helpers
+
+valid_domain() {
+    case "$1" in
+        ''|*[!a-z0-9-]*) return 1 ;;
+    esac
+    case "$1" in
+        [a-z]*) ;;
+        *) return 1 ;;
+    esac
+    [ "${#1}" -le 32 ]
+}
+
+valid_handoff_name() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    case "$1" in
+        [A-Za-z0-9]*) ;;
+        *) return 1 ;;
+    esac
+    [ "${#1}" -ge 1 ] && [ "${#1}" -le 128 ]
+}
+
+valid_uuid() {
+    _vu=$1
+    [ "${#_vu}" -eq 36 ] || return 1
+    case "$_vu" in
+        *[!0-9a-f-]*) return 1 ;;
+    esac
+    [ "$(printf '%s' "$_vu" | tr -cd '-' | wc -c | tr -d ' ')" = "4" ] || return 1
+    [ "$(printf '%s' "$_vu" | cut -c9,14,19,24)" = "----" ] || return 1
+    return 0
+}
+
+valid_purpose() {
+    [ "${#1}" -ge 1 ] && [ "${#1}" -le 256 ] || return 1
+    case "$1" in
+        *[!\ -~]*) return 1 ;;
+    esac
+    return 0
+}
+
+# passwd_lookup USER: exact single 7-field match in /etc/passwd.
+# Sets LOOKUP_NAME, LOOKUP_UID, LOOKUP_GID.
+passwd_lookup() {
+    _pl_user=$1
+    case "$_pl_user" in
+        ''|*[!A-Za-z0-9_.-]*) return 1 ;;
+    esac
+    [ "${#_pl_user}" -le 32 ] || return 1
+    _pl_out=$(awk -F: -v u="$_pl_user" '
+        $1 == u { n++; if (NF != 7) bad = 1; uid = $3; gid = $4 }
+        END { if (n != 1 || bad) exit 1; print uid ":" gid }
+    ' /etc/passwd) || return 1
+    _pl_uid=${_pl_out%%:*}
+    _pl_gid=${_pl_out#*:}
+    case "$_pl_uid" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_pl_gid" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_pl_uid" in 0?*) return 1 ;; esac
+    case "$_pl_gid" in 0?*) return 1 ;; esac
+    [ "$_pl_uid" -ge 1000 ] && [ "$_pl_uid" -le 65534 ] || return 1
+    [ "$_pl_gid" -ge 1 ] && [ "$_pl_gid" -le 65534 ] || return 1
+    LOOKUP_NAME=$_pl_user
+    LOOKUP_UID=$_pl_uid
+    LOOKUP_GID=$_pl_gid
+    return 0
+}
+
+# parse_duration DUR: sets DURATION_SECS.  Range 1..86400 seconds.
+parse_duration() {
+    _pd=$1
+    case "$_pd" in
+        ''|*[!0-9smh]*) return 1 ;;
+    esac
+    case "$_pd" in
+        *s) _pd_unit=${_pd%s}; _pd_mult=1 ;;
+        *m) _pd_unit=${_pd%m}; _pd_mult=60 ;;
+        *h) _pd_unit=${_pd%h}; _pd_mult=3600 ;;
+        *)  _pd_unit=$_pd; _pd_mult=1 ;;
+    esac
+    case "$_pd_unit" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#_pd_unit}" -le 6 ] || return 1
+    _pd_secs=$(awk -v n="$_pd_unit" -v m="$_pd_mult" '
+        BEGIN { v = n * m; if (v < 1 || v > 86400) exit 1; printf "%d", v }
+    ') || return 1
+    [ -n "$_pd_secs" ] || return 1
+    DURATION_SECS=$_pd_secs
+    return 0
+}
+
+valid_network() {
+    case "$1" in
+        none|local|internet) return 0 ;;
+    esac
+    return 1
+}
+
+valid_persistence() {
+    case "$1" in
+        persistent|ephemeral) return 0 ;;
+    esac
+    return 1
+}
+
+# ----------------------------------------------------------- policy loading
+
+# policy_load ROOT: strict v1 policy file, root:root 0600, exactly five
+# lines in canonical order, no NUL, trailing newline.
+# Sets POLICY_OWNER POLICY_UID POLICY_GID POLICY_NETWORK POLICY_PERSISTENCE.
+policy_load() {
+    _pl_root=$1
+    _pl_file="$_pl_root/policy"
+
+    [ -d "$_pl_root" ] && [ ! -L "$_pl_root" ] || {
+        POLICY_ERR="domain root is missing or not a real directory"
+        return 1
+    }
+    [ "$(stat -c '%u:%g' "$_pl_root")" = "0:0" ] || {
+        POLICY_ERR="domain root is not root:root"
+        return 1
+    }
+    [ "$(stat -c '%a' "$_pl_root")" = "711" ] || {
+        POLICY_ERR="domain root mode is not 711"
+        return 1
+    }
+    [ -e "$_pl_file" ] || { POLICY_ERR="policy file is missing"; return 1; }
+    [ ! -L "$_pl_file" ] || { POLICY_ERR="policy file is a symlink"; return 1; }
+    [ -f "$_pl_file" ] || { POLICY_ERR="policy file is not regular"; return 1; }
+    [ "$(stat -c '%u:%g' "$_pl_file")" = "0:0" ] || {
+        POLICY_ERR="policy file is not root:root"
+        return 1
+    }
+    [ "$(stat -c '%a' "$_pl_file")" = "600" ] || {
+        POLICY_ERR="policy file mode is not 600"
+        return 1
+    }
+    _pl_size=$(wc -c < "$_pl_file" | tr -d ' ')
+    case "$_pl_size" in
+        ''|*[!0-9]*) POLICY_ERR="cannot size policy file"; return 1 ;;
+    esac
+    [ "$_pl_size" -ge 1 ] && [ "$_pl_size" -le 4096 ] || {
+        POLICY_ERR="policy file has an implausible size"
+        return 1
+    }
+    [ "$(tr -cd '\000' < "$_pl_file" | wc -c | tr -d ' ')" = "0" ] || {
+        POLICY_ERR="policy file contains a NUL byte"
+        return 1
+    }
+    [ "$(tail -c 1 -- "$_pl_file" | od -An -tx1 | tr -d ' \n')" = "0a" ] || {
+        POLICY_ERR="policy file does not end with a newline"
+        return 1
+    }
+
+    _pl_out=$(awk '
+        BEGIN { owner = ""; net = ""; pers = ""; bad = 0 }
+        NR == 1 { if ($0 != "version=1") bad = 1 }
+        NR == 2 {
+            if ($0 !~ /^owner=[A-Za-z_][A-Za-z0-9_.-]*$/) bad = 1
+            else owner = substr($0, 7)
+        }
+        NR == 3 {
+            if ($0 !~ /^network=(none|local|internet)$/) bad = 1
+            else net = substr($0, 9)
+        }
+        NR == 4 {
+            if ($0 !~ /^persistence=(persistent|ephemeral)$/) bad = 1
+            else pers = substr($0, 13)
+        }
+        NR == 5 { if ($0 != "scope=strict") bad = 1 }
+        END {
+            if (NR != 5 || bad || owner == "" || net == "" || pers == "")
+                exit 1
+            print owner " " net " " pers
+        }
+    ' "$_pl_file") || {
+        POLICY_ERR="policy file does not match schema v1"
+        return 1
+    }
+    set -- $_pl_out
+    POLICY_OWNER=$1
+    POLICY_NETWORK=$2
+    POLICY_PERSISTENCE=$3
+    passwd_lookup "$POLICY_OWNER" || {
+        POLICY_ERR="policy owner is not an eligible passwd account"
+        return 1
+    }
+    POLICY_UID=$LOOKUP_UID
+    POLICY_GID=$LOOKUP_GID
+    POLICY_ERR=
+    return 0
+}
+
+policy_write() {
+    _pw_root=$1
+    _pw_owner=$2
+    _pw_net=$3
+    _pw_pers=$4
+    _pw_file="$_pw_root/policy"
+    _pw_tmp="$_pw_root/.policy.tmp.$$"
+
+    rm -f -- "$_pw_tmp" || return 1
+    set -C
+    if ! {
+        printf 'version=1\nowner=%s\nnetwork=%s\npersistence=%s\nscope=strict\n' \
+            "$_pw_owner" "$_pw_net" "$_pw_pers" > "$_pw_tmp"
+    }; then
+        set +C
+        rm -f -- "$_pw_tmp"
+        return 1
+    fi
+    set +C
+    if ! chown 0:0 "$_pw_tmp" || ! chmod 600 "$_pw_tmp"; then
+        rm -f -- "$_pw_tmp"
+        return 1
+    fi
+    if ! mv -f -- "$_pw_tmp" "$_pw_file"; then
+        rm -f -- "$_pw_tmp"
+        return 1
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------ domain helpers
+
+# domain_locate NAME: sets DOM_NAME DOM_ROOT DOM_PERSISTENCE.
+domain_locate() {
+    _dl_name=$1
+    valid_domain "$_dl_name" || { err "invalid domain name: $_dl_name"; return 1; }
+    _dl_p="$STATE/domains/$_dl_name"
+    _dl_e="$RUN/domains/$_dl_name"
+    _dl_hp=0
+    _dl_he=0
+    if [ -e "$_dl_p" ] || [ -L "$_dl_p" ]; then _dl_hp=1; fi
+    if [ -e "$_dl_e" ] || [ -L "$_dl_e" ]; then _dl_he=1; fi
+    if [ "$_dl_hp" = "1" ] && [ "$_dl_he" = "1" ]; then
+        err "domain exists in both persistent and ephemeral roots: $_dl_name"
+        return 1
+    fi
+    if [ "$_dl_hp" = "1" ]; then
+        DOM_ROOT=$_dl_p
+        DOM_PERSISTENCE=persistent
+    elif [ "$_dl_he" = "1" ]; then
+        DOM_ROOT=$_dl_e
+        DOM_PERSISTENCE=ephemeral
+    else
+        err "domain does not exist: $_dl_name"
+        return 1
+    fi
+    if [ -L "$DOM_ROOT" ] || [ ! -d "$DOM_ROOT" ]; then
+        err "domain root is not a real directory: $DOM_ROOT"
+        return 1
+    fi
+    if [ "$(stat -c '%u:%g' "$DOM_ROOT")" != "0:0" ] \
+       || [ "$(stat -c '%a' "$DOM_ROOT")" != "711" ]; then
+        err "domain root ownership/mode is invalid: $DOM_ROOT"
+        return 1
+    fi
+    DOM_NAME=$_dl_name
+    return 0
+}
+
+is_mounted() {
+    awk -v mp="$1" '
+        $5 == mp { found = 1 }
+        END { exit(found ? 0 : 1) }
+    ' /proc/self/mountinfo
+}
+
+is_tmpfs_mount() {
+    awk -v mp="$1" '
+        $5 == mp {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "-") {
+                    if ($(i + 1) == "tmpfs") found = 1
+                    break
+                }
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' /proc/self/mountinfo
+}
+
+# path_mount_refusal PATH: refuse when /proc/self/mountinfo reports a mount
+# at or beneath PATH, or when the mount table cannot be read.
+path_mount_refusal() {
+    _pmr_path=$1
+    case "$_pmr_path" in
+        /?*) ;;
+        *) err "remove_tree requires an absolute non-root path"; return 1 ;;
+    esac
+    if [ ! -e "$_pmr_path" ] && [ ! -L "$_pmr_path" ]; then
+        return 0
+    fi
+    if [ ! -r /proc/self/mountinfo ]; then
+        err "cannot read mount table; refusing to remove $_pmr_path"
+        return 1
+    fi
+    if awk -v p="$_pmr_path" '
+            $5 == p || index($5, p "/") == 1 { found = 1 }
+            END { exit(found ? 0 : 1) }
+        ' /proc/self/mountinfo; then
+        err "refusing to remove $_pmr_path: mount point at or beneath path"
+        return 1
+    fi
+    return 0
+}
+
+# remove_tree PATH: portable replacement for GNU rm --one-file-system
+# (busybox rm rejects that option).  Refuses to delete if any mount point
+# sits at or beneath PATH; fails closed when the mount table is unreadable.
+remove_tree() {
+    path_mount_refusal "$1" || return 1
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        return 0
+    fi
+    rm -rf -- "$1"
+}
+
+ensure_workspace() {
+    _ew_ws="$WSROOT/$1"
+    if [ -L "$_ew_ws" ]; then
+        err "workspace path is a symlink: $_ew_ws"
+        return 1
+    fi
+    if [ ! -e "$_ew_ws" ]; then
+        mkdir -- "$_ew_ws" || { err "cannot create workspace root"; return 1; }
+    fi
+    [ -d "$_ew_ws" ] || { err "workspace path is not a directory"; return 1; }
+    [ "$(stat -c '%u:%g' "$_ew_ws")" = "0:0" ] \
+        || { err "workspace root is not root:root"; return 1; }
+    chmod 711 "$_ew_ws" || { err "cannot chmod workspace root"; return 1; }
+    [ "$(stat -c '%a' "$_ew_ws")" = "711" ] \
+        || { err "cannot enforce workspace root mode"; return 1; }
+    WS_PATH=$_ew_ws
+    return 0
+}
+
+tmpfs_mount() {
+    _tm_root=$1
+    mount -t tmpfs -o mode=0711,size=256m,nr_inodes=16384,nosuid,nodev \
+        tmpfs "$_tm_root" || {
+        err "cannot mount ephemeral tmpfs at $_tm_root"
+        return 1
+    }
+    if ! is_tmpfs_mount "$_tm_root"; then
+        err "ephemeral mount verification failed for $_tm_root"
+        umount "$_tm_root" 2>/dev/null || true
+        return 1
+    fi
+    if [ "$(stat -c '%u:%g' "$_tm_root")" != "0:0" ] \
+       || [ "$(stat -c '%a' "$_tm_root")" != "711" ]; then
+        err "ephemeral tmpfs root ownership/mode is wrong"
+        umount "$_tm_root" 2>/dev/null || true
+        return 1
+    fi
+    return 0
+}
+
+# domain_layout_init ROOT UID GID NAME: populate a fresh domain root and its
+# workspace mount target.
+domain_layout_init() {
+    _dli_root=$1
+    _dli_uid=$2
+    _dli_gid=$3
+    _dli_name=$4
+
+    ensure_workspace "$_dli_name" || return 1
+    for _dli_d in home inbox outbox tmp; do
+        mkdir -- "$_dli_root/$_dli_d" || {
+            err "cannot create domain directory $_dli_d"
+            return 1
+        }
+        chown "$_dli_uid:$_dli_gid" "$_dli_root/$_dli_d" || {
+            err "cannot chown domain directory $_dli_d"
+            return 1
+        }
+        chmod 700 "$_dli_root/$_dli_d" || {
+            err "cannot chmod domain directory $_dli_d"
+            return 1
+        }
+    done
+    mkdir -p -- "$_dli_root/home/.config" "$_dli_root/home/.cache" \
+        "$_dli_root/home/.local/share" "$_dli_root/home/.local/state" || {
+        err "cannot create XDG directories"
+        return 1
+    }
+    chown -R "$_dli_uid:$_dli_gid" "$_dli_root/home" || {
+        err "cannot chown home directories"
+        return 1
+    }
+    if [ -L "$_dli_root/.copper-lease" ] || [ -e "$_dli_root/.copper-lease" ]; then
+        err "fresh domain already has a lease placeholder"
+        return 1
+    fi
+    set -C
+    if ! { : > "$_dli_root/.copper-lease"; }; then
+        set +C
+        err "cannot create lease placeholder"
+        return 1
+    fi
+    set +C
+    chown 0:0 "$_dli_root/.copper-lease" || return 1
+    chmod 644 "$_dli_root/.copper-lease" || return 1
+    return 0
+}
+
+# ------------------------------------------------------------------ ledger
+# Append-only TSV, 11 fields:
+# epoch event domain lease network persistence name size sha256 result detail
+
+ledger_ensure_unlocked() {
+    _le_log="$STATE/ledger/events.log"
+    ledger_file_check "$_le_log" || return 1
+    if [ ! -e "$_le_log" ]; then
+        set -C
+        if ! { : > "$_le_log"; }; then
+            set +C
+            err "cannot create ledger file"
+            return 1
+        fi
+        set +C
+        chown 0:0 "$_le_log" || return 1
+        chmod 600 "$_le_log" || return 1
+        ledger_file_check "$_le_log" || return 1
+    fi
+    return 0
+}
+
+ledger_rotate_unlocked() {
+    _lr_log="$STATE/ledger/events.log"
+    for _lr_i in 1 2 3 4 5; do
+        ledger_file_check "$STATE/ledger/events.log.$_lr_i" || return 1
+    done
+    ledger_file_check "$_lr_log" || return 1
+    [ -e "$_lr_log" ] || return 1
+    rm -f -- "$STATE/ledger/events.log.$LEDGER_KEEP" || return 1
+    _lr_i=$((LEDGER_KEEP - 1))
+    while [ "$_lr_i" -ge 1 ]; do
+        _lr_a="$STATE/ledger/events.log.$_lr_i"
+        _lr_b="$STATE/ledger/events.log.$((_lr_i + 1))"
+        if [ -e "$_lr_a" ]; then
+            mv -f -- "$_lr_a" "$_lr_b" || return 1
+        fi
+        _lr_i=$((_lr_i - 1))
+    done
+    mv -f -- "$_lr_log" "$STATE/ledger/events.log.1" || return 1
+    ledger_ensure_unlocked || return 1
+    return 0
+}
+
+# ledger_append EVENT DOMAIN LEASE NETWORK PERSISTENCE NAME SIZE SHA RESULT DETAIL
+# Caller must hold the state lock.
+ledger_append() {
+    _la_event=$1
+    _la_domain=$2
+    _la_lease=$3
+    _la_net=$4
+    _la_pers=$5
+    _la_name=$6
+    _la_size=$7
+    _la_sha=$8
+    _la_result=$9
+    shift 9
+    _la_detail=${1:-}
+    ledger_ensure_unlocked || return 1
+    _la_log="$STATE/ledger/events.log"
+    _la_bytes=$(wc -c < "$_la_log" | tr -d ' ')
+    if [ "$_la_bytes" -ge "$LEDGER_MAX" ]; then
+        ledger_rotate_unlocked || return 1
+    fi
+    _la_now=$(date +%s) || return 1
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$_la_now" "$_la_event" "$_la_domain" "$_la_lease" \
+        "$_la_net" "$_la_pers" "$_la_name" "$_la_size" "$_la_sha" \
+        "$_la_result" "$_la_detail" >> "$_la_log" || return 1
+    return 0
+}
+
+# ledger_preflight_unlocked: verify ledger is writable before an irreversible
+# action; caller holds the lock.
+ledger_preflight_unlocked() {
+    ledger_ensure_unlocked || return 1
+    # Rotation before action so a hard write failure shows up before copying.
+    _lp_bytes=$(wc -c < "$STATE/ledger/events.log" | tr -d ' ')
+    if [ "$_lp_bytes" -ge "$LEDGER_MAX" ]; then
+        ledger_rotate_unlocked || return 1
+    fi
+    return 0
+}
+
+# --------------------------------------------------------------- lease gates
+
+gate_validate_file() {
+    _gv_gate=$1
+    [ -e "$_gv_gate" ] || { GATE_ERR="gate file missing"; return 1; }
+    [ ! -L "$_gv_gate" ] || { GATE_ERR="gate file is a symlink"; return 1; }
+    [ -f "$_gv_gate" ] || { GATE_ERR="gate file is not regular"; return 1; }
+    [ "$(stat -c '%u:%g' "$_gv_gate")" = "0:0" ] \
+        || { GATE_ERR="gate file is not root:root"; return 1; }
+    [ "$(stat -c '%a' "$_gv_gate")" = "644" ] \
+        || { GATE_ERR="gate file mode is not 644"; return 1; }
+    _gv_size=$(wc -c < "$_gv_gate" | tr -d ' ')
+    [ "$_gv_size" -ge 1 ] && [ "$_gv_size" -le 256 ] \
+        || { GATE_ERR="gate file has an invalid size"; return 1; }
+    [ "$(tr -cd '\000' < "$_gv_gate" | wc -c | tr -d ' ')" = "0" ] \
+        || { GATE_ERR="gate file contains a NUL byte"; return 1; }
+    return 0
+}
+
+# gate_write_inplace GATE CONTENT: truncate/write the SAME inode; never
+# rename, because the running unit bind-mounts this file.
+gate_write_inplace() {
+    _gw_gate=$1
+    _gw_content=$2
+    if [ -L "$_gw_gate" ]; then
+        err "gate is a symlink: $_gw_gate"
+        return 1
+    fi
+    if [ ! -e "$_gw_gate" ]; then
+        set -C
+        if ! { printf '%s\n' "$_gw_content" > "$_gw_gate"; }; then
+            set +C
+            err "cannot create gate file"
+            return 1
+        fi
+        set +C
+        chown 0:0 "$_gw_gate" || return 1
+        chmod 644 "$_gw_gate" || return 1
+    else
+        [ -f "$_gw_gate" ] || { err "gate is not a regular file"; return 1; }
+        [ "$(stat -c '%u:%g' "$_gw_gate")" = "0:0" ] \
+            || { err "gate is not root:root"; return 1; }
+        printf '%s\n' "$_gw_content" > "$_gw_gate" \
+            || { err "cannot write gate in place"; return 1; }
+        chmod 644 "$_gw_gate" || return 1
+    fi
+    gate_validate_file "$_gw_gate" || { err "$GATE_ERR"; return 1; }
+    _gw_read=$(cat -- "$_gw_gate") || return 1
+    [ "$_gw_read" = "$_gw_content" ] || {
+        err "gate read-back mismatch"
+        return 1
+    }
+    return 0
+}
+
+# -------------------------------------------------------------- lease files
+
+lease_glob_entries_unlocked() {
+    for _lge_f in "$RUN/leases"/* "$RUN/leases"/.[!.]* "$RUN/leases"/..?*; do
+        [ -e "$_lge_f" ] || [ -L "$_lge_f" ] || continue
+        _lge_base=${_lge_f##*/}
+        case "$_lge_base" in
+            *.gate)
+                _lge_id=${_lge_base%.gate}
+                valid_uuid "$_lge_id" || {
+                    err "unexpected gate entry in lease directory: $_lge_base"
+                    return 1
+                }
+                [ -e "$RUN/leases/$_lge_id" ] && [ ! -L "$RUN/leases/$_lge_id" ] \
+                    && [ -f "$RUN/leases/$_lge_id" ] || {
+                    err "orphan gate file without a lease: $_lge_base"
+                    return 1
+                }
+                ;;
+            *)
+                valid_uuid "$_lge_base" || {
+                    err "unexpected entry in lease directory: $_lge_base"
+                    return 1
+                }
+                ;;
+        esac
+    done
+    return 0
+}
+
+# lease_load UUID: validates the lease file and sets:
+# LEASE_ID LEASE_DOMAIN LEASE_PURPOSE LEASE_NETWORK LEASE_PERSISTENCE
+# LEASE_OWNER LEASE_UID LEASE_GID LEASE_STATE LEASE_ISSUED_AT
+# LEASE_EXPIRES_AT LEASE_REUSABLE LEASE_CLAIMED_AT LEASE_UNIT LEASE_GATE
+valid_digits12() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 12 ]
+}
+
+lease_load() {
+    _ll_id=$1
+    LEASE_ERR=
+    valid_uuid "$_ll_id" || { LEASE_ERR="invalid lease id"; return 1; }
+    _ll_path="$RUN/leases/$_ll_id"
+    if [ ! -e "$_ll_path" ] && [ ! -L "$_ll_path" ]; then
+        LEASE_ERR="lease does not exist"
+        return 1
+    fi
+    [ ! -L "$_ll_path" ] || { LEASE_ERR="lease file is a symlink"; return 1; }
+    [ -f "$_ll_path" ] || { LEASE_ERR="lease file is not regular"; return 1; }
+    [ "$(stat -c '%u:%g' "$_ll_path")" = "0:0" ] \
+        || { LEASE_ERR="lease file is not root:root"; return 1; }
+    [ "$(stat -c '%a' "$_ll_path")" = "600" ] \
+        || { LEASE_ERR="lease file mode is not 600"; return 1; }
+    _ll_size=$(wc -c < "$_ll_path" | tr -d ' ')
+    case "$_ll_size" in
+        ''|*[!0-9]*) LEASE_ERR="cannot size lease file"; return 1 ;;
+    esac
+    if [ "$_ll_size" -lt 1 ] || [ "$_ll_size" -gt 4096 ]; then
+        LEASE_ERR="lease file has an implausible size"
+        return 1
+    fi
+    [ "$(tr -cd '\000' < "$_ll_path" | wc -c | tr -d ' ')" = "0" ] \
+        || { LEASE_ERR="lease file contains a NUL byte"; return 1; }
+    [ "$(tail -c 1 -- "$_ll_path" | od -An -tx1 | tr -d ' \n')" = "0a" ] \
+        || { LEASE_ERR="lease file does not end with a newline"; return 1; }
+
+    LEASE_ID='' LEASE_DOMAIN='' LEASE_PURPOSE='' LEASE_NETWORK=''
+    LEASE_PERSISTENCE='' LEASE_OWNER='' LEASE_UID='' LEASE_GID='' LEASE_STATE=''
+    LEASE_ISSUED_AT='' LEASE_EXPIRES_AT='' LEASE_REUSABLE=''
+    LEASE_CLAIMED_AT='' LEASE_UNIT='' LEASE_GATE=''
+    _ll_bad=0
+    _ll_n=0
+    while IFS= read -r _ll_line || [ -n "$_ll_line" ]; do
+        _ll_n=$((_ll_n + 1))
+        case "$_ll_n" in
+            1)
+                [ "$_ll_line" = "id=$_ll_id" ] || _ll_bad=1 ;;
+            2)
+                case "$_ll_line" in
+                    domain=*) LEASE_DOMAIN=${_ll_line#domain=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            3)
+                case "$_ll_line" in
+                    purpose=*) LEASE_PURPOSE=${_ll_line#purpose=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            4)
+                case "$_ll_line" in
+                    network=*) LEASE_NETWORK=${_ll_line#network=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            5)
+                case "$_ll_line" in
+                    persistence=*) LEASE_PERSISTENCE=${_ll_line#persistence=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            6)
+                case "$_ll_line" in
+                    owner=*) LEASE_OWNER=${_ll_line#owner=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            7)
+                case "$_ll_line" in
+                    uid=*) LEASE_UID=${_ll_line#uid=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            8)
+                case "$_ll_line" in
+                    gid=*) LEASE_GID=${_ll_line#gid=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            9)
+                case "$_ll_line" in
+                    state=*) LEASE_STATE=${_ll_line#state=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            10)
+                case "$_ll_line" in
+                    issued_at=*) LEASE_ISSUED_AT=${_ll_line#issued_at=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            11)
+                case "$_ll_line" in
+                    expires_at=*) LEASE_EXPIRES_AT=${_ll_line#expires_at=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            12)
+                case "$_ll_line" in
+                    reusable=*) LEASE_REUSABLE=${_ll_line#reusable=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            13)
+                case "$_ll_line" in
+                    claimed_at=*) LEASE_CLAIMED_AT=${_ll_line#claimed_at=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            14)
+                case "$_ll_line" in
+                    unit=*) LEASE_UNIT=${_ll_line#unit=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            15)
+                case "$_ll_line" in
+                    gate=*) LEASE_GATE=${_ll_line#gate=} ;;
+                    *) _ll_bad=1 ;;
+                esac ;;
+            *)
+                _ll_bad=1 ;;
+        esac
+    done < "$_ll_path"
+
+    if [ "$_ll_n" -ne 15 ] || [ "$_ll_bad" -ne 0 ]; then
+        LEASE_ERR="lease file does not match schema v1"
+        return 1
+    fi
+    valid_domain "$LEASE_DOMAIN" || { LEASE_ERR="invalid lease domain"; return 1; }
+    valid_purpose "$LEASE_PURPOSE" || { LEASE_ERR="invalid lease purpose"; return 1; }
+    valid_network "$LEASE_NETWORK" || { LEASE_ERR="invalid lease network"; return 1; }
+    valid_persistence "$LEASE_PERSISTENCE" \
+        || { LEASE_ERR="invalid lease persistence"; return 1; }
+    case "$LEASE_OWNER" in
+        ''|*[!A-Za-z0-9_.-]*) LEASE_ERR="invalid lease owner"; return 1 ;;
+    esac
+    valid_digits12 "$LEASE_UID" || { LEASE_ERR="invalid lease uid"; return 1; }
+    valid_digits12 "$LEASE_GID" || { LEASE_ERR="invalid lease gid"; return 1; }
+    [ "$LEASE_UID" -ge 1000 ] && [ "$LEASE_UID" -le 65534 ] \
+        || { LEASE_ERR="lease uid out of range"; return 1; }
+    [ "$LEASE_GID" -ge 1 ] && [ "$LEASE_GID" -le 65534 ] \
+        || { LEASE_ERR="lease gid out of range"; return 1; }
+    case "$LEASE_STATE" in
+        issued|active|used|revoked|expired|revoking) ;;
+        *) LEASE_ERR="invalid lease state"; return 1 ;;
+    esac
+    valid_digits12 "$LEASE_ISSUED_AT" || { LEASE_ERR="invalid issued_at"; return 1; }
+    valid_digits12 "$LEASE_EXPIRES_AT" || { LEASE_ERR="invalid expires_at"; return 1; }
+    [ "$LEASE_ISSUED_AT" -ge 1700000000 ] \
+        || { LEASE_ERR="issued_at is implausible"; return 1; }
+    [ "$LEASE_EXPIRES_AT" -gt "$LEASE_ISSUED_AT" ] \
+        || { LEASE_ERR="expires_at is not after issued_at"; return 1; }
+    [ $((LEASE_EXPIRES_AT - LEASE_ISSUED_AT)) -le 86400 ] \
+        || { LEASE_ERR="lease duration exceeds 24h"; return 1; }
+    case "$LEASE_REUSABLE" in
+        yes|no) ;;
+        *) LEASE_ERR="invalid reusable flag"; return 1 ;;
+    esac
+    [ "$LEASE_GATE" = "$RUN/leases/$_ll_id.gate" ] \
+        || { LEASE_ERR="lease gate path mismatch"; return 1; }
+    case "$LEASE_STATE" in
+        active|revoking)
+            valid_digits12 "$LEASE_CLAIMED_AT" \
+                || { LEASE_ERR="active/revoking lease lacks claimed_at"; return 1; }
+            [ "$LEASE_UNIT" = "copper-veil-$_ll_id" ] \
+                || { LEASE_ERR="active/revoking lease has a bad unit name"; return 1; }
+            ;;
+        *)
+            [ "$LEASE_CLAIMED_AT" = "-" ] && [ "$LEASE_UNIT" = "-" ] \
+                || { LEASE_ERR="settled lease has stale claim fields"; return 1; }
+            ;;
+    esac
+    LEASE_ID=$_ll_id
+    LEASE_ERR=
+    return 0
+}
+
+# lease_write: atomic replace of the lease file from current LEASE_* globals.
+lease_write() {
+    _lw_path="$RUN/leases/$LEASE_ID"
+    _lw_tmp="$RUN/leases/.lease.tmp.$$"
+    if [ -L "$_lw_path" ]; then
+        err "lease file is a symlink"
+        return 1
+    fi
+    rm -f -- "$_lw_tmp" || return 1
+    set -C
+    if ! {
+        printf 'id=%s\ndomain=%s\npurpose=%s\nnetwork=%s\npersistence=%s\nowner=%s\nuid=%s\ngid=%s\nstate=%s\nissued_at=%s\nexpires_at=%s\nreusable=%s\nclaimed_at=%s\nunit=%s\ngate=%s\n' \
+            "$LEASE_ID" "$LEASE_DOMAIN" "$LEASE_PURPOSE" "$LEASE_NETWORK" \
+            "$LEASE_PERSISTENCE" "$LEASE_OWNER" "$LEASE_UID" "$LEASE_GID" \
+            "$LEASE_STATE" "$LEASE_ISSUED_AT" "$LEASE_EXPIRES_AT" \
+            "$LEASE_REUSABLE" "$LEASE_CLAIMED_AT" "$LEASE_UNIT" "$LEASE_GATE" \
+            > "$_lw_tmp"
+    }; then
+        set +C
+        rm -f -- "$_lw_tmp"
+        err "cannot create temporary lease file"
+        return 1
+    fi
+    set +C
+    if ! chown 0:0 "$_lw_tmp" || ! chmod 600 "$_lw_tmp"; then
+        rm -f -- "$_lw_tmp"
+        return 1
+    fi
+    if ! mv -f -- "$_lw_tmp" "$_lw_path"; then
+        rm -f -- "$_lw_tmp"
+        err "cannot install lease file"
+        return 1
+    fi
+    return 0
+}
+
+# lease_sweep_expired_unlocked: transition due issued leases to expired and
+# close their gate.  Caller holds the lock.
+lease_sweep_expired_unlocked() {
+    _lse_now=$(date +%s) || return 1
+    lease_glob_entries_unlocked || return 1
+    for _lse_f in "$RUN/leases"/* "$RUN/leases"/.[!.]* "$RUN/leases"/..?*; do
+        [ -e "$_lse_f" ] || [ -L "$_lse_f" ] || continue
+        _lse_base=${_lse_f##*/}
+        case "$_lse_base" in
+            *.gate) continue ;;
+        esac
+        lease_load "$_lse_base" || {
+            err "corrupt lease $_lse_base: $LEASE_ERR"
+            return 1
+        }
+        gate_validate_file "$LEASE_GATE" || {
+            err "lease $_lse_base gate: $GATE_ERR"
+            return 1
+        }
+        if [ "$LEASE_STATE" = "issued" ] \
+           && [ "$LEASE_EXPIRES_AT" -le "$_lse_now" ]; then
+            gate_write_inplace "$LEASE_GATE" closed || {
+                err "cannot close gate of expired lease $LEASE_ID"
+                return 1
+            }
+            LEASE_STATE=expired
+            lease_write || return 1
+            ledger_append lease.expire "$LEASE_DOMAIN" "$LEASE_ID" \
+                "$LEASE_NETWORK" "$LEASE_PERSISTENCE" - - - ok \
+                "expired_at=$LEASE_EXPIRES_AT" || {
+                err "cannot append lease.expire to ledger"
+                return 1
+            }
+        fi
+    done
+    return 0
+}
+
+# domain_live_leases_unlocked DOMAIN: count live leases for a domain and
+# verify every lease/gate entry is structurally valid.  Caller holds lock.
+# Sets LIVE_COUNT; returns 1 on any corrupt entry (fail closed).
+domain_live_leases_unlocked() {
+    _dll_target=$1
+    _dll_now=$(date +%s) || return 1
+    LIVE_COUNT=0
+    lease_glob_entries_unlocked || return 1
+    for _dll_f in "$RUN/leases"/* "$RUN/leases"/.[!.]* "$RUN/leases"/..?*; do
+        [ -e "$_dll_f" ] || [ -L "$_dll_f" ] || continue
+        _dll_base=${_dll_f##*/}
+        case "$_dll_base" in
+            *.gate) continue ;;
+        esac
+        lease_load "$_dll_base" || {
+            err "corrupt lease $_dll_base: $LEASE_ERR"
+            return 1
+        }
+        gate_validate_file "$LEASE_GATE" || {
+            err "lease $_dll_base gate: $GATE_ERR"
+            return 1
+        }
+        [ "$LEASE_DOMAIN" = "$_dll_target" ] || continue
+        case "$LEASE_STATE" in
+            active|revoking)
+                LIVE_COUNT=$((LIVE_COUNT + 1)) ;;
+            issued)
+                if [ "$LEASE_EXPIRES_AT" -gt "$_dll_now" ]; then
+                    LIVE_COUNT=$((LIVE_COUNT + 1))
+                fi ;;
+        esac
+    done
+    return 0
+}
+
+# -------------------------------------------------------------- lease commands
+
+check_helper() {
+    _ch_path=$1
+    _ch_label=$2
+    if [ ! -e "$_ch_path" ] && [ ! -L "$_ch_path" ]; then
+        err "$_ch_label helper is missing: $_ch_path"
+        return 1
+    fi
+    [ ! -L "$_ch_path" ] || { err "$_ch_label helper is a symlink"; return 1; }
+    [ -f "$_ch_path" ] && [ -x "$_ch_path" ] || {
+        err "$_ch_label helper is not a regular executable: $_ch_path"
+        return 1
+    }
+    [ "$(stat -c '%u:%g' "$_ch_path")" = "0:0" ] || {
+        err "$_ch_label helper is not root:root: $_ch_path"
+        return 1
+    }
+    _ch_mode=$(stat -c '%a' "$_ch_path")
+    [ $((0$_ch_mode & 0022)) -eq 0 ] || {
+        err "$_ch_label helper is group/other writable: $_ch_path"
+        return 1
+    }
+    return 0
+}
+
+check_helpers() {
+    check_helper "$LIB/$EXEC_HELPER" exec || return 1
+    check_helper "$LIB/$HANDOFF_HELPER" handoff || return 1
+    check_helper "$LIB/$PTY_HELPER" pty || return 1
+    return 0
+}
+
+lease_cmd_grant() {
+    _lg_domain=${1:-}
+    [ -n "$_lg_domain" ] || usage_fail "lease grant requires a domain"
+    shift
+    _lg_purpose=
+    _lg_duration=
+    _lg_reusable=no
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --purpose)
+                [ "$#" -ge 2 ] || usage_fail "--purpose requires a value"
+                _lg_purpose=$2
+                shift 2 ;;
+            --duration)
+                [ "$#" -ge 2 ] || usage_fail "--duration requires a value"
+                _lg_duration=$2
+                shift 2 ;;
+            --reusable)
+                _lg_reusable=yes
+                shift ;;
+            *)
+                usage_fail "unknown lease grant argument: $1" ;;
+        esac
+    done
+    valid_domain "$_lg_domain" || usage_fail "invalid domain name"
+    [ -n "$_lg_purpose" ] || usage_fail "lease grant requires --purpose"
+    [ -n "$_lg_duration" ] || usage_fail "lease grant requires --duration"
+    valid_purpose "$_lg_purpose" || usage_fail "purpose must be 1..256 printable ASCII characters"
+    parse_duration "$_lg_duration" || usage_fail "duration must be 1..86400 seconds (N, Ns, Nm, Nh)"
+    _lg_secs=$DURATION_SECS
+
+    domain_locate "$_lg_domain" || exit 1
+    policy_load "$DOM_ROOT" || die "domain $_lg_domain: $POLICY_ERR"
+
+    lock_acquire
+    domain_locate "$_lg_domain" || exit 1
+    policy_load "$DOM_ROOT" || die "domain $_lg_domain: $POLICY_ERR"
+    ensure_workspace "$_lg_domain" || exit 1
+
+    _lg_now=$(date +%s) || die "cannot read clock"
+    _lg_expires=$((_lg_now + _lg_secs))
+    _lg_id=
+    _lg_try=0
+    while [ "$_lg_try" -lt 8 ]; do
+        _lg_try=$((_lg_try + 1))
+        _lg_id=$(cat /proc/sys/kernel/random/uuid) || die "cannot read random UUID"
+        valid_uuid "$_lg_id" || continue
+        if [ ! -e "$RUN/leases/$_lg_id" ] && [ ! -L "$RUN/leases/$_lg_id" ] \
+           && [ ! -e "$RUN/leases/$_lg_id.gate" ] \
+           && [ ! -L "$RUN/leases/$_lg_id.gate" ]; then
+            break
+        fi
+        _lg_id=
+    done
+    [ -n "$_lg_id" ] || die "could not allocate a unique lease id"
+
+    LEASE_ID=$_lg_id
+    LEASE_DOMAIN=$_lg_domain
+    LEASE_PURPOSE=$_lg_purpose
+    LEASE_NETWORK=$POLICY_NETWORK
+    LEASE_PERSISTENCE=$POLICY_PERSISTENCE
+    LEASE_OWNER=$POLICY_OWNER
+    LEASE_UID=$POLICY_UID
+    LEASE_GID=$POLICY_GID
+    LEASE_STATE=issued
+    LEASE_ISSUED_AT=$_lg_now
+    LEASE_EXPIRES_AT=$_lg_expires
+    LEASE_REUSABLE=$_lg_reusable
+    LEASE_CLAIMED_AT=-
+    LEASE_UNIT=-
+    LEASE_GATE="$RUN/leases/$_lg_id.gate"
+
+    if ! gate_write_inplace "$LEASE_GATE" "active $_lg_id $_lg_expires"; then
+        err "cannot create lease gate"
+        exit 1
+    fi
+    if ! lease_write; then
+        gate_write_inplace "$LEASE_GATE" closed 2>/dev/null || true
+        rm -f -- "$LEASE_GATE" 2>/dev/null || true
+        err "cannot write lease file"
+        exit 1
+    fi
+    if ! ledger_append lease.grant "$LEASE_DOMAIN" "$LEASE_ID" \
+            "$LEASE_NETWORK" "$LEASE_PERSISTENCE" - - - ok \
+            "duration=$_lg_secs reusable=$LEASE_REUSABLE expires=$_lg_expires"; then
+        rm -f -- "$RUN/leases/$LEASE_ID" "$LEASE_GATE" 2>/dev/null || true
+        err "cannot append lease.grant to ledger"
+        exit 1
+    fi
+    lock_release
+    printf 'id=%s domain=%s network=%s persistence=%s owner=%s state=issued expires_at=%s reusable=%s\n' \
+        "$LEASE_ID" "$LEASE_DOMAIN" "$LEASE_NETWORK" "$LEASE_PERSISTENCE" \
+        "$LEASE_OWNER" "$LEASE_EXPIRES_AT" "$LEASE_REUSABLE"
+}
+
+lease_cmd_list() {
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    for _lll_f in "$RUN/leases"/* "$RUN/leases"/.[!.]* "$RUN/leases"/..?*; do
+        [ -e "$_lll_f" ] || [ -L "$_lll_f" ] || continue
+        _lll_base=${_lll_f##*/}
+        case "$_lll_base" in
+            *.gate) continue ;;
+        esac
+        lease_load "$_lll_base" || {
+            err "corrupt lease $_lll_base: $LEASE_ERR"
+            exit 1
+        }
+        printf 'id=%s domain=%s state=%s network=%s persistence=%s owner=%s reusable=%s expires_at=%s\n' \
+            "$LEASE_ID" "$LEASE_DOMAIN" "$LEASE_STATE" "$LEASE_NETWORK" \
+            "$LEASE_PERSISTENCE" "$LEASE_OWNER" "$LEASE_REUSABLE" \
+            "$LEASE_EXPIRES_AT"
+    done
+    lock_release
+    return 0
+}
+
+lease_cmd_show() {
+    _ls_id=${1:-}
+    [ -n "$_ls_id" ] || usage_fail "lease show requires a UUID"
+    [ "$#" -eq 1 ] || usage_fail "lease show takes exactly one UUID"
+    valid_uuid "$_ls_id" || usage_fail "invalid lease UUID"
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    lease_load "$_ls_id" || die "lease $_ls_id: $LEASE_ERR"
+    printf 'id=%s\ndomain=%s\npurpose=%s\nnetwork=%s\npersistence=%s\nowner=%s\nuid=%s\ngid=%s\nstate=%s\nissued_at=%s\nexpires_at=%s\nreusable=%s\nclaimed_at=%s\nunit=%s\ngate=%s\n' \
+        "$LEASE_ID" "$LEASE_DOMAIN" "$LEASE_PURPOSE" "$LEASE_NETWORK" \
+        "$LEASE_PERSISTENCE" "$LEASE_OWNER" "$LEASE_UID" "$LEASE_GID" \
+        "$LEASE_STATE" "$LEASE_ISSUED_AT" "$LEASE_EXPIRES_AT" \
+        "$LEASE_REUSABLE" "$LEASE_CLAIMED_AT" "$LEASE_UNIT" "$LEASE_GATE"
+    lock_release
+    return 0
+}
+
+unit_is_active() {
+    systemctl is-active --quiet "$1" >/dev/null 2>&1
+}
+
+# wait_unit_inactive UNIT: poll up to 10 x 0.2 s.  0 when inactive.
+wait_unit_inactive() {
+    _wui_n=0
+    while [ "$_wui_n" -lt 10 ]; do
+        if unit_is_active "$1"; then
+            sleep 0.2
+            _wui_n=$((_wui_n + 1))
+        else
+            return 0
+        fi
+    done
+    if unit_is_active "$1"; then
+        return 1
+    fi
+    return 0
+}
+
+lease_cmd_revoke() {
+    _lr_id=${1:-}
+    [ -n "$_lr_id" ] || usage_fail "lease revoke requires a UUID"
+    [ "$#" -eq 1 ] || usage_fail "lease revoke takes exactly one UUID"
+    valid_uuid "$_lr_id" || usage_fail "invalid lease UUID"
+
+    lock_acquire
+    lease_load "$_lr_id" || die "lease $_lr_id: $LEASE_ERR"
+    _lr_state=$LEASE_STATE
+    _lr_domain=$LEASE_DOMAIN
+    _lr_net=$LEASE_NETWORK
+    _lr_pers=$LEASE_PERSISTENCE
+    _lr_unit=$LEASE_UNIT
+    _lr_gate=$LEASE_GATE
+
+    if [ "$_lr_state" = "revoked" ]; then
+        lock_release
+        printf 'revoked id=%s domain=%s state=revoked\n' "$_lr_id" "$_lr_domain"
+        return 0
+    fi
+
+    case "$_lr_state" in
+        issued|used|expired)
+            if ! gate_write_inplace "$_lr_gate" revoked; then
+                err "cannot revoke gate for lease $_lr_id"
+                exit 1
+            fi
+            LEASE_STATE=revoked
+            LEASE_CLAIMED_AT=-
+            LEASE_UNIT=-
+            lease_write || die "cannot write revoked lease $_lr_id"
+            ledger_append lease.revoke "$_lr_domain" "$_lr_id" "$_lr_net" \
+                "$_lr_pers" - - - ok "was=$_lr_state" \
+                || die "cannot append lease.revoke to ledger"
+            lock_release
+            printf 'revoked id=%s domain=%s state=revoked\n' "$_lr_id" "$_lr_domain"
+            return 0
+            ;;
+        active|revoking)
+            ;;
+        *)
+            die "lease $_lr_id has an unexpected state: $_lr_state"
+            ;;
+    esac
+
+    command -v systemctl >/dev/null 2>&1 \
+        || die "systemctl is unavailable; cannot stop the lease unit"
+    [ "$_lr_unit" = "copper-veil-$_lr_id" ] \
+        || die "lease $_lr_id has an invalid unit name"
+
+    _lr_gate_ok=1
+    if ! gate_write_inplace "$_lr_gate" revoked; then
+        _lr_gate_ok=0
+        err "warning: could not revoke the gate; stopping the unit anyway"
+    fi
+    LEASE_STATE=revoking
+    if ! lease_write; then
+        _lr_gate_ok=0
+        err "warning: could not mark lease revoking; stopping the unit anyway"
+    fi
+    lock_release
+
+    systemctl stop "$_lr_unit" >/dev/null 2>&1 || true
+    if ! wait_unit_inactive "$_lr_unit"; then
+        systemctl kill --kill-who=all --signal=SIGKILL "$_lr_unit" \
+            >/dev/null 2>&1 || true
+        if ! wait_unit_inactive "$_lr_unit"; then
+            lock_acquire
+            lease_load "$_lr_id" >/dev/null 2>&1 || true
+            ledger_append lease.revoke "$_lr_domain" "$_lr_id" "$_lr_net" \
+                "$_lr_pers" - - - failed "was=$_lr_state still-active" \
+                || true
+            lock_release
+            err "lease $_lr_id is still active after stop and SIGKILL"
+            exit 1
+        fi
+    fi
+
+    lock_acquire
+    lease_load "$_lr_id" || die "lease $_lr_id: $LEASE_ERR"
+    if [ "$LEASE_STATE" = "revoked" ]; then
+        lock_release
+        printf 'revoked id=%s domain=%s state=revoked\n' "$_lr_id" "$_lr_domain"
+        return 0
+    fi
+    if [ "$LEASE_STATE" != "revoking" ] && [ "$LEASE_STATE" != "active" ]; then
+        err "lease $_lr_id changed to unexpected state $LEASE_STATE"
+        lock_release
+        exit 1
+    fi
+    if unit_is_active "$_lr_unit"; then
+        ledger_append lease.revoke "$_lr_domain" "$_lr_id" "$_lr_net" \
+            "$_lr_pers" - - - failed "was=$_lr_state still-active" || true
+        lock_release
+        err "lease $_lr_id is still active"
+        exit 1
+    fi
+    LEASE_STATE=revoked
+    LEASE_CLAIMED_AT=-
+    LEASE_UNIT=-
+    lease_write || die "cannot write revoked lease $_lr_id"
+    if [ "$_lr_gate_ok" = "1" ]; then
+        ledger_append lease.revoke "$_lr_domain" "$_lr_id" "$_lr_net" \
+            "$_lr_pers" - - - ok "was=$_lr_state" \
+            || die "cannot append lease.revoke to ledger"
+    else
+        ledger_append lease.revoke "$_lr_domain" "$_lr_id" "$_lr_net" \
+            "$_lr_pers" - - - failed "was=$_lr_state gate-write-failed" \
+            || true
+    fi
+    lock_release
+    if [ "$_lr_gate_ok" != "1" ]; then
+        err "lease $_lr_id stopped, but its gate could not be revoked"
+        exit 1
+    fi
+    printf 'revoked id=%s domain=%s state=revoked\n' "$_lr_id" "$_lr_domain"
+    return 0
+}
+
+lease_cmd_run() {
+    _lrun_id=${1:-}
+    [ -n "$_lrun_id" ] || usage_fail "lease run requires a UUID"
+    shift
+    [ "${1:-}" = "--" ] || usage_fail "lease run requires -- before the command"
+    shift
+    [ "$#" -ge 1 ] || usage_fail "lease run requires a command"
+    valid_uuid "$_lrun_id" || usage_fail "invalid lease UUID"
+    check_helper "$LIB/$EXEC_HELPER" exec || exit 1
+    _lrun_use_pty=0
+    if [ -t 0 ] && [ -t 1 ]; then
+        _lrun_use_pty=1
+        check_helper "$LIB/$PTY_HELPER" pty || exit 1
+    fi
+    command -v systemd-run >/dev/null 2>&1 \
+        || die "systemd-run is unavailable; cannot start a lease unit"
+
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    lease_load "$_lrun_id" || die "lease $_lrun_id: $LEASE_ERR"
+    if [ "$LEASE_STATE" != "issued" ]; then
+        die "lease $_lrun_id is not issued (state=$LEASE_STATE)"
+    fi
+    _lrun_domain=$LEASE_DOMAIN
+    _lrun_net=$LEASE_NETWORK
+    _lrun_pers=$LEASE_PERSISTENCE
+    _lrun_owner=$LEASE_OWNER
+    _lrun_uid=$LEASE_UID
+    _lrun_gid=$LEASE_GID
+    _lrun_exp=$LEASE_EXPIRES_AT
+    _lrun_gate=$LEASE_GATE
+    _lrun_now=$(date +%s) || die "cannot read clock"
+    if [ "$_lrun_now" -ge "$_lrun_exp" ]; then
+        if ! gate_write_inplace "$_lrun_gate" closed; then
+            die "cannot close the gate of expired lease $_lrun_id"
+        fi
+        LEASE_STATE=expired
+        lease_write || die "cannot write expired lease $_lrun_id"
+        ledger_append lease.expire "$_lrun_domain" "$_lrun_id" "$_lrun_net" \
+            "$_lrun_pers" - - - ok "expired_at=$_lrun_exp" \
+            || die "cannot append lease.expire to ledger"
+        die "lease $_lrun_id has expired"
+    fi
+
+    domain_locate "$_lrun_domain" || exit 1
+    policy_load "$DOM_ROOT" || die "domain $_lrun_domain: $POLICY_ERR"
+    if [ "$POLICY_OWNER" != "$_lrun_owner" ] \
+       || [ "$POLICY_UID" != "$_lrun_uid" ] \
+       || [ "$POLICY_GID" != "$_lrun_gid" ] \
+       || [ "$POLICY_NETWORK" != "$_lrun_net" ] \
+       || [ "$POLICY_PERSISTENCE" != "$_lrun_pers" ]; then
+        die "lease $_lrun_id no longer matches domain policy; refusing to run"
+    fi
+    _lrun_root=$DOM_ROOT
+    ensure_workspace "$_lrun_domain" || exit 1
+    _lrun_ws=$WS_PATH
+    _lrun_remaining=$((_lrun_exp - _lrun_now))
+    _lrun_unit="copper-veil-$_lrun_id"
+
+    if ! gate_write_inplace "$_lrun_gate" \
+            "active $_lrun_id $_lrun_exp"; then
+        die "cannot activate lease gate"
+    fi
+    LEASE_STATE=active
+    LEASE_CLAIMED_AT=$_lrun_now
+    LEASE_UNIT=$_lrun_unit
+    if ! lease_write; then
+        gate_write_inplace "$_lrun_gate" closed 2>/dev/null || true
+        die "cannot claim lease $_lrun_id"
+    fi
+    lock_release
+
+    _lrun_term=dumb
+    if [ -n "${TERM:-}" ]; then
+        case "$TERM" in
+            *[!A-Za-z0-9_.+-]*) ;;
+            *) _lrun_term=$TERM ;;
+        esac
+    fi
+
+    # Build: env -i ... systemd-run ... -- helper ... -- CMD ARGS
+    # Positional parameters start as the user's command; every prepend below
+    # only adds a fixed prefix, so no command argument is ever re-parsed.
+    set -- -- "$@"
+    set -- --lease "$_lrun_id" "$@"
+    set -- --gate "$_lrun_ws/.copper-lease" "$@"
+    set -- --workspace "$_lrun_ws" "$@"
+    set -- "$LIB/$EXEC_HELPER" "$@"
+    set -- -- "$@"
+    set -- \
+        --setenv=HOME="$_lrun_ws/home" \
+        --setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        --setenv=TMPDIR="$_lrun_ws/tmp" \
+        --setenv=XDG_CONFIG_HOME="$_lrun_ws/home/.config" \
+        --setenv=XDG_CACHE_HOME="$_lrun_ws/home/.cache" \
+        --setenv=XDG_DATA_HOME="$_lrun_ws/home/.local/share" \
+        --setenv=XDG_STATE_HOME="$_lrun_ws/home/.local/state" \
+        --setenv=USER="$_lrun_owner" \
+        --setenv=LOGNAME="$_lrun_owner" \
+        --setenv=LANG=C.UTF-8 \
+        --setenv=TERM="$_lrun_term" \
+        --setenv=COPPER_VEIL_DOMAIN="$_lrun_domain" \
+        --setenv=COPPER_VEIL_INBOX="$_lrun_ws/inbox" \
+        --setenv=COPPER_VEIL_OUTBOX="$_lrun_ws/outbox" \
+        "$@"
+
+    case "$_lrun_net" in
+        none)
+            set -- \
+                --property=PrivateNetwork=yes \
+                --property=RestrictAddressFamilies=AF_UNIX \
+                --property=IPAddressDeny=any \
+                "$@" ;;
+        local)
+            set -- \
+                "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" \
+                --property=IPAddressDeny=any \
+                "--property=IPAddressAllow=127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 ::1/128 fc00::/7 fe80::/10" \
+                "$@" ;;
+        internet)
+            set -- \
+                "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" \
+                "$@" ;;
+        *)
+            die "unknown network policy: $_lrun_net" ;;
+    esac
+
+    set -- \
+        --property=Type=exec \
+        --property=User="$_lrun_uid" \
+        --property=Group="$_lrun_gid" \
+        --property=RuntimeMaxSec="${_lrun_remaining}s" \
+        --property=TimeoutStopSec=5s \
+        --property=SendSIGKILL=yes \
+        --property=KillMode=control-group \
+        --property=WorkingDirectory="$_lrun_ws/home" \
+        --property=BindPaths="$_lrun_root:$_lrun_ws" \
+        --property=BindReadOnlyPaths="$_lrun_gate:$_lrun_ws/.copper-lease" \
+        --property=ReadWritePaths="$_lrun_ws" \
+        "--property=InaccessiblePaths=-/home -/root -/run/dbus -/run/user -/run/media -/mnt -/media -/srv -/dev/shm -/dev/mqueue -/etc/copper -$STATE -$RUN" \
+        --property=PrivateTmp=yes \
+        --property=PrivateDevices=yes \
+        --property=PrivateIPC=yes \
+        --property=ProtectSystem=strict \
+        --property=ProtectHome=yes \
+        --property=ProtectKernelTunables=yes \
+        --property=ProtectKernelModules=yes \
+        --property=ProtectKernelLogs=yes \
+        --property=ProtectControlGroups=yes \
+        --property=ProtectClock=yes \
+        --property=ProtectHostname=yes \
+        --property=ProtectProc=invisible \
+        --property=RestrictNamespaces=yes \
+        --property=RestrictRealtime=yes \
+        --property=RestrictSUIDSGID=yes \
+        --property=LockPersonality=yes \
+        --property=NoNewPrivileges=yes \
+        --property=CapabilityBoundingSet= \
+        --property=AmbientCapabilities= \
+        --property=SystemCallArchitectures=native \
+        --property=UMask=0077 \
+        --property=LimitCORE=0 \
+        --property=LimitNOFILE=1024 \
+        --property=TasksMax=256 \
+        --property=MemoryMax=1G \
+        "--property=UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT LD_DEBUG" \
+        "$@"
+
+    # Non-interactive sessions use systemd-run --pipe.  Interactive sessions
+    # use the copper-veil-pty proxy: systemd-run 255's own --pty forwarder
+    # races fast-exiting units and can lose output or block forever, so the
+    # proxy owns the PTY and supplies TTYPath to systemd-run --wait instead.
+    if [ "$_lrun_use_pty" = "1" ]; then
+        set -- --system --wait --quiet --expand-environment=no \
+            --unit="$_lrun_unit" "$@"
+        set -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM="$_lrun_term" \
+            "$LIB/$PTY_HELPER" -- "$@"
+    else
+        set -- systemd-run --system --wait --quiet \
+            --expand-environment=no --unit="$_lrun_unit" --pipe "$@"
+        set -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TERM="$_lrun_term" "$@"
+    fi
+
+    # Close the lock fd for the child so systemd-run does not inherit it.
+    "$@" 9>&-
+    _lrun_rc=$?
+
+    # RuntimeMaxSec is enforced by systemd's own timer.  Without --collect a
+    # failed unit stays loaded long enough to read its authoritative Result
+    # ("timeout" for the runtime limit), then reset-failed drops it.  Comparing
+    # only wall-clock time can race integer-second lease boundaries and clock
+    # steps.  Keep the wall check as a fallback when systemctl is unavailable.
+    _lrun_timed_out=0
+    if [ "$_lrun_rc" -ne 0 ]; then
+        _lrun_unit_result=$(systemctl show --property=Result --value \
+            "$_lrun_unit" 2>/dev/null | tr -d ' \n' || true)
+        if [ "$_lrun_unit_result" = "timeout" ]; then
+            _lrun_timed_out=1
+        fi
+        systemctl reset-failed "$_lrun_unit" >/dev/null 2>&1 || true
+    fi
+
+    _lrun_now2=$(date +%s) || _lrun_now2=$_lrun_exp
+    if [ "$_lrun_rc" -eq 1 ] \
+       && { [ "$_lrun_timed_out" = "1" ] \
+            || [ "$_lrun_now2" -ge "$_lrun_exp" ]; }; then
+        _lrun_timed_out=1
+    fi
+    lock_acquire
+    lease_load "$_lrun_id" || {
+        err "cannot reload lease $_lrun_id after the run: $LEASE_ERR"
+        lock_release
+        exit 1
+    }
+    if [ "$LEASE_STATE" = "revoking" ] || [ "$LEASE_STATE" = "revoked" ]; then
+        # A revoked lease is a failure even if stopping the unit made
+        # systemd-run report status 0; ledger rc and exit status must agree.
+        _lrun_exit=$_lrun_rc
+        if [ "$_lrun_exit" -eq 0 ]; then _lrun_exit=1; fi
+        ledger_append lease.run "$_lrun_domain" "$_lrun_id" "$_lrun_net" \
+            "$_lrun_pers" - - - revoked "rc=$_lrun_exit" \
+            || err "cannot append lease.run to ledger"
+        lock_release
+        err "lease $_lrun_id was revoked during the run"
+        exit "$_lrun_exit"
+    fi
+    if [ "$LEASE_STATE" != "active" ]; then
+        err "lease $_lrun_id is in unexpected state $LEASE_STATE after the run"
+        lock_release
+        exit 1
+    fi
+    if ! gate_write_inplace "$LEASE_GATE" closed; then
+        err "cannot close the gate after the run; lease remains active"
+        lock_release
+        exit 1
+    fi
+
+    _lrun_result=failed
+    if [ "$_lrun_rc" -eq 0 ]; then
+        _lrun_result=ok
+    elif [ "$_lrun_rc" -eq 1 ] && [ "$_lrun_timed_out" = "1" ]; then
+        _lrun_result=timeout
+    fi
+    if [ "$_lrun_timed_out" = "1" ] \
+       || [ "$_lrun_now2" -ge "$LEASE_EXPIRES_AT" ]; then
+        LEASE_STATE=expired
+    elif [ "$LEASE_REUSABLE" = "yes" ]; then
+        LEASE_STATE=issued
+    else
+        LEASE_STATE=used
+    fi
+    LEASE_CLAIMED_AT=-
+    LEASE_UNIT=-
+    if ! lease_write; then
+        err "cannot settle lease $_lrun_id after the run"
+        lock_release
+        exit 1
+    fi
+    if ! ledger_append lease.run "$_lrun_domain" "$_lrun_id" "$_lrun_net" \
+            "$_lrun_pers" - - - "$_lrun_result" "rc=$_lrun_rc"; then
+        err "cannot append lease.run to ledger"
+        lock_release
+        exit 1
+    fi
+    lock_release
+    if [ "$_lrun_rc" -ne 0 ]; then
+        err "lease run ended with status $_lrun_rc ($_lrun_result)"
+    fi
+    exit "$_lrun_rc"
+}
+
+# ------------------------------------------------------------- domain commands
+
+domain_cmd_create() {
+    _dc_name=${1:-}
+    [ -n "$_dc_name" ] || usage_fail "create requires a domain name"
+    shift
+    _dc_user=
+    _dc_network=
+    _dc_pers=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --user)
+                [ "$#" -ge 2 ] || usage_fail "--user requires a value"
+                _dc_user=$2
+                shift 2 ;;
+            --network)
+                [ "$#" -ge 2 ] || usage_fail "--network requires a value"
+                _dc_network=$2
+                shift 2 ;;
+            --persistence)
+                [ "$#" -ge 2 ] || usage_fail "--persistence requires a value"
+                _dc_pers=$2
+                shift 2 ;;
+            *)
+                usage_fail "unknown create argument: $1" ;;
+        esac
+    done
+    valid_domain "$_dc_name" || usage_fail "invalid domain name"
+    [ -n "$_dc_user" ] || usage_fail "create requires --user"
+    [ -n "$_dc_network" ] || usage_fail "create requires --network"
+    [ -n "$_dc_pers" ] || usage_fail "create requires --persistence"
+    valid_network "$_dc_network" || usage_fail "network must be none, local or internet"
+    valid_persistence "$_dc_pers" || usage_fail "persistence must be persistent or ephemeral"
+    passwd_lookup "$_dc_user" || usage_fail "user is not an eligible local account"
+
+    lock_acquire
+    _dc_p="$STATE/domains/$_dc_name"
+    _dc_e="$RUN/domains/$_dc_name"
+    if [ -e "$_dc_p" ] || [ -L "$_dc_p" ] \
+       || [ -e "$_dc_e" ] || [ -L "$_dc_e" ]; then
+        die "domain already exists: $_dc_name"
+    fi
+    ensure_workspace "$_dc_name" || exit 1
+    _dc_ws=$WS_PATH
+    _dc_mounted=0
+    if [ "$_dc_pers" = "persistent" ]; then
+        _dc_root=$_dc_p
+        mkdir -- "$_dc_root" || die "cannot create persistent domain root"
+        chmod 711 "$_dc_root" || die "cannot chmod persistent domain root"
+    else
+        _dc_root=$_dc_e
+        mkdir -- "$_dc_root" || die "cannot create ephemeral domain root"
+        chmod 711 "$_dc_root" || die "cannot chmod ephemeral domain root"
+        tmpfs_mount "$_dc_root" || {
+            remove_tree "$_dc_root" 2>/dev/null || true
+            rmdir -- "$_dc_ws" 2>/dev/null || true
+            exit 1
+        }
+        _dc_mounted=1
+    fi
+
+    if [ "$(stat -c '%u:%g' "$_dc_root")" != "0:0" ] \
+       || [ "$(stat -c '%a' "$_dc_root")" != "711" ]; then
+        err "new domain root ownership/mode is wrong"
+        if [ "$_dc_mounted" = "1" ]; then
+            umount "$_dc_root" 2>/dev/null || true
+        fi
+        remove_tree "$_dc_root" 2>/dev/null || true
+        rmdir -- "$_dc_ws" 2>/dev/null || true
+        exit 1
+    fi
+
+    if ! domain_layout_init "$_dc_root" "$LOOKUP_UID" "$LOOKUP_GID" "$_dc_name"; then
+        if [ "$_dc_mounted" = "1" ]; then
+            umount "$_dc_root" 2>/dev/null || true
+        fi
+        remove_tree "$_dc_root" 2>/dev/null || true
+        rmdir -- "$_dc_ws" 2>/dev/null || true
+        exit 1
+    fi
+    if ! policy_write "$_dc_root" "$_dc_user" "$_dc_network" "$_dc_pers"; then
+        err "cannot write domain policy"
+        if [ "$_dc_mounted" = "1" ]; then
+            umount "$_dc_root" 2>/dev/null || true
+        fi
+        remove_tree "$_dc_root" 2>/dev/null || true
+        rmdir -- "$_dc_ws" 2>/dev/null || true
+        exit 1
+    fi
+    if ! ledger_append domain.create "$_dc_name" - "$_dc_network" \
+            "$_dc_pers" - - - ok "owner=$_dc_user"; then
+        err "cannot append domain.create to ledger; rolling back"
+        if [ "$_dc_mounted" = "1" ]; then
+            umount "$_dc_root" 2>/dev/null || true
+        fi
+        remove_tree "$_dc_root" 2>/dev/null || true
+        rmdir -- "$_dc_ws" 2>/dev/null || true
+        exit 1
+    fi
+    lock_release
+    printf 'name=%s root=%s owner=%s network=%s persistence=%s\n' \
+        "$_dc_name" "$_dc_root" "$_dc_user" "$_dc_network" "$_dc_pers"
+}
+
+domain_cmd_list() {
+    _dl_bad=0
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    for _dl_f in "$STATE/domains"/* "$STATE/domains"/.[!.]* \
+                 "$STATE/domains"/..?* "$RUN/domains"/* \
+                 "$RUN/domains"/.[!.]* "$RUN/domains"/..?*; do
+        [ -e "$_dl_f" ] || [ -L "$_dl_f" ] || continue
+        _dl_name=${_dl_f##*/}
+        if [ -L "$_dl_f" ] || [ ! -d "$_dl_f" ]; then
+            err "invalid domain entry: $_dl_f"
+            _dl_bad=1
+            continue
+        fi
+        valid_domain "$_dl_name" || {
+            err "invalid domain directory name: $_dl_name"
+            _dl_bad=1
+            continue
+        }
+        if ! policy_load "$_dl_f"; then
+            err "domain $_dl_name: $POLICY_ERR"
+            _dl_bad=1
+            continue
+        fi
+        printf 'name=%s root=%s owner=%s network=%s persistence=%s\n' \
+            "$_dl_name" "$_dl_f" "$POLICY_OWNER" "$POLICY_NETWORK" \
+            "$POLICY_PERSISTENCE"
+    done
+    lock_release
+    [ "$_dl_bad" -eq 0 ] || exit 1
+    return 0
+}
+
+domain_cmd_show() {
+    _ds_name=${1:-}
+    [ -n "$_ds_name" ] || usage_fail "show requires a domain name"
+    [ "$#" -eq 1 ] || usage_fail "show takes exactly one domain name"
+    valid_domain "$_ds_name" || usage_fail "invalid domain name"
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    domain_locate "$_ds_name" || exit 1
+    policy_load "$DOM_ROOT" || die "domain $_ds_name: $POLICY_ERR"
+    domain_live_leases_unlocked "$_ds_name" || exit 1
+    printf 'name=%s\nroot=%s\nworkspace=%s\nowner=%s\nnetwork=%s\npersistence=%s\nlive_leases=%s\n' \
+        "$_ds_name" "$DOM_ROOT" "$WSROOT/$_ds_name" "$POLICY_OWNER" \
+        "$POLICY_NETWORK" "$POLICY_PERSISTENCE" "$LIVE_COUNT"
+    lock_release
+    return 0
+}
+
+domain_cmd_policy() {
+    _dp_name=${1:-}
+    [ -n "$_dp_name" ] || usage_fail "policy requires a domain name"
+    [ "$#" -eq 1 ] || usage_fail "policy takes exactly one domain name"
+    valid_domain "$_dp_name" || usage_fail "invalid domain name"
+    lock_acquire
+    domain_locate "$_dp_name" || exit 1
+    policy_load "$DOM_ROOT" || die "domain $_dp_name: $POLICY_ERR"
+    cat -- "$DOM_ROOT/policy" || die "cannot read domain policy"
+    lock_release
+    return 0
+}
+
+domain_cmd_set_network() {
+    _dsn_name=${1:-}
+    _dsn_new=${2:-}
+    [ -n "$_dsn_name" ] && [ -n "$_dsn_new" ] \
+        || usage_fail "set-network requires NAME and none|local|internet"
+    [ "$#" -eq 2 ] || usage_fail "set-network takes exactly two arguments"
+    valid_domain "$_dsn_name" || usage_fail "invalid domain name"
+    valid_network "$_dsn_new" || usage_fail "network must be none, local or internet"
+
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    domain_locate "$_dsn_name" || exit 1
+    policy_load "$DOM_ROOT" || die "domain $_dsn_name: $POLICY_ERR"
+    _dsn_old=$POLICY_NETWORK
+    _dsn_pers=$POLICY_PERSISTENCE
+    _dsn_owner=$POLICY_OWNER
+    if [ "$_dsn_old" = "$_dsn_new" ]; then
+        lock_release
+        printf 'name=%s network=%s result=unchanged\n' "$_dsn_name" "$_dsn_new"
+        return 0
+    fi
+    domain_live_leases_unlocked "$_dsn_name" || exit 1
+    if [ "$LIVE_COUNT" -ne 0 ]; then
+        die "domain $_dsn_name has $LIVE_COUNT live lease(s); revoke them first"
+    fi
+    policy_write "$DOM_ROOT" "$_dsn_owner" "$_dsn_new" "$_dsn_pers" \
+        || die "cannot rewrite domain policy"
+    if ! ledger_append policy.modify "$_dsn_name" - "$_dsn_new" \
+            "$_dsn_pers" - - - ok "$_dsn_old>$_dsn_new"; then
+        err "policy changed, but the ledger append failed"
+        exit 1
+    fi
+    lock_release
+    printf 'name=%s network=%s result=ok\n' "$_dsn_name" "$_dsn_new"
+}
+
+workspace_removal_check() {
+    _wrc_ws="$WSROOT/$1"
+    if [ ! -e "$_wrc_ws" ] && [ ! -L "$_wrc_ws" ]; then
+        return 0
+    fi
+    if [ -L "$_wrc_ws" ] || [ ! -d "$_wrc_ws" ] \
+       || [ "$(stat -c '%u:%g' "$_wrc_ws")" != "0:0" ]; then
+        err "refusing to remove invalid workspace path: $_wrc_ws"
+        return 1
+    fi
+    path_mount_refusal "$_wrc_ws" || return 1
+    return 0
+}
+
+remove_workspace() {
+    workspace_removal_check "$1" || return 1
+    _rw_ws="$WSROOT/$1"
+    if [ ! -e "$_rw_ws" ] && [ ! -L "$_rw_ws" ]; then
+        return 0
+    fi
+    if ! remove_tree "$_rw_ws"; then
+        err "cannot remove workspace path: $_rw_ws"
+        return 1
+    fi
+    return 0
+}
+
+domain_cmd_destroy() {
+    _dd_name=${1:-}
+    _dd_yes=${2:-}
+    [ -n "$_dd_name" ] || usage_fail "destroy requires a domain name"
+    [ "$#" -eq 2 ] && [ "$_dd_yes" = "--yes" ] \
+        || usage_fail "destroy requires NAME --yes"
+    valid_domain "$_dd_name" || usage_fail "invalid domain name"
+
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    domain_locate "$_dd_name" || exit 1
+    policy_load "$DOM_ROOT" || die "domain $_dd_name: $POLICY_ERR"
+    _dd_net=$POLICY_NETWORK
+    _dd_pers=$POLICY_PERSISTENCE
+    domain_live_leases_unlocked "$_dd_name" || exit 1
+    if [ "$LIVE_COUNT" -ne 0 ]; then
+        die "domain $_dd_name has $LIVE_COUNT live lease(s); revoke them first"
+    fi
+    _dd_root=$DOM_ROOT
+    workspace_removal_check "$_dd_name" || exit 1
+    if is_mounted "$_dd_root"; then
+        if [ "$_dd_pers" != "ephemeral" ] || ! is_tmpfs_mount "$_dd_root"; then
+            die "refusing to remove a mounted non-ephemeral domain root"
+        fi
+        umount "$_dd_root" || die "cannot unmount ephemeral domain root"
+        if is_mounted "$_dd_root"; then
+            die "ephemeral domain root is still mounted"
+        fi
+    fi
+    remove_tree "$_dd_root" || die "cannot remove domain root"
+    remove_workspace "$_dd_name" || exit 1
+    if ! ledger_append domain.destroy "$_dd_name" - "$_dd_net" \
+            "$_dd_pers" - - - ok "removed"; then
+        err "domain removed, but the ledger append failed"
+        exit 1
+    fi
+    lock_release
+    printf 'destroyed name=%s persistence=%s\n' "$_dd_name" "$_dd_pers"
+}
+
+domain_cmd_vanish() {
+    _dv_name=${1:-}
+    _dv_yes=${2:-}
+    [ -n "$_dv_name" ] || usage_fail "vanish requires a domain name"
+    [ "$#" -eq 2 ] && [ "$_dv_yes" = "--yes" ] \
+        || usage_fail "vanish requires NAME --yes"
+    valid_domain "$_dv_name" || usage_fail "invalid domain name"
+
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    if [ -e "$STATE/domains/$_dv_name" ] || [ -L "$STATE/domains/$_dv_name" ]; then
+        die "vanish only applies to ephemeral domains"
+    fi
+    domain_locate "$_dv_name" || exit 1
+    if [ "$DOM_PERSISTENCE" != "ephemeral" ]; then
+        die "vanish only applies to ephemeral domains"
+    fi
+    policy_load "$DOM_ROOT" || die "domain $_dv_name: $POLICY_ERR"
+    _dv_net=$POLICY_NETWORK
+    domain_live_leases_unlocked "$_dv_name" || exit 1
+    if [ "$LIVE_COUNT" -ne 0 ]; then
+        die "domain $_dv_name has $LIVE_COUNT live lease(s); revoke them first"
+    fi
+    _dv_root=$DOM_ROOT
+    workspace_removal_check "$_dv_name" || exit 1
+    is_tmpfs_mount "$_dv_root" \
+        || die "ephemeral domain is not mounted as tmpfs: $_dv_root"
+    umount "$_dv_root" || die "cannot unmount ephemeral domain root"
+    if is_mounted "$_dv_root"; then
+        die "ephemeral domain root is still mounted"
+    fi
+    remove_tree "$_dv_root" || die "cannot remove domain root"
+    remove_workspace "$_dv_name" || exit 1
+    if ! ledger_append domain.vanish "$_dv_name" - "$_dv_net" \
+            ephemeral - - - ok "unmounted-and-removed"; then
+        err "domain vanished, but the ledger append failed"
+        exit 1
+    fi
+    lock_release
+    printf 'vanished name=%s persistence=ephemeral\n' "$_dv_name"
+}
+
+# ------------------------------------------------------------------- handoff
+
+handoff_cmd() {
+    _h_from=
+    _h_to=
+    _h_name=
+    _h_yes=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --from)
+                [ "$#" -ge 2 ] || usage_fail "--from requires a domain"
+                _h_from=$2
+                shift 2 ;;
+            --to)
+                [ "$#" -ge 2 ] || usage_fail "--to requires a domain"
+                _h_to=$2
+                shift 2 ;;
+            --name)
+                [ "$#" -ge 2 ] || usage_fail "--name requires a file name"
+                _h_name=$2
+                shift 2 ;;
+            --yes)
+                _h_yes=1
+                shift ;;
+            *)
+                usage_fail "unknown handoff argument: $1" ;;
+        esac
+    done
+    [ -n "$_h_from" ] || usage_fail "handoff requires --from"
+    [ -n "$_h_to" ] || usage_fail "handoff requires --to"
+    [ -n "$_h_name" ] || usage_fail "handoff requires --name"
+    valid_domain "$_h_from" || usage_fail "invalid --from domain"
+    valid_domain "$_h_to" || usage_fail "invalid --to domain"
+    valid_handoff_name "$_h_name" || usage_fail "invalid handoff file name"
+    [ "$_h_from" != "$_h_to" ] || usage_fail "source and destination domains must differ"
+
+    printf 'warning: handoff copies raw file bytes; no sanitization, no metadata preservation, no archive extraction\n' >&2
+    [ "$_h_yes" = "1" ] || usage_fail "handoff requires --yes"
+    check_helper "$LIB/$HANDOFF_HELPER" handoff || exit 1
+
+    lock_acquire
+    domain_locate "$_h_from" || exit 1
+    policy_load "$DOM_ROOT" || die "source domain $_h_from: $POLICY_ERR"
+    _h_from_root=$DOM_ROOT
+    domain_locate "$_h_to" || exit 1
+    policy_load "$DOM_ROOT" || die "destination domain $_h_to: $POLICY_ERR"
+    _h_to_root=$DOM_ROOT
+    _h_net=$POLICY_NETWORK
+    _h_pers=$POLICY_PERSISTENCE
+    ledger_preflight_unlocked || die "ledger preflight failed"
+
+    _h_out=$("$LIB/$HANDOFF_HELPER" "$_h_from_root" "$_h_to_root" "$_h_name")
+    _h_rc=$?
+    if [ "$_h_rc" -ne 0 ]; then
+        if ! ledger_append handoff.deny "$_h_to" - "$_h_net" "$_h_pers" \
+                "$_h_name" - - denied "reason=$_h_rc"; then
+            err "cannot append handoff.deny to ledger"
+        fi
+        lock_release
+        err "handoff failed with status $_h_rc"
+        exit "$_h_rc"
+    fi
+
+    _h_ok=1
+    case "$_h_out" in
+        ok\ name=*) ;;
+        *) _h_ok=0 ;;
+    esac
+    _h_size=
+    _h_sha=
+    if [ "$_h_ok" = "1" ]; then
+        # Fields are space-free by construction: validated name, digits, hex.
+        set -- $_h_out
+        if [ "$#" -eq 4 ] && [ "$1" = "ok" ] \
+           && [ "$2" = "name=$_h_name" ] \
+           && [ "${3#size=}" != "$3" ] \
+           && [ "${4#sha256=}" != "$4" ]; then
+            _h_size=${3#size=}
+            _h_sha=${4#sha256=}
+        else
+            _h_ok=0
+        fi
+    fi
+    case "$_h_size" in
+        ''|*[!0-9]*) _h_ok=0 ;;
+    esac
+    [ "${#_h_sha}" -eq 64 ] || _h_ok=0
+    case "$_h_sha" in
+        *[!0-9a-f]*) _h_ok=0 ;;
+    esac
+    if [ "$_h_ok" != "1" ]; then
+        if ! ledger_append handoff.deny "$_h_to" - "$_h_net" "$_h_pers" \
+                "$_h_name" - - denied "reason=bad-helper-output"; then
+            err "cannot append handoff.deny to ledger"
+        fi
+        lock_release
+        err "handoff helper returned malformed success output"
+        exit 7
+    fi
+
+    if ! ledger_append handoff.copy "$_h_to" - "$_h_net" "$_h_pers" \
+            "$_h_name" "$_h_size" "$_h_sha" ok "from=$_h_from"; then
+        err "file copied, but the ledger append failed"
+        lock_release
+        exit 1
+    fi
+    lock_release
+    printf 'ok name=%s from=%s to=%s size=%s sha256=%s\n' \
+        "$_h_name" "$_h_from" "$_h_to" "$_h_size" "$_h_sha"
+}
+
+# ------------------------------------------------------------- ledger commands
+
+ledger_cmd_show() {
+    _lcs_n=50
+    if [ "$#" -eq 1 ]; then
+        _lcs_n=$1
+    elif [ "$#" -ne 0 ]; then
+        usage_fail "ledger show takes at most one line count"
+    fi
+    case "$_lcs_n" in
+        ''|*[!0-9]*) usage_fail "ledger show count must be a positive integer" ;;
+    esac
+    [ "$_lcs_n" -ge 1 ] && [ "$_lcs_n" -le 100000 ] \
+        || usage_fail "ledger show count must be 1..100000"
+    lock_acquire
+    ledger_ensure_unlocked || exit 1
+    tail -n "$_lcs_n" -- "$STATE/ledger/events.log" || {
+        err "cannot read ledger"
+        exit 1
+    }
+    lock_release
+    return 0
+}
+
+ledger_cmd_rotate() {
+    [ "$#" -eq 0 ] || usage_fail "ledger rotate takes no arguments"
+    lock_acquire
+    ledger_ensure_unlocked || exit 1
+    _lcr_bytes=$(wc -c < "$STATE/ledger/events.log" | tr -d ' ')
+    if [ "$_lcr_bytes" -eq 0 ]; then
+        lock_release
+        printf 'ledger is empty; nothing rotated\n'
+        return 0
+    fi
+    ledger_rotate_unlocked || die "cannot rotate ledger"
+    lock_release
+    printf 'ledger rotated\n'
+}
+
+ledger_cmd_clear() {
+    [ "$#" -eq 1 ] && [ "$1" = "--yes" ] \
+        || usage_fail "ledger clear requires --yes"
+    lock_acquire
+    # Validate every path before removing any: a corrupt or symlinked archive
+    # must fail closed without touching the active ledger.
+    for _lcc_f in "$STATE/ledger/events.log" \
+                  "$STATE/ledger/events.log.1" "$STATE/ledger/events.log.2" \
+                  "$STATE/ledger/events.log.3" "$STATE/ledger/events.log.4" \
+                  "$STATE/ledger/events.log.5"; do
+        ledger_file_check "$_lcc_f" || exit 1
+    done
+    for _lcc_f in "$STATE/ledger/events.log" \
+                  "$STATE/ledger/events.log.1" "$STATE/ledger/events.log.2" \
+                  "$STATE/ledger/events.log.3" "$STATE/ledger/events.log.4" \
+                  "$STATE/ledger/events.log.5"; do
+        rm -f -- "$_lcc_f" || die "cannot remove ledger file"
+    done
+    ledger_ensure_unlocked || die "cannot recreate ledger"
+    lock_release
+    printf 'ledger cleared\n'
+}
+
+# -------------------------------------------------------------------- status
+
+status_cmd() {
+    [ "$#" -eq 0 ] || usage_fail "status takes no arguments"
+    lock_acquire
+    lease_sweep_expired_unlocked || exit 1
+    _st_domains=0
+    for _st_f in "$STATE/domains"/* "$STATE/domains"/.[!.]* \
+                 "$STATE/domains"/..?* "$RUN/domains"/* \
+                 "$RUN/domains"/.[!.]* "$RUN/domains"/..?*; do
+        [ -e "$_st_f" ] || [ -L "$_st_f" ] || continue
+        if [ -d "$_st_f" ] && [ ! -L "$_st_f" ]; then
+            _st_domains=$((_st_domains + 1))
+        fi
+    done
+    _st_leases=0
+    for _st_f in "$RUN/leases"/* "$RUN/leases"/.[!.]* "$RUN/leases"/..?*; do
+        [ -e "$_st_f" ] || [ -L "$_st_f" ] || continue
+        case "${_st_f##*/}" in
+            *.gate) ;;
+            *) _st_leases=$((_st_leases + 1)) ;;
+        esac
+    done
+    ledger_ensure_unlocked || exit 1
+    _st_bytes=$(wc -c < "$STATE/ledger/events.log" | tr -d ' ')
+    _st_events=$(wc -l < "$STATE/ledger/events.log" | tr -d ' ')
+    lock_release
+
+    printf 'state_dir=%s\nrun_dir=%s\nworkspace=%s\nlib=%s\n' \
+        "$STATE" "$RUN" "$WSROOT" "$LIB"
+    printf 'domains=%s\nleases=%s\nledger_bytes=%s\nledger_events=%s\n' \
+        "$_st_domains" "$_st_leases" "$_st_bytes" "$_st_events"
+
+    if ! check_helper "$LIB/$EXEC_HELPER" exec 2>/dev/null; then
+        printf 'landlock=unavailable\nlandlock_scopes=unavailable\n'
+        return 1
+    fi
+    _st_out=$("$LIB/$EXEC_HELPER" --check 2>/dev/null)
+    _st_rc=$?
+    _st_abi=$(printf '%s\n' "$_st_out" | sed -n 's/^landlock_abi=//p')
+    _st_scopes=$(printf '%s\n' "$_st_out" | sed -n 's/^landlock_scopes=//p')
+    if [ "$_st_rc" -eq 0 ] && [ -n "$_st_abi" ]; then
+        case "$_st_abi" in
+            *[!0-9]*) ;;
+            *)
+                printf 'landlock_abi=%s\nlandlock_scopes=%s\n' \
+                    "$_st_abi" "$_st_scopes"
+                return 0 ;;
+        esac
+    fi
+    printf 'landlock=unavailable\n'
+    if [ -n "$_st_scopes" ]; then
+        printf 'landlock_scopes=%s\n' "$_st_scopes"
+    else
+        printf 'landlock_scopes=unavailable\n'
+    fi
+    return 1
+}
+
+# ------------------------------------------------------------------ snapshot
+
+snapshot_cleanup() {
+    if [ -n "${_sn_tmp:-}" ]; then
+        rm -f -- "$_sn_tmp" 2>/dev/null || true
+    fi
+}
+
+# snapshot_validate_domain_root ROOT PERSISTENCE OTHER_ROOT: validate every
+# domain entry in one physical root, reject cross-root duplicates and count it.
+snapshot_validate_domain_root() {
+    _svdr_root=$1
+    _svdr_pers=$2
+    _svdr_other=$3
+    for _svdr_f in "$_svdr_root"/* "$_svdr_root"/.[!.]* "$_svdr_root"/..?*; do
+        [ -e "$_svdr_f" ] || [ -L "$_svdr_f" ] || continue
+        _svdr_name=${_svdr_f##*/}
+        if [ -L "$_svdr_f" ] || [ ! -d "$_svdr_f" ]; then
+            err "invalid domain entry: $_svdr_f"
+            return 1
+        fi
+        valid_domain "$_svdr_name" || {
+            err "invalid domain directory name: $_svdr_name"
+            return 1
+        }
+        if [ -e "$_svdr_other/$_svdr_name" ] || [ -L "$_svdr_other/$_svdr_name" ]; then
+            err "domain exists in both persistent and ephemeral roots: $_svdr_name"
+            return 1
+        fi
+        policy_load "$_svdr_f" || {
+            err "domain $_svdr_name: $POLICY_ERR"
+            return 1
+        }
+        if [ "$POLICY_PERSISTENCE" != "$_svdr_pers" ]; then
+            err "domain $_svdr_name: physical root does not match policy persistence"
+            return 1
+        fi
+        _sn_domains=$((_sn_domains + 1))
+    done
+    return 0
+}
+
+# snapshot_gate_line GATE: require one exact LF-terminated, CR-free line and
+# expose it in GATE_LINE.  gate_validate_file has already checked the inode.
+snapshot_gate_line() {
+    _sgl_gate=$1
+    GATE_LINE=
+    _sgl_size=$(wc -c < "$_sgl_gate" | tr -d ' ') || return 1
+    case "$_sgl_size" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_sgl_size" -ge 1 ] || return 1
+    [ "$(tail -c 1 -- "$_sgl_gate" | od -An -tx1 | tr -d ' \n')" = "0a" ] \
+        || return 1
+    [ "$(tr -cd '\r' < "$_sgl_gate" | wc -c | tr -d ' ')" = "0" ] \
+        || return 1
+    _sgl_nl=$(tr -cd '\n' < "$_sgl_gate" | wc -c | tr -d ' ') || return 1
+    [ "$_sgl_nl" = "1" ] || return 1
+    _sgl_line=$(cat -- "$_sgl_gate") || return 1
+    GATE_LINE=$_sgl_line
+    return 0
+}
+
+snapshot_validate_leases() {
+    lease_glob_entries_unlocked || return 1
+    for _svl_f in "$RUN/leases"/* "$RUN/leases"/.[!.]* "$RUN/leases"/..?*; do
+        [ -e "$_svl_f" ] || [ -L "$_svl_f" ] || continue
+        _svl_base=${_svl_f##*/}
+        case "$_svl_base" in
+            *.gate) continue ;;
+        esac
+        lease_load "$_svl_base" || {
+            err "corrupt lease $_svl_base: $LEASE_ERR"
+            return 1
+        }
+        gate_validate_file "$LEASE_GATE" || {
+            err "lease $_svl_base gate: $GATE_ERR"
+            return 1
+        }
+        if ! snapshot_gate_line "$LEASE_GATE"; then
+            err "lease $_svl_base gate content is malformed"
+            return 1
+        fi
+        _svl_active="active $LEASE_ID $LEASE_EXPIRES_AT"
+        case "$LEASE_STATE" in
+            issued)
+                if [ "$GATE_LINE" != "closed" ] \
+                   && [ "$GATE_LINE" != "$_svl_active" ]; then
+                    err "lease $_svl_base: issued state does not match gate"
+                    return 1
+                fi ;;
+            active)
+                if [ "$GATE_LINE" != "$_svl_active" ]; then
+                    err "lease $_svl_base: active state does not match gate"
+                    return 1
+                fi ;;
+            used|expired)
+                if [ "$GATE_LINE" != "closed" ]; then
+                    err "lease $_svl_base: $LEASE_STATE state requires a closed gate"
+                    return 1
+                fi ;;
+            revoking|revoked)
+                if [ "$GATE_LINE" != "revoked" ]; then
+                    err "lease $_svl_base: $LEASE_STATE state requires a revoked gate"
+                    return 1
+                fi ;;
+        esac
+        _sn_leases=$((_sn_leases + 1))
+    done
+    return 0
+}
+
+snapshot_validate_ledger_file() {
+    _svlf=$1
+    if [ ! -e "$_svlf" ] && [ ! -L "$_svlf" ]; then
+        return 0
+    fi
+    ledger_file_check "$_svlf" || return 1
+    _svlf_size=$(wc -c < "$_svlf" | tr -d ' ') || return 1
+    case "$_svlf_size" in
+        ''|*[!0-9]*) err "cannot size ledger file: $_svlf"; return 1 ;;
+    esac
+    if [ "$_svlf_size" -gt 0 ]; then
+        [ "$(tail -c 1 -- "$_svlf" | od -An -tx1 | tr -d ' \n')" = "0a" ] || {
+            err "ledger file does not end with a newline: $_svlf"
+            return 1
+        }
+    fi
+    [ "$(tr -cd '\000' < "$_svlf" | wc -c | tr -d ' ')" = "0" ] || {
+        err "ledger file contains a NUL byte: $_svlf"
+        return 1
+    }
+    [ "$(tr -cd '\r' < "$_svlf" | wc -c | tr -d ' ')" = "0" ] || {
+        err "ledger file contains a CR byte: $_svlf"
+        return 1
+    }
+    if ! awk -F'\t' '
+        BEGIN {
+            ok_event["domain.create"] = 1; ok_event["domain.destroy"] = 1
+            ok_event["domain.vanish"] = 1; ok_event["policy.modify"] = 1
+            ok_event["lease.grant"] = 1; ok_event["lease.run"] = 1
+            ok_event["lease.revoke"] = 1; ok_event["lease.expire"] = 1
+            ok_event["handoff.copy"] = 1; ok_event["handoff.deny"] = 1
+            ok_result["ok"] = 1; ok_result["failed"] = 1
+            ok_result["denied"] = 1; ok_result["timeout"] = 1
+            ok_result["revoked"] = 1
+            ok_net["none"] = 1; ok_net["local"] = 1; ok_net["internet"] = 1
+            ok_pers["persistent"] = 1; ok_pers["ephemeral"] = 1
+            bad = 0
+        }
+        {
+            if (NF != 11) bad = 1
+            if ($1 !~ /^[0-9]+$/ || length($1) < 10 || $1 < 1700000000) bad = 1
+            if (!($2 in ok_event)) bad = 1
+            if (length($3) < 1 || length($3) > 32 || $3 !~ /^[a-z][a-z0-9-]*$/) bad = 1
+            if ($4 != "-" && !(length($4) == 36 && $4 ~ /^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/)) bad = 1
+            if (!($5 in ok_net)) bad = 1
+            if (!($6 in ok_pers)) bad = 1
+            if (!($10 in ok_result)) bad = 1
+            if ($2 == "handoff.copy") {
+                if (length($7) < 1 || length($7) > 128 || $7 !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) bad = 1
+                if ($8 !~ /^[0-9]+$/) bad = 1
+                if (length($9) != 64 || $9 !~ /^[0-9a-f]+$/) bad = 1
+                if ($10 != "ok") bad = 1
+                if ($11 !~ /^from=/) bad = 1
+            }
+            if ($2 == "handoff.deny") {
+                if (length($7) < 1 || length($7) > 128 || $7 !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) bad = 1
+                if ($10 != "denied") bad = 1
+                if ($11 !~ /^reason=/) bad = 1
+            }
+        }
+        END { exit bad }
+    ' "$_svlf"; then
+        err "ledger file has invalid rows: $_svlf"
+        return 1
+    fi
+    return 0
+}
+
+snapshot_validate_ledger() {
+    for _svlg_f in "$STATE/ledger/events.log" \
+                  "$STATE/ledger/events.log.1" "$STATE/ledger/events.log.2" \
+                  "$STATE/ledger/events.log.3" "$STATE/ledger/events.log.4" \
+                  "$STATE/ledger/events.log.5"; do
+        snapshot_validate_ledger_file "$_svlg_f" || return 1
+    done
+    if [ -e "$STATE/ledger/events.log" ]; then
+        _sn_ledger_bytes=$(wc -c < "$STATE/ledger/events.log" | tr -d ' ') \
+            || return 1
+        _sn_ledger_events=$(wc -l < "$STATE/ledger/events.log" | tr -d ' ') \
+            || return 1
+        case "$_sn_ledger_bytes" in ''|*[!0-9]*) return 1 ;; esac
+        case "$_sn_ledger_events" in ''|*[!0-9]*) return 1 ;; esac
+    fi
+    return 0
+}
+
+snapshot_emit_domain_root() {
+    _sedr_root=$1
+    for _sedr_f in "$_sedr_root"/* "$_sedr_root"/.[!.]* "$_sedr_root"/..?*; do
+        [ -e "$_sedr_f" ] || [ -L "$_sedr_f" ] || continue
+        _sedr_name=${_sedr_f##*/}
+        policy_load "$_sedr_f" || {
+            err "domain $_sedr_name: $POLICY_ERR"
+            return 1
+        }
+        printf 'name=%s root=%s owner=%s network=%s persistence=%s\n' \
+            "$_sedr_name" "$_sedr_f" "$POLICY_OWNER" "$POLICY_NETWORK" \
+            "$POLICY_PERSISTENCE" || return 1
+    done
+    return 0
+}
+
+snapshot_emit_leases() {
+    for _sel_f in "$RUN/leases"/* "$RUN/leases"/.[!.]* "$RUN/leases"/..?*; do
+        [ -e "$_sel_f" ] || [ -L "$_sel_f" ] || continue
+        _sel_base=${_sel_f##*/}
+        case "$_sel_base" in
+            *.gate) continue ;;
+        esac
+        lease_load "$_sel_base" || {
+            err "corrupt lease $_sel_base: $LEASE_ERR"
+            return 1
+        }
+        printf 'id=%s domain=%s state=%s network=%s persistence=%s owner=%s reusable=%s expires_at=%s\n' \
+            "$LEASE_ID" "$LEASE_DOMAIN" "$LEASE_STATE" "$LEASE_NETWORK" \
+            "$LEASE_PERSISTENCE" "$LEASE_OWNER" "$LEASE_REUSABLE" \
+            "$LEASE_EXPIRES_AT" || return 1
+    done
+    return 0
+}
+
+# snapshot_probe_landlock mirrors status_cmd's probe in the parent shell so
+# the degraded/available exit status is not lost in the staging subshell.
+# Sets _sn_ll_rc (0 available, 1 degraded/unavailable) and _sn_ll_lines
+# (LF-joined @status lines, no trailing newline).
+snapshot_probe_landlock() {
+    _sn_ll_rc=1
+    _sn_ll_lines=
+    if ! check_helper "$LIB/$EXEC_HELPER" exec 2>/dev/null; then
+        _sn_ll_lines='landlock=unavailable
+landlock_scopes=unavailable'
+        return 0
+    fi
+    _sl_out=$("$LIB/$EXEC_HELPER" --check 2>/dev/null)
+    _sl_rc=$?
+    _sl_abi=$(printf '%s\n' "$_sl_out" | sed -n 's/^landlock_abi=//p')
+    _sl_scopes=$(printf '%s\n' "$_sl_out" | sed -n 's/^landlock_scopes=//p')
+    if [ "$_sl_rc" -eq 0 ] && [ -n "$_sl_abi" ]; then
+        case "$_sl_abi" in
+            *[!0-9]*) ;;
+            *)
+                _sn_ll_lines=$(printf 'landlock_abi=%s\nlandlock_scopes=%s' \
+                    "$_sl_abi" "$_sl_scopes") || return 1
+                _sn_ll_rc=0
+                return 0 ;;
+        esac
+    fi
+    if [ -n "$_sl_scopes" ]; then
+        _sn_ll_lines=$(printf 'landlock=unavailable\nlandlock_scopes=%s' \
+            "$_sl_scopes") || return 1
+    else
+        _sn_ll_lines='landlock=unavailable
+landlock_scopes=unavailable'
+    fi
+    return 0
+}
+
+snapshot_emit() {
+    printf 'snapshot=1\n@status\n' || return 1
+    printf 'state_dir=%s\nrun_dir=%s\nworkspace=%s\nlib=%s\n' \
+        "$STATE" "$RUN" "$WSROOT" "$LIB" || return 1
+    printf 'domains=%s\nleases=%s\nledger_bytes=%s\nledger_events=%s\n' \
+        "$_sn_domains" "$_sn_leases" "$_sn_ledger_bytes" "$_sn_ledger_events" \
+        || return 1
+    printf '%s\n' "$_sn_ll_lines" || return 1
+    printf '@domains\n' || return 1
+    snapshot_emit_domain_root "$STATE/domains" || return 1
+    snapshot_emit_domain_root "$RUN/domains" || return 1
+    printf '@leases\n' || return 1
+    snapshot_emit_leases || return 1
+    printf '@ledger\n' || return 1
+    if [ -e "$STATE/ledger/events.log" ]; then
+        tail -n "$_sn_limit" -- "$STATE/ledger/events.log" || return 1
+    fi
+    return 0
+}
+
+snapshot_cmd() {
+    _sn_limit=50
+    if [ "$#" -eq 1 ]; then
+        _sn_limit=$1
+    elif [ "$#" -ne 0 ]; then
+        usage_fail "snapshot takes at most one line count"
+    fi
+    case "$_sn_limit" in
+        ''|*[!0-9]*) usage_fail "snapshot count must be a positive integer" ;;
+    esac
+    [ "$_sn_limit" -ge 1 ] && [ "$_sn_limit" -le 100000 ] \
+        || usage_fail "snapshot count must be 1..100000"
+
+    lock_acquire
+    _sn_tmp="$STATE/.snapshot.tmp.$$"
+    set -C
+    if ! { : > "$_sn_tmp"; }; then
+        set +C
+        lock_release
+        die "cannot create snapshot staging file"
+    fi
+    set +C
+    if ! chown 0:0 "$_sn_tmp" || ! chmod 600 "$_sn_tmp"; then
+        rm -f -- "$_sn_tmp"
+        lock_release
+        die "cannot secure snapshot staging file"
+    fi
+    if [ -L "$_sn_tmp" ] || [ ! -f "$_sn_tmp" ] \
+       || [ "$(stat -c '%u:%g:%a' "$_sn_tmp")" != "0:0:600" ]; then
+        rm -f -- "$_sn_tmp"
+        lock_release
+        die "snapshot staging file is not root-only"
+    fi
+    trap 'snapshot_cleanup' EXIT
+    trap 'snapshot_cleanup; exit 1' HUP INT TERM
+
+    lease_sweep_expired_unlocked || { lock_release; exit 1; }
+    _sn_domains=0
+    _sn_leases=0
+    _sn_ledger_bytes=0
+    _sn_ledger_events=0
+    snapshot_validate_domain_root "$STATE/domains" persistent "$RUN/domains" \
+        || { lock_release; exit 1; }
+    snapshot_validate_domain_root "$RUN/domains" ephemeral "$STATE/domains" \
+        || { lock_release; exit 1; }
+    snapshot_validate_leases || { lock_release; exit 1; }
+    snapshot_validate_ledger || { lock_release; exit 1; }
+    snapshot_probe_landlock || { lock_release; exit 1; }
+    if ! snapshot_emit > "$_sn_tmp"; then
+        err "cannot stage snapshot output"
+        lock_release
+        exit 1
+    fi
+    cat -- "$_sn_tmp" || {
+        err "cannot emit snapshot output"
+        lock_release
+        exit 1
+    }
+    _sn_status=$_sn_ll_rc
+    rm -f -- "$_sn_tmp" || true
+    trap - EXIT HUP INT TERM
+    lock_release
+    exit "$_sn_status"
+}
+
+# ------------------------------------------------------------------- dispatch
+
+main() {
+    case "${1:-}" in
+        help|--help|-h)
+            usage
+            return 0 ;;
+    esac
+    if [ "$#" -eq 0 ]; then
+        usage >&2
+        return 2
+    fi
+    [ "$(id -u)" = "0" ] || die "copper-veil must be run as root"
+    validate_paths
+    init_layout
+
+    _m_cmd=$1
+    shift
+    case "$_m_cmd" in
+        create)
+            domain_cmd_create "$@" ;;
+        list)
+            [ "$#" -eq 0 ] || usage_fail "list takes no arguments"
+            domain_cmd_list ;;
+        show)
+            domain_cmd_show "$@" ;;
+        policy)
+            domain_cmd_policy "$@" ;;
+        set-network)
+            domain_cmd_set_network "$@" ;;
+        destroy)
+            domain_cmd_destroy "$@" ;;
+        vanish)
+            domain_cmd_vanish "$@" ;;
+        handoff)
+            handoff_cmd "$@" ;;
+        lease)
+            _m_sub=${1:-}
+            [ -n "$_m_sub" ] || usage_fail "lease requires a subcommand"
+            shift
+            case "$_m_sub" in
+                grant) lease_cmd_grant "$@" ;;
+                run) lease_cmd_run "$@" ;;
+                list)
+                    [ "$#" -eq 0 ] || usage_fail "lease list takes no arguments"
+                    lease_cmd_list ;;
+                show) lease_cmd_show "$@" ;;
+                revoke) lease_cmd_revoke "$@" ;;
+                *) usage_fail "unknown lease subcommand: $_m_sub" ;;
+            esac ;;
+        ledger)
+            _m_sub=${1:-}
+            [ -n "$_m_sub" ] || usage_fail "ledger requires a subcommand"
+            shift
+            case "$_m_sub" in
+                show) ledger_cmd_show "$@" ;;
+                rotate) ledger_cmd_rotate "$@" ;;
+                clear) ledger_cmd_clear "$@" ;;
+                *) usage_fail "unknown ledger subcommand: $_m_sub" ;;
+            esac ;;
+        status)
+            status_cmd "$@" ;;
+        snapshot)
+            snapshot_cmd "$@" ;;
+        *)
+            usage_fail "unknown command: $_m_cmd" ;;
+    esac
+}
+
+main "$@"
+exit $?

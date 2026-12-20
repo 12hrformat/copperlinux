@@ -58,6 +58,7 @@ write_complete_config() {
     for s in $(symbols); do
         printf 'CONFIG_%s=y\n' "$s" >> "$out"
     done
+    printf 'CONFIG_LSM="landlock,yama"\n' >> "$out"
 }
 
 complete="$TMP/complete.config"
@@ -86,6 +87,34 @@ for s in $(symbols); do
 done
 echo "  (checked $n asserted symbols, one deletion each)"
 
+# ---- 2b. active LSM list must lead with landlock ---------------------------
+# Landlock compiled in is not enough: it must be in CONFIG_LSM or the Veil
+# helper's kernel confinement fails closed at runtime.
+check_lsm() {   # check_lsm <label> <want ok|bad> <lsm line ...>
+    local label=$1 want=$2; shift 2
+    local c="$TMP/lsm.config"
+    grep -v '^CONFIG_LSM=' "$complete" > "$c"
+    printf '%s\n' "$@" >> "$c"
+    if out=$(require_kernel_config "$c" 2>&1); then got=ok; else got=bad; fi
+    if [ "$got" = "$want" ]; then
+        ok "CONFIG_LSM $label"
+    else
+        bad "CONFIG_LSM $label" "wanted $want, got $got: $out"
+    fi
+}
+c="$TMP/lsm-missing.config"; grep -v '^CONFIG_LSM=' "$complete" > "$c"
+if out=$(require_kernel_config "$c" 2>&1); then
+    bad "CONFIG_LSM missing is rejected" "accepted a config with no CONFIG_LSM"
+elif printf '%s' "$out" | grep -q 'CONFIG_LSM'; then
+    ok "CONFIG_LSM missing is rejected, and named"
+else
+    bad "CONFIG_LSM missing is rejected, and named" "rejected without naming CONFIG_LSM: $out"
+fi
+check_lsm "not naming landlock is rejected" bad 'CONFIG_LSM="yama"'
+check_lsm "landlock second is rejected" bad 'CONFIG_LSM="yama,landlock"'
+check_lsm "landlock alone without yama is accepted" ok 'CONFIG_LSM="landlock"'
+check_lsm "landlock first with other LSMs is accepted" ok 'CONFIG_LSM="landlock,lockdown,yama"'
+
 # ---- 3. a file that is not a config at all is rejected, not crashed on ------
 : > "$TMP/empty.config"
 if out=$(require_kernel_config "$TMP/empty.config" 2>&1); then
@@ -106,7 +135,9 @@ for cls in DEVTMPFS OVERLAY_FS EXT4_FS \
            SWAP ZRAM ZSMALLOC \
            NET INET E1000 VIRTIO_NET \
            WLAN CFG80211 MAC80211 RFKILL \
-           SOUND SND SND_ENS1370 SND_ENS1371 SND_AC97_CODEC SND_USB_AUDIO ; do
+           SOUND SND SND_ENS1370 SND_ENS1371 SND_AC97_CODEC SND_USB_AUDIO \
+           NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS \
+           CGROUPS CGROUP_BPF BPF BPF_SYSCALL SECURITY SECURITY_LANDLOCK ; do
     if symbols | grep -qx "$cls"; then
         ok "asserts $cls"
     else
