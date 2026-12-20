@@ -172,6 +172,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     for (i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0)
+            break;
         if (strcmp(argv[i], "--pty") == 0 || strcmp(argv[i], "--pipe") == 0) {
             static const char msg[] =
                 "copper-veil-pty: --pty/--pipe must not be passed to the proxy\n";

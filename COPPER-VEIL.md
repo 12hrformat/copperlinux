@@ -19,7 +19,7 @@ administrative authentication through `pkexec` before the root CLI runs.
   unprivileged user never gets a privileged helper; a session runs only when
   root starts it.
 - **Reuse upstream mechanisms.** Isolation comes from systemd transient units
-  (`systemd-run --system --wait --collect`), cgroup/BPF address filtering,
+  (`systemd-run --system --wait`), cgroup/BPF address filtering,
   namespaces, resource limits, and Landlock. Copper Veil adds policy,
   lifecycle, and accounting around them rather than reimplementing them.
 - **Fail closed.** Malformed policies, leases, gates, or ledger files; missing
@@ -131,6 +131,7 @@ Defaults:
 | `/var/lib/copper/veil` (`$STATE`) | 0700 root | Persistent state |
 | `$STATE/domains` | 0700 root | One directory per persistent domain |
 | `$STATE/ledger` | 0700 root | Append-only ledger and rotations |
+| `$STATE/ledger/pending` | 0700 root | Pending journal entries (one 0600 file per in-flight handoff, destroy, or vanish) |
 | `/run/copper/veil` (`$RUN`) | 0700 root | Runtime state (tmpfs on a booted system) |
 | `$RUN/leases` | 0700 root | Lease records and gate files |
 | `$RUN/domains` | 0700 root | Ephemeral domain tmpfs mounts |
@@ -140,7 +141,11 @@ Defaults:
 A domain root (`$STATE/domains/<name>` for persistent, `$RUN/domains/<name>`
 for ephemeral) is 0711 `root:root`. Inside are `home`, `inbox`, `outbox`, and
 `tmp` directories owned by the domain user (`uid:gid`) mode 0700, plus a
-root-owned 0644 `.copper-lease` placeholder. `home` is pre-populated with XDG
+root-owned 0644 `.copper-lease` placeholder, the strict 0600 `policy` file, and
+an immutable identity file `.copper-id` (regular, non-symlink, `root:root`,
+mode 0600, exactly 37 bytes: a canonical lowercase UUID followed by LF).
+`domain_id_read` validates `.copper-id`; every `policy_load` requires it and
+exposes it as `POLICY_ID`. `home` is pre-populated with XDG
 directories (`.config`, `.cache`, `.local/share`, `.local/state`). Ephemeral
 domains are mounted as `tmpfs` with
 `mode=0711,size=256m,nr_inodes=16384,nosuid,nodev` and verified in
@@ -165,19 +170,34 @@ scope=strict
 ```
 
 - Domain names match `[a-z][a-z0-9-]{0,31}`.
-- `owner` is resolved with an exact single 7-field `/etc/passwd` lookup;
-  UID must be 1000..65534 and GID 1..65534. Non-root/system accounts are
-  ineligible.
+- `owner` matches `[A-Za-z0-9_.-]+` and is resolved with an exact single
+  7-field `/etc/passwd` lookup; UID must be 1000..65534 and GID 1..65534.
+  Non-root/system accounts are ineligible.
 - The policy file must be regular, `root:root`, mode 0600, non-symlink, NUL-free,
   and match the schema on every load.
+- Every `policy_load` also requires the domain's valid `.copper-id` identity
+  file; a missing, symlinked, non-root, wrongly-moded, uppercase, or
+  wrong-length UUID makes the domain fail closed (for example `domain <name>:
+  domain identity file is missing or invalid`). Creating a domain allocates a
+  fresh random UUID for `.copper-id`; the identity is stable for the lifetime
+  of the domain root and is never rewritten by policy changes. `create`, `list`,
+  and snapshot domain rows append `id=<uuid>` after the existing fields; `show`
+  appends `id=<uuid>` as its last line. `set-network`, `destroy`, `vanish`, and
+  `lease grant` accept optional `--id UUID`; `handoff` accepts optional
+  `--from-id UUID` and `--to-id UUID`. The flags are validated under the state
+  lock after domain lookup and before any effect or ledger row: an invalid UUID
+  is a usage error (rc 2), and a mismatch is a business failure (rc 1) with no
+  mutation, pending entry, helper call, or ledger row.
 
 ### 3.4 Privacy Lease schema and gate
 
-`lease grant DOMAIN --purpose TEXT --duration DUR [--reusable]`:
+`lease grant DOMAIN --purpose TEXT --duration DUR [--reusable] [--id UUID]`:
 
 - `--purpose` is 1..256 printable ASCII characters. It is stored in the lease
   file (0600 root) and is **never** written to the ledger.
 - `--duration` accepts `N`, `Ns`, `Nm`, or `Nh`; 1..86400 seconds.
+- Optional `--id UUID` must match the domain's `.copper-id` after lookup and
+  before any lease, gate, or ledger mutation (rc 2 invalid UUID, rc 1 mismatch).
 - A random UUID names `$RUN/leases/<uuid>` (0600 root, 15 lines) and
   `$RUN/leases/<uuid>.gate` (0644 root).
 
@@ -225,14 +245,41 @@ Lease lifecycle:
   the gate closes, the exit status is recorded; nonzero results log `failed`
   (or `timeout` when the session hit its runtime limit at/after expiry) with
   `rc=<n>`.
-- **revoke**: terminal states are idempotent. For `active`/`revoking` leases
-  it writes the gate `revoked` and `state=revoking`, stops `systemctl stop
-  copper-veil-<uuid>`, polls for inactivity (10 tries, 0.2 s), escalates to
-  `systemctl kill --signal=SIGKILL` and re-polls; if still active it logs
-  `failed` (`was=<state> still-active`) and exits 1. Otherwise it marks
-  `revoked` and logs `lease.revoke` with `was=<state>`. No state lock is held
-  across the unit stop/wait. If a revoked run exits 0, the CLI forces exit 1
-  so the ledger row (`revoked`, `rc=...`) and CLI exit status agree.
+- **revoke**: `revoked` is idempotent (prints `revoked id=<uuid> domain=<name>
+  state=revoked`). For `issued`/`used`/`expired` leases it writes the gate
+  `revoked`, marks `state=revoked`, and logs `lease.revoke` with
+  `was=<state>`. For `active`/`revoking` leases it fails closed until systemd
+  confirms the unit is no longer active:
+  1. Under the lock it writes the gate `revoked` (a failure warns and still
+     proceeds to stop), persists `state=revoking` while keeping `claimed_at`
+     and `unit`, and releases the lock for the stop/wait phase (no state lock
+     is held across `systemctl stop`, `kill`, or polling).
+  2. `unit_state_query` runs `systemctl show --property=LoadState
+     --property=ActiveState copper-veil-<uuid>` and accepts only rc 0 with
+     exactly two valid lines: `loaded` plus an active-ish state maps to
+     `active`; `loaded` plus `inactive`/`failed` maps to `inactive`;
+     `not-found` plus `inactive` maps to `missing`. Any error or malformed,
+     missing, duplicate, or unexpected line is `query-failed`.
+  3. If the unit is `active`, it runs `systemctl stop`; a nonzero stop is
+     `stop-failed`. It then polls `wait_unit_stopped` (10 tries, 0.2 s) for
+     `inactive`/`missing`; a query error is `query-failed`, and a still-active
+     unit gets one `systemctl kill --kill-who=all --signal=SIGKILL` (nonzero is
+     `kill-failed`) followed by another 10-try poll (`still-active` if it
+     remains active). An already `inactive`/`missing` unit skips stop/kill.
+  4. It re-acquires the lock, reloads the lease (success if another caller
+     already settled it to `revoked`; unexpected states fail), re-checks and
+     re-writes the gate in place (`gate-write-failed`), and re-queries the unit
+     (`inactive`/`missing` required, else `still-active` or `query-failed`).
+  5. On any failure detail (`stop-failed`, `kill-failed`, `query-failed`,
+     `still-active`, `gate-write-failed`) it keeps `state=revoking`, appends a
+     `failed` `lease.revoke` row with `was=<original state> <detail>`, prints
+     `lease <uuid> revocation is not confirmed: <detail>`, and exits 1. A
+     later `lease revoke` retries a `revoking` lease through the same checks.
+  6. Only after a successful gate re-check and confirmed unit termination does
+     it write `state=revoked` with `claimed_at=-` and `unit=-`, log `ok`
+     `lease.revoke` with `was=<original state>`, and print the revoked line.
+  If a revoked run exits 0, the CLI forces exit 1 so the ledger row
+  (`revoked`, `rc=...`) and CLI exit status agree.
 - **expiry sweep**: invoked by mutating commands and lease listing/showing;
   transitions due `issued` leases to `expired`, closes their gate, and logs
   `lease.expire`.
@@ -244,12 +291,15 @@ Lease lifecycle:
 
 ### 3.5 Session unit recipe
 
-For a claimed lease the CLI invokes `systemd-run --system --wait --collect
+For a claimed lease the CLI invokes `systemd-run --system --wait
 --quiet --expand-environment=no --unit=copper-veil-<uuid>` with:
 
 - **Streams**: `--pipe` for non-interactive runs; for TTY runs, the CLI runs
   `copper-veil-pty -- systemd-run ... --property=StandardInput=tty ...` with a
-  fresh PTY and `TTYPath=<slave>`.
+  fresh PTY and `TTYPath=<slave>`. `copper-veil-pty` rejects `--pty`/`--pipe`
+  in its own argument list before the standalone `--`, but stops scanning at
+  `--`, so command arguments after it (including literal `--pty`/`--pipe`) are
+  forwarded unchanged.
 - **Identity and working directory**: `Type=exec`, numeric `User=`/`Group=`,
   `WorkingDirectory=<ws>/home`, `RuntimeMaxSec=<remaining lease seconds>s`,
   `TimeoutStopSec=5s`, `SendSIGKILL=yes`, `KillMode=control-group`.
@@ -313,15 +363,20 @@ exists for the domain; otherwise it rewrites the policy atomically and logs
 
 ### 3.8 Handoff
 
-`copper-veil handoff --from SRC --to DST --name NAME --yes`
+`copper-veil handoff --from SRC --to DST --name NAME --yes [--from-id UUID] [--to-id UUID]`
 
 - Prints an explicit warning to stderr: raw bytes are copied, no
   sanitization, no metadata preservation, no archive extraction. `--yes` is
   required. `NAME` matches `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`; source and
   destination domains must differ.
-- Under the state lock it verifies both domains and policies, preflights the
-  ledger (creating it and rotating if already at/over 1 MiB), then calls the
-  helper with the two root paths and name.
+- Under the state lock it verifies both domains, policies, and optional
+  identity flags, preflights the ledger (creating it and rotating if already
+  at/over 1 MiB), records a `phase=intent` pending journal entry for
+  `handoff.copy` (destination root/network/persistence, `name`, `size=-`,
+  `sha256=-`, `detail=from=<src>`, destination `.copper-id`, target
+  `<dest_root>/inbox/<name>`, destination uid/gid, and current boot id only
+  for an ephemeral destination), and then calls the helper with the two root
+  paths and name. The intent is written before the helper can create anything.
 - Helper contract (`copper-veil-handoff <from_root> <to_root> <name>`):
   validates clean absolute non-symlink roots and distinctness, opens
   `outbox` and `inbox` with `O_NOFOLLOW|O_DIRECTORY`, opens the source via
@@ -337,11 +392,16 @@ exists for the domain; otherwise it rewrites the policy atomically and logs
   7 copy/hash/IO verification failure; 8 kernel feature unavailable
   (`openat2`/`renameat2`/`getrandom`); 9 destination setup/ownership failure.
   Success stdout is exactly `ok name=<name> size=<bytes> sha256=<hex>`.
-- CLI on helper failure logs `handoff.deny` with `reason=<rc>`, propagates the
-  helper's exit code, and treats malformed helper success output as exit 7
-  with `reason=bad-helper-output`. On success it validates output and logs
-  `handoff.copy` (domain=<dest>, network/persistence=<dest>, name, size,
-  sha256, detail `from=<src>`).
+- CLI on helper failure logs `handoff.deny` with `reason=<rc>`, removes the
+  pending intent, propagates the helper's exit code, and treats malformed
+  helper success output as exit 7 with `reason=bad-helper-output` (removing the
+  pending intent only when the target does not exist, since a target that
+  appeared is left for `ledger reconcile`). On valid helper success it rewrites
+  the pending entry to `phase=published` with the verified `size`/`sha256`
+  before appending `handoff.copy` (domain=<dest>, network/persistence=<dest>,
+  name, size, sha256, detail `from=<src>`). A ledger append failure leaves the
+  published pending entry for `ledger reconcile`; the pending entry is removed
+  only after the ledger row is appended successfully.
 
 ### 3.9 Privacy Ledger
 
@@ -370,25 +430,121 @@ epoch  event  domain  lease  network  persistence  name  size  sha256  result  d
   during preflight/rotation fails closed before the event or action.
 - `ledger rotate` on an empty ledger prints `ledger is empty; nothing rotated`
   and creates no archive; otherwise it rotates and prints `ledger rotated`.
-- `ledger clear --yes` validates the active log and all `.1`..`.5` paths
-  **before** removing any (two-pass), then removes all and recreates an empty
-  0600 active log, printing `ledger cleared` and writing no event.
+- `ledger clear --yes` validates every ledger path, the row schema of the
+  active log and all `.1`..`.5` archives, and every pending journal entry
+  **before** removing anything; it then removes the active/archived ledger
+  files and pending entries, recreates an empty 0600 active log, prints
+  `ledger cleared`, and writes no event. A corrupt or symlinked archive or
+  pending entry fails closed without removing anything.
+- `ledger reconcile` verifies pending journal entries and backfills missing
+  audit rows (section 3.10).
 - `ledger show [N]` prints the last `N` rows (default 50, range 1..100000).
 - A symlinked, non-root, non-0600, or otherwise invalid active/archive ledger
   path makes operations fail closed; `ledger_file_check` is also called
   during layout init and every ledger append/rotation/preflight.
 
-### 3.10 Snapshot diagnostics
+### 3.10 Pending journal and reconciliation
+
+Before an irreversible filesystem effect, the CLI records an intent in the
+pending journal; after a verified effect and before the ledger append, it
+records publication (handoff) so a crash or ledger write failure cannot lose
+the audit row. `$STATE/ledger/pending` is a non-symlink `root:root` 0700
+directory. Entries are non-symlink `root:root` 0600 files named by a canonical
+lowercase UUID, max 4096 bytes, NUL/CR-free, LF-terminated, with exactly 19
+lines in this fixed order:
+
+```
+version=1
+id=<uuid matching filename>
+phase=intent|published
+event=handoff.copy|domain.destroy|domain.vanish
+domain=<destination or removed domain>
+network=none|local|internet
+persistence=persistent|ephemeral
+name=<handoff name or ->
+size=<bytes or ->
+sha256=<hex or ->
+result=ok
+detail=<from=SRC | removed | unmounted-and-removed>
+domain_id=<canonical UUID>
+root=<clean absolute path>
+workspace=<clean absolute path or ->
+target=<clean absolute path or ->
+uid=<1000..65534 or ->
+gid=<1..65534 or ->
+boot_id=<canonical UUID for ephemeral ops, - for persistent>
+```
+
+Validation is strict: `handoff.copy` accepts `intent` (with `size`/`sha256`
+both `-`) or `published` (decimal size <= 12 digits, 64 lowercase hex sha256),
+requires a valid handoff name, `workspace=-`, `target=<root>/inbox/<name>`,
+uid/gid in range, and `detail=from=<valid domain>`; `domain.destroy` accepts
+only `intent` with file/owner/target fields `-` and `detail=removed`;
+`domain.vanish` accepts only `intent`, requires `persistence=ephemeral`, the
+same `-` fields, and `detail=unmounted-and-removed`. Ephemeral entries require
+a valid `boot_id`; persistent entries require `boot_id=-`. `ledger reconcile`,
+`ledger clear`, `snapshot`, and pending writes/removals fail closed on any
+unexpected entry or invalid pending file.
+
+Operations that create pending entries:
+
+- **handoff**: `phase=intent` before the helper; `phase=published` with the
+  verified size/sha256 after helper success but before the ledger append;
+  removed after the ledger append succeeds (see 3.8).
+- **destroy/vanish**: `phase=intent` after all preflight/guard/tmpfs checks and
+  before any unmount or removal, with `root` set to the original domain root,
+  `workspace` to its workspace, and `detail=removed` or
+  `unmounted-and-removed`; removed only after the ledger append succeeds.
+
+`copper-veil ledger reconcile` takes no arguments. Under the state lock it
+first validates every active/rotated ledger file (paths and row schema) and
+every pending entry; corrupt input fails closed with rc 1 and no side effects.
+It then classifies each pending entry:
+
+- **committed**: the effect is verified. For `handoff.copy` `published`, the
+  destination root `.copper-id` must equal the stored `domain_id`, the inbox
+  must be a real non-symlink directory owned by the stored uid:gid, and the
+  target must be a regular non-symlink file owned by uid:gid with exact size
+  and sha256 match. For `domain.destroy`/`domain.vanish`, the original root
+  must be absent (with workspace absent) or replaced by a directory with a
+  different valid `.copper-id` (also with workspace absent).
+- **uncommitted**: the effect is definitively not applied. Handoff `intent`
+  with the destination root `.copper-id` matching the stored id and target
+  absent; destroy/vanish where the original root still exists with the stored
+  `.copper-id`. The pending entry is removed without adding a ledger row.
+- **unverifiable**: anything else (ephemeral entry from another boot, missing
+  or mismatched destination identity, handoff intent whose target exists,
+  published handoff with missing/mismatched inbox or target metadata/hash,
+  destroy/vanish with workspace remaining or unrecognized root). The pending
+  entry is kept for a later retry.
+
+For each committed entry, `ledger_has_row_unlocked` checks the active log and
+`.1`..`.5` archives for a row whose fields 2..11 exactly equal the expected
+event/domain/lease `-`/network/persistence/name/size/sha256/`ok`/detail tuple.
+An existing row counts as `duplicate`; otherwise the row is appended and
+counts as `appended`. The pending entry is removed after the duplicate check
+or successful append. Output is exactly:
+
+```
+reconcile pending=N committed=N uncommitted=N unverifiable=N appended=N duplicate=N
+```
+
+where `committed = appended + duplicate`, `pending = committed + uncommitted +
+unverifiable`, and `rc` is 0 on completion or 1 on corrupt input or
+append/removal failure.
+
+### 3.11 Snapshot diagnostics
 
 `copper-veil snapshot [N]` is a root-only, read-only view used by the GUI and
 available from a root terminal. `N` is 1..100000 (default 50); an invalid count
 exits 2 with empty stdout.
 
 Under the state lock it sweeps expired leases, validates every persistent and
-ephemeral domain root and policy against the other domain root set, validates
-every lease record and gate, validates the active ledger and any existing
-rotation archives with the same schema checks as mutating commands, then probes
-the exec helper for Landlock ABI/scopes in the parent shell (no session is
+ephemeral domain root, policy, and `.copper-id` identity against the other
+domain root set, validates every lease record and gate, validates the active
+ledger and any existing rotation archives with the same row schema checks as
+mutating commands, validates every pending journal entry, then runs the shared
+`landlock_probe` for the exec helper in the parent shell (no session is
 started). Output is written to a root-owned 0600 staging file
 `$STATE/.snapshot.tmp.$$` created with noclobber and verified, and copied to
 stdout only after every check and the emit succeed. Any validation or I/O
@@ -408,25 +564,33 @@ domains=<count>
 leases=<count>
 ledger_bytes=<bytes>
 ledger_events=<count>
+ledger_pending=<count>
 landlock_abi=<abi>          # when Landlock is available
-landlock_scopes=<scopes>
+landlock_scopes=abstract-unix-socket,signal
 @domains
-name=<n> root=<abs> owner=<u> network=<net> persistence=<p>
+name=<n> root=<abs> owner=<u> network=<net> persistence=<p> id=<uuid>
 @leases
 id=<uuid> domain=<d> state=<s> network=<net> persistence=<p> owner=<u> reusable=<yes|no> expires_at=<epoch>
 @ledger
 <the last N 11-field TSV ledger rows; absent if there is no active ledger>
 ```
 
-When the exec helper is missing or unusable, `@status` instead carries
-`landlock=unavailable` and `landlock_scopes=unavailable` (or the scopes the
-helper reported). Exit status is `0` when Landlock is available, `1` for a
-complete snapshot with degraded Landlock, `1` with empty stdout when state
-validation or output staging fails, and `2` for usage errors. The GUI's backend
-rejects any snapshot whose counts, ledger rows, duplicate names/IDs, key order,
-or Landlock section disagree with this schema.
+`landlock_probe` (shared by `status` and `snapshot`) accepts only helper rc 0
+with exactly two lines: `landlock_scopes=abstract-unix-socket,signal` followed
+by `landlock_abi=<abi>`, where `<abi>` is all digits, has no leading zero, is
+at most 12 digits, and is >= 6. Only that exact response is available
+(`LANDLOCK_OK=0`; snapshot/status exit 0). Any other result (missing/invalid
+helper, nonzero rc, crash, extra/missing/malformed lines, ABI < 6) is degraded
+(`LANDLOCK_OK=1`): `@status` carries `landlock=unavailable` and no
+`landlock_abi=` line; `landlock_scopes=` echoes the helper's reported scopes
+only when it forms a single line matching `[A-Za-z0-9._,-]` of at most 256
+characters, otherwise `unavailable`. A complete degraded snapshot prints with
+exit 1. Exit status is otherwise `1` with empty stdout when state validation
+or output staging fails, and `2` for usage errors. The GUI's backend rejects
+any snapshot whose counts, ledger rows, duplicate names/IDs, key order, or
+Landlock section disagree with this schema.
 
-### 3.11 Desktop GUI
+### 3.12 Desktop GUI
 
 | Component | Behaviour |
 |---|---|
@@ -440,7 +604,12 @@ or Landlock section disagree with this schema.
 when `backend` and Gtk 3 import, `DISPLAY` or `WAYLAND_DISPLAY` is set,
 `/usr/bin/pkexec` is executable, and `/usr/bin/copper-veil` is executable. The
 display check only tests environment presence; a real display connection and a
-working polkit authentication agent are still required at run time.
+working polkit authentication agent are still required at run time. Because
+`pkexec` is the GUI's fixed privilege bridge, `iso/build.sh` treats
+`/usr/bin/pkexec` as a required setuid binary: it pins `root:root` mode 4755
+in both the package stage and the final ISO staging, the rootfs-privilege gate
+requires it to be present and 4755, and the build extracts it back off the
+built ISO to verify mode and ownership rather than trusting the staging tree.
 
 `backend.py` invokes only `/usr/bin/pkexec /usr/bin/copper-veil <validated
 args...>`. It copies only session/display variables needed by the polkit agent
@@ -464,39 +633,55 @@ line, or file content is logged or printed by the GUI.
 - Domains: `create_domain` (`create ... --user ... --network ...
   --persistence ...`), `list_domains`, `show_domain`, `set_network`,
   `destroy_domain` (after typed confirmation), `vanish_domain` (ephemeral
-  only, after typed confirmation).
+  only, after typed confirmation). Domain rows and `show_domain` include the
+  `.copper-id` UUID; mutations accept the selected domain's id and pass
+  `--id`, `--from-id`, or `--to-id` to the CLI so a stale selection cannot
+  target a different domain. The backend owner validator matches the CLI
+  account schema `[A-Za-z0-9_.-]{1,32}`.
 - Privacy Leases: `grant_lease` (purpose 1..256 printable ASCII, duration
-  validated as seconds/`s`/`m`/`h` within 1..86400, optional `--reusable`),
-  `list_leases`, `show_lease`, `revoke_lease`. `lease_run_hint(uuid)` returns
-  the root-terminal hint string only; the GUI has no `lease run` operation and
-  no command entry.
+  validated as seconds/`s`/`m`/`h` within 1..86400, optional `--reusable`,
+  optional domain id passed as `--id`), `list_leases`, `show_lease`,
+  `revoke_lease`. `lease_run_hint(uuid)` returns the root-terminal hint string
+  only; the GUI has no `lease run` operation and no command entry.
 - Handoff: `handoff` validates domains and name, refuses equal
-  source/destination, and runs `handoff --from ... --to ... --name ... --yes`
-  only after the user ticks the explicit raw-copy acknowledgement.
+  source/destination, passes the selected source/destination ids as
+  `--from-id`/`--to-id`, and runs `handoff --from ... --to ... --name ...
+  --yes` only after the user ticks the explicit raw-copy acknowledgement.
 - Ledger: `show_ledger`, `rotate_ledger`, `clear_ledger` (typed `CLEAR`
-  confirmation), and `snapshot` for the Overview/tables.
+  confirmation), `reconcile_ledger` (`ledger reconcile`, validating the
+  returned counts and `committed == appended + duplicate`, `pending ==
+  committed + uncommitted + unverifiable`), and `snapshot` for the
+  Overview/tables.
 
 **View behaviour.** The window has six tabs: Overview, Domains, Leases,
 Handoff, Ledger, and Diagnostics / Help. All action buttons start disabled
 until a `snapshot` succeeds. Backend calls run in worker threads and return
 through `GLib.idle_add`; a generation counter and busy flag ignore stale
 results and prevent concurrent actions. On refresh success the Overview and
-tables show the validated status, domains, leases, and ledger, with an ACTIVE
+tables show the validated status (including `ledger_pending` as "Pending
+journal"), domains (with an `Id` column), leases, and ledger, with an ACTIVE
 banner when Landlock is available or a DEGRADED banner naming the unavailable
 scopes when it is not. On any refresh error the GUI clears all state/tables,
 shows UNAVAILABLE with the error summary, and disables action buttons. After
-every successful action the GUI reloads state from a fresh snapshot. The view
-has exactly eight `Gtk.Entry` widgets (domain name, owner, typed domain
-confirmation, lease purpose, lease duration, handoff file name, typed `CLEAR`
-confirmation, and the read-only lease run hint); all other output is
-non-editable labels or text views. The lease run hint is populated only when
-the selected lease state is `issued`; settled/claimed leases show no hint. The
-Ledger tab requests 1..100000 rows (default 200). The Diagnostics / Help tab
-documents the pkexec model, the Niri and Hyprland shortcuts, root-terminal
-commands, `copper-veil-ui --check`, and enforcement limits; it has no command
-entry and no shell/terminal launcher.
+every successful mutating action the GUI reloads state from a fresh snapshot;
+the Show domain / Show lease detail actions do not trigger a refresh and only
+update their detail pane. Domain mutations, lease grants, and handoffs pass
+the selected row's captured id (captured before starting the worker thread) to
+the backend. The Ledger tab has a "Reconcile pending" button that runs
+`ledger reconcile` and displays the validated counts; its clear/rotate/
+reconcile buttons are enabled only while a validated snapshot is loaded, and
+clear still requires the typed `CLEAR` confirmation. The view has exactly
+eight `Gtk.Entry` widgets (domain name, owner, typed domain confirmation,
+lease purpose, lease duration, handoff file name, typed `CLEAR` confirmation,
+and the read-only lease run hint); all other output is non-editable labels or
+text views. The lease run hint is populated only when the selected lease state
+is `issued`; settled/claimed leases show no hint. The Ledger tab requests
+1..100000 rows (default 200). The Diagnostics / Help tab documents the pkexec
+model, the Niri and Hyprland shortcuts, root-terminal commands,
+`copper-veil-ui --check`, and enforcement limits; it has no command entry and
+no shell/terminal launcher.
 
-### 3.12 Native desktop integration
+### 3.13 Native desktop integration
 
 - **Application menu:** `copper-veil.desktop` starts the GUI directly with
   `Terminal=false` and no field codes.
@@ -526,22 +711,32 @@ entry and no shell/terminal launcher.
   is unset so the Hyprland session still starts without the hotkey. The user's
   `hyprland.lua` is never modified.
 
-### 3.13 Domain removal and atomicity
+### 3.14 Domain removal and atomicity
 
-- `destroy NAME --yes` works for both persistence modes. It refuses while
-  live leases exist; validates the workspace with `workspace_removal_check`
-  before any mutation; refuses a mounted non-ephemeral root; unmounts and
-  verifies an ephemeral tmpfs root before removing it; removes the root and
-  workspace with `remove_tree`; logs `domain.destroy`
-  (`unmounted-and-removed` for ephemeral, `removed` for persistent).
-- `vanish NAME --yes` applies only to ephemeral domains. It verifies the root
-  is a tmpfs mount, refuses live leases, preflights the workspace, unmounts
-  and verifies unmount, removes root and workspace, and logs `domain.vanish`.
+- `destroy NAME --yes [--id UUID]` works for both persistence modes. It
+  refuses while live leases exist; validates the optional identity flag after
+  lookup before any effects; validates the workspace with
+  `workspace_removal_check` before any mutation; refuses a mounted
+  non-ephemeral root; after the guards and tmpfs check it records a
+  `domain.destroy` `phase=intent` pending entry before unmounting/removing;
+  unmounts and verifies an ephemeral tmpfs root before removing it; removes
+  the root and workspace with `remove_tree`; appends `domain.destroy`
+  (`unmounted-and-removed` for ephemeral, `removed` for persistent) and
+  removes the pending entry only after the ledger append succeeds. A failed
+  append leaves the pending intent for reconciliation.
+- `vanish NAME --yes [--id UUID]` applies only to ephemeral domains. It
+  verifies the optional identity and that the root is a tmpfs mount, refuses
+  live leases, preflights the workspace, records a `domain.vanish`
+  `phase=intent` pending entry after the checks and before unmounting, unmounts
+  and verifies unmount, removes root and workspace, appends `domain.vanish`,
+  and removes the pending entry only after the ledger append succeeds.
 - `workspace_removal_check` verifies the workspace path is not a symlink, is
   a root-owned directory, and has no mount at/beneath it. `path_mount_refusal`
   fails closed if `/proc/self/mountinfo` is unreadable. Any nested mount under
   a domain root blocks `remove_tree`, so the root is preserved and the
-  operation fails without logging.
+  operation fails without logging. `set-network NAME NETWORK [--id UUID]` also
+  verifies the optional identity under the lock before rewriting the policy or
+  appending `policy.modify`.
 
 ## 4. CLI reference and exit codes
 
@@ -553,32 +748,42 @@ create NAME --user USER --network none|local|internet --persistence persistent|e
 list
 show NAME
 policy NAME
-set-network NAME none|local|internet
-destroy NAME --yes
-vanish NAME --yes
-lease grant DOMAIN --purpose TEXT --duration DUR [--reusable]
+set-network NAME none|local|internet [--id UUID]
+destroy NAME --yes [--id UUID]
+vanish NAME --yes [--id UUID]
+lease grant DOMAIN --purpose TEXT --duration DUR [--reusable] [--id UUID]
 lease run UUID -- COMMAND [ARGS...]
 lease list
 lease show UUID
 lease revoke UUID
-handoff --from DOMAIN --to DOMAIN --name FILE --yes
+handoff --from DOMAIN --to DOMAIN --name FILE --yes [--from-id UUID] [--to-id UUID]
 ledger show [N]
 ledger rotate
 ledger clear --yes
+ledger reconcile
 status
 snapshot [N]
 help | --help | -h
 ```
 
+Domain IDs are the immutable UUIDs from `.copper-id`. The optional identity
+flags are validated under the lock after domain lookup and before any effect:
+a malformed/missing value or duplicate flag is a usage error (rc 2), and a
+value that does not match the domain's `.copper-id` fails with rc 1 and no
+mutation, pending entry, helper call, or ledger row.
+
 Exit codes: `0` success, `1` business/security failure (fail closed), `2`
 usage/validation error, helper-specific codes from `handoff` (3..9), and the
 session's exit status from `lease run` (with forced `1` for revoked leases
 whose session returned 0; contract failures such as helper missing are 1).
+`ledger reconcile` exits 0 after processing (printing the exact counts line in
+section 3.10) and 1 on corrupt input or append/removal failure.
 `status` is a root-only read-only summary: it runs the expiry sweep, prints
 the configured paths, domain/lease counts, active ledger bytes/rows, and the
-exec helper's Landlock ABI/scopes; it exits 1 if the helper is unavailable or
-the probe fails so enforcement state is never reported as healthy by default.
-`snapshot [N]` prints the validated snapshot document in section 3.10 and
+shared `landlock_probe` result (section 3.11); it exits 1 when the probe is
+degraded/unavailable so enforcement state is never reported as healthy by
+default.
+`snapshot [N]` prints the validated snapshot document in section 3.11 and
 exits 0 when Landlock is available, 1 for a complete degraded snapshot or
 validation/emission failure, and 2 for usage errors.
 
@@ -634,12 +839,23 @@ CLI is reported and the root CLI remains available in a terminal.
   before Landlock restriction, so a stale/revoked/expired/wrong lease cannot
   exec the command; expiry is enforced both by lease bookkeeping and by the
   helper's clock check.
-- Revoking a running lease closes the gate, stops the unit, escalates to
-  SIGKILL, and records the outcome; a stopped unit cannot keep running.
+- Revoking a running lease closes the gate, stops the unit, escalates to one
+  SIGKILL if needed, re-checks the gate and unit state under the lock, and
+  records the outcome; the lease stays recoverable `revoking` until systemd
+  confirms termination, so an unconfirmed stop cannot be reported as revoked.
+- Domain roots carry an immutable root-only `.copper-id`; identity flags on
+  mutations and handoffs are checked under the state lock before any effect,
+  so a GUI or caller acting on a stale domain rows fails instead of touching a
+  different domain with the same name.
 - Handoff never follows symlinks, never overwrites, enforces a 256 MiB bound,
-  verifies size/hash, and cleans temp files on failure.
+  verifies size/hash, and cleans temp files on failure. Handoff and domain
+  removal record pending journal intent before the filesystem effect and keep
+  enough metadata to verify committed effects and backfill missing ledger rows
+  through `ledger reconcile`.
 - All state mutations are serialized by the state lock; ledger rotation/clear
-  validate every affected path before deleting anything.
+  validate every affected path, ledger row schema, and pending entry before
+  deleting anything; every append is checked by byte delta/last row and rolled
+  back if the write is partial.
 - `snapshot` validates all Veil state and probes Landlock under the same lock
   and stages output in a root-only 0600 temporary file, so the GUI never
   displays a partial or torn mixture of domain/lease/ledger data and an I/O or
@@ -650,6 +866,8 @@ CLI is reported and the root CLI remains available in a terminal.
   `/usr/bin/pkexec /usr/bin/copper-veil ...`, with a sanitized environment, a
   120-second timeout, a 32 MiB output cap, process-group termination on
   overflow/timeout, strict UTF-8/schema parsing, and typed error summaries.
+  Domain mutations, lease grants, and handoffs include the selected domain id
+  flags captured when the action is invoked.
 - The GUI requires explicit user intent for destructive operations: typed
   domain name for destroy, ephemeral-only vanish with typed name, raw-copy
   checkbox for handoff, typed `CLEAR` for ledger clear, and revoke only for a
@@ -692,8 +910,11 @@ providing more than this:
 - **Revocation is not retroactive.** Revoking or expiring a lease stops
   future execution and running units, but cannot undo data a compromised
   session already read, wrote, exfiltrated, or staged before revocation.
-  Revocation relies on systemd being able to stop/kill the unit; if the unit
-  remains active after stop and SIGKILL, the CLI reports failure.
+  Revocation relies on systemd being able to stop/kill the unit and answer
+  state queries; if termination cannot be confirmed, the CLI exits 1, records
+  a `failed` row with the failure detail, keeps the gate revoked, and leaves
+  the lease in `revoking` so a later retry can finish. A failed stop is never
+  reported as `revoked`.
 - **Ephemeral is not secure erasure or encryption.** Ephemeral domains use a
   RAM-backed tmpfs `/run` and are removed on `vanish`/`destroy`/reboot, but
   swap, zram, hibernation/suspend images, and residual memory may retain
@@ -715,7 +936,17 @@ providing more than this:
 - **Ledger is local and root-readable only.** Tamper resistance is limited
   to permissions, ownership, symlink checks, and fail-closed validation;
   it is not an append-only external/WORM log. It records events and metadata
-  only (no purpose, command arguments, or contents).
+  only (no purpose, command arguments, or contents). The pending journal
+  covers handoff and domain removal intents/publications so `ledger reconcile`
+  can verify effects and backfill missing rows, but it is not a general
+  write-ahead log for every command; a committed operation whose pending entry
+  was never written (or was removed) cannot be reconstructed. Appends verify
+  the byte delta and last row and attempt to truncate back on a partial write,
+  with no fsync/external durability guarantee.
+- **Domain identity is an integrity marker, not authentication.** `.copper-id`
+  detects domain replacement and lets callers fail on stale selections, but it
+  is an ordinary root-owned file: root can alter state, and it is not a
+  cryptographic secret or signature.
 - **Desktop GUI is a convenience front end, not a new enforcement boundary.**
   It runs as the logged-in user with the same trust as any other user
   application. It depends on GTK 3, PyGObject, pkexec, polkit, a working
@@ -760,20 +991,34 @@ On this workspace the gates were run as root under WSL Ubuntu 24.04 (systemd
 `python3-gi` and `gir1.2-gtk-3.0` were installed locally to exercise the GTK
 smoke section under `broadwayd`):
 
-- `tests/veil-gate.sh`: `veil gate: 609 passed, 0 failed, 0 skipped`
-- `tests/veil-ui-gate.sh`: `passed 157`, `skipped 0`, `failed 0` (37 static
-  checks, 93 Python unit checks, 16 root integration steps, 11 GTK 3 smoke
+- `tests/veil-gate.sh`: `692 passed, 1 failed, 0 skipped`. The single failure
+  is the pre-existing interactive PTY session test (`lease run` under
+  `script`): this WSL systemd reports the transient unit as `status=208/STDIN`
+  and the CLI records `failed rc=1` instead of the expected rc 4. The failure
+  remains visible and is not counted as passing or skipped; all other 692
+  checks pass, including the new identity, pending/reconcile, revocation,
+  `landlock_probe`, and PTY helper sections.
+- `tests/veil-ui-gate.sh`: `passed 162`, `skipped 0`, `failed 0` (37 static
+  checks, 96 Python unit checks, 16 root integration steps, 13 GTK 3 smoke
   checks)
+- `tests/rootfs-privilege-gate.sh`: all passed (24 checks; now requires
+  `/usr/bin/pkexec` present, root-owned, and mode 4755)
+- `tests/polkit-gate.sh`: all passed (16 checks; includes pkexec setuid pins
+  and ISO readback)
 - `tests/workflow-gate.sh`: all passed (27 checks)
+- `tests/config-gate.sh`: all passed (188 `ok` checks)
 - `tests/starthyprland-gate.sh`: all passed (68 `ok` checks, including the 27
   Copper Veil wrapper, override, warning and temp-file cases)
 - `tests/startniri-gate.sh`: all passed (110 `ok` checks, including case 25b
   asserting the shipped Niri Copper Veil bind)
-- `tests/branch-gate.sh` (full workspace run as root, all gates): `passed 37`,
-  `skipped 1`, `failed 0`; both `veil-gate.sh` (609 checks) and
-  `veil-ui-gate.sh` (157 checks) reported PASS. The single skip was
-  `plymouth-gate.sh` (21 checks ran; 2 skipped because `plymouthd`/`strings`
-  are absent on this host), and skips are not counted as passing.
+- `tests/branch-gate.sh` (full workspace run as root): not completed locally on
+  this change. The full-suite run previously recorded in this document predates
+  these edits; on this workspace the script exceeded 15 minutes inside the
+  pre-existing `persist-sabotage.sh` check (before either Veil gate ran), so no
+  updated full-suite summary is claimed here. Every gate listed above was
+  exercised individually; the only failing check is the pre-existing WSL PTY
+  environment failure in `veil-gate.sh`, and CI runs the full suite on Ubuntu
+  24.04.
 
 GitHub Actions CI (`.github/workflows/build-iso.yml`) on commit `bbdb25b`
 (run `50602110775`) completed the full `build` job: it compiled the kernel with
@@ -785,7 +1030,7 @@ was first reproduced locally under WSL QEMU/KVM against the failed ISO: with
 cgroup device policy enforced, the probe's `ExecStartPost` shell could not
 open `/dev/ttyS0`; granting `DeviceAllow=/dev/ttyS0 rw` in the test drop-in
 fixed the probe. The CI `checks` job runs the full gate suite on Ubuntu 24.04,
-where the 11 GTK smoke checks are explicit skips because the runner lacks
+where the 13 GTK smoke checks are explicit skips because the runner lacks
 GTK 3 Python bindings and a display.
 
 Coverage of `tests/veil-gate.sh`:
@@ -806,7 +1051,40 @@ Coverage of `tests/veil-gate.sh`:
   contract tests (including symlink/FIFO/oversize/collision/temp cleanup and
   seccomp fault injection for `openat2`, `renameat2`, `getrandom`, `fsync`,
   `fchown`), mount-refusal preflights for destroy/vanish, and snapshot
-  validation/corruption/emission tests.
+  validation/corruption/emission tests. New sections cover:
+  - **domain identity:** `.copper-id` root:root 0600 37-byte canonical
+    lowercase UUID + LF checks; 18 usage-error tests for missing, duplicate,
+    and invalid `--id`/`--from-id`/`--to-id` values; matching-ID flows for
+    set-network, lease grant/revoke, handoff, destroy, and vanish with ledger
+    rows; mismatch tests proving rc 1, empty stdout, exact stderr, unchanged
+    state tree, no pending entry, and no helper call; fail-closed list/snapshot
+    checks for missing, 0644, symlinked, uppercase, no-LF, and non-root
+    `.copper-id` files plus invalid `owner=bad;owner`.
+  - **pending journal and reconcile:** a 14-entry fixture mixing committed,
+    uncommitted (target absent / original root present), and unverifiable
+    (missing target, mismatched identity, workspace remains, another boot)
+    entries, exact reconcile counts on first and second runs, duplicate
+    detection against the active log and `.1` archive, exact appended rows,
+    preservation of archive `.1`, idempotent second reconcile, `ledger clear`
+    removing archives/pending, snapshot `ledger_pending=14`, and five corrupt
+    input cases (0644 mode, 20th line, symlinked entry, non-UUID filename,
+    invalid row in archive `.1`) failing reconcile/clear/snapshot with no side
+    effects.
+  - **revocation state machine:** a PATH-prefixed root-owned fake `systemctl`
+    driving exact call counts and state transitions for query failure, stop
+    failure, kill failure, and still-active after 10 active polls, plus three
+    `revoking` retry paths (already inactive, stop to inactive, kill to
+    inactive); each asserts stdout/stderr, gate, lease state/claim/unit, and
+    exact failed/ok ledger rows.
+  - **`landlock_probe`:** 12 checks for helper availability, exact two-line
+    reply, ABI boundary/canonical digits, malformed/extra/nonzero responses,
+    crash, safe/unsafe reported scope sanitization, and snapshot degraded
+    `landlock=unavailable` output with exit 1.
+  - **PTY helper:** a root-owned fake `systemd-run` logging its argv verifies
+    the four fixed `StandardInput/Output/Error=tty` and `TTYPath=/dev/pts/<n>`
+    properties, preservation of flags and command arguments after `--`
+    (including literal `--pty`/`--pipe`), and rc 2 rejection of `--pty`/`--pipe`
+    before `--` with no helper invocation.
 
 Coverage of `tests/veil-ui-gate.sh`:
 
@@ -826,15 +1104,18 @@ Coverage of `tests/veil-ui-gate.sh`:
   made non-editable, read-only hint only for `issued`, typed confirmations,
   help text documenting the shortcuts/commands/no command entry, and headless
   `main.py --check`/`--help`/bad-usage/refusal-to-open behavior.
-- **Python unit checks (93 checks, headless):** validator acceptance and
+- **Python unit checks (96 checks, headless):** validator acceptance and
   rejection for domains/owners/networks/persistence/purpose/duration/UUID/
   handoff names/counts/booleans and `/etc/passwd` eligibility (with a temp
-  fixture), sanitized environment whitelist, bounded runner process-group
-  timeout/output-limit/invalid-UTF-8/NUL/spawn-failure handling, fixed
-  pkexec/CLI argv construction, strict parsers for lease rows/show, ledger
-  rows/text and snapshot (ordering, duplicates, counts, Landlock sections,
-  rc0/rc1 semantics), all backend operation output/argv validation and error
-  mapping, `lease_run_hint`, and `main.py` probe/argument handling.
+  fixture), owner-regex parity with the CLI policy/account grammar, sanitized
+  environment whitelist, bounded runner process-group timeout/output-limit/
+  invalid-UTF-8/NUL/spawn-failure handling, fixed pkexec/CLI argv construction
+  (including validated domain identity flags on mutations, grants, and
+  handoffs), strict parsers for lease rows/show, ledger rows/text, pending
+  journal/snapshot parsing (ordering, duplicates, counts, `ledger_pending`,
+  `id=` rows, reconcile count consistency, Landlock sections, rc0/rc1
+  semantics), all backend operation output/argv validation and error mapping,
+  `reconcile_ledger`, `lease_run_hint`, and `main.py` probe/argument handling.
 - **Root integration steps (16 steps):** compiles the three C helpers clean,
   creates a temporary state/run/workspace/lib fixture and a non-setuid fake
   `elevate` wrapper that logs its argv and execs the real root CLI with test
@@ -852,17 +1133,20 @@ Coverage of `tests/veil-ui-gate.sh`:
   `copper-veil` argv (no `sudo`, `lease run`, or shell). When tmpfs mounting is
   unavailable, ephemeral-dependent steps report explicit skips and ledger
   assertions adapt; on this run `TMPFS_OK=1` so none were skipped.
-- **GTK 3 smoke checks (11 checks, run headlessly via `broadwayd`):** initial
+- **GTK 3 smoke checks (13 checks, run headlessly via `broadwayd`):** initial
   six tabs/actions disabled; refresh populates overview, domain, lease and
   ledger tables; available Landlock shows ACTIVE and enables loaded actions;
   degraded Landlock shows DEGRADED and refusal text; refresh error clears
   state/tables and disables actions; typed domain confirmation gates destroy
   and ephemeral-only vanish; issued lease shows the read-only run hint while
   settled lease hides it; handoff requires the explicit raw-copy checkbox;
-  typed `CLEAR` gates ledger clear; guarded/unavailable/busy callbacks never
-  invoke the backend; and stale refresh results are ignored by generation
-  checks. If Gtk 3 typelib or a usable display is unavailable, every smoke
-  check emits an explicit `skip` and none is counted as passing.
+  typed `CLEAR` gates ledger clear while rotate needs loaded state;
+  guarded/unavailable/busy callbacks never invoke the backend; stale refresh
+  results are ignored by generation checks; the reconcile action formats the
+  validated counts and stays gated by loaded state; and detail actions skip
+  the refresh while mutations pass captured selected domain ids. If Gtk 3
+  typelib or a usable display is unavailable, every smoke check emits an
+  explicit `skip` and none is counted as passing.
 
 Across both gates and the Niri/Hyprland gates, a prerequisite that is
 genuinely unavailable produces explicit `skip` lines counted separately;
@@ -881,7 +1165,7 @@ Limitations of the evidence:
   the view through its real GTK widgets and callbacks, not through a visual or
   manual session.
 - The CI `checks` job does not provision GTK 3 Python bindings or a headless
-  GTK display backend. On a runner without them the 11 smoke checks are
+  GTK display backend. On a runner without them the 13 smoke checks are
   explicit skips and `branch-gate.sh` records `veil-ui-gate.sh` as skipped
   (not passing); root integration also reports explicit skips if root, a C
   compiler, or tmpfs is unavailable.
@@ -901,7 +1185,7 @@ Limitations of the evidence:
    `HYPRLAND_CONFIG`, unsafe wrapper path), the pkexec/polkit
    authentication prompt, and degraded-Landlock display on an older kernel.
 3. Optionally provision GTK 3 Python bindings, the Gtk typelib and a headless
-   display backend in the CI checks job so the 11 GTK smoke checks run there
+   display backend in the CI checks job so the 13 GTK smoke checks run there
    instead of being reported as explicit skips.
 4. Potential later hardening (not implemented, requiring design review):
    network-side policy enforcement for DNS/proxy/anonymity goals, explicit

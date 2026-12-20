@@ -10,7 +10,7 @@
 #
 # Sections:
 #   1. rootless static checks and headless main.py diagnostics;
-#   2. Python unit tests for backend.py and main.py (93 checks);
+#   2. Python unit tests for backend.py and main.py (96 checks);
 #   3. root integration through a non-setuid fake elevate wrapper to the real
 #      root CLI and compiled helpers in temporary state (16 steps);
 #   4. GTK 3 view smoke tests, run headlessly through broadwayd when the
@@ -687,6 +687,8 @@ PASSWD_GOOD = (
     b"root:x:0:0:root:/root:/bin/sh\n"
     b"alice:x:1000:1000:Alice:/home/alice:/bin/bash\n"
     b"bob:x:1001:1002:Bob:/home/bob:/bin/sh\n"
+    b".dotted:x:1002:1002:Dotted:/home/dotted:/bin/sh\n"
+    b"9start:x:1003:1003:Numeric:/home/9start:/bin/sh\n"
     b"nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
 )
 
@@ -708,6 +710,10 @@ def test_eligible_local_account_accepts():
         assert backend.eligible_local_account("missing") is False
         assert backend.validate_owner("alice") == "alice"
         assert backend.validate_owner("nobody") == "nobody"
+        assert backend.eligible_local_account(".dotted") is True
+        assert backend.eligible_local_account("9start") is True
+        assert backend.validate_owner(".dotted") == ".dotted"
+        assert backend.validate_owner("9start") == "9start"
 
 
 def test_eligible_local_account_bounds():
@@ -752,9 +758,24 @@ def test_eligible_local_account_name_and_file_errors():
 def test_validate_owner_rejects():
     path = write_passwd(PASSWD_GOOD)
     with patched(backend, "PASSWD_PATH", path):
-        for bad in ("root", "missing", "", "-alice", "a" * 33, "a/b", "a b",
+        for bad in ("root", "missing", "", "a" * 33, "a/b", "a b",
                     "caf\u00e9", None, 9):
             raises_validation(lambda v=bad: backend.validate_owner(v))
+
+
+def test_owner_regex_alignment():
+    want = r"[A-Za-z0-9_.-]{1,32}"
+    assert backend._OWNER_RE.pattern == want
+    assert backend._ACCOUNT_RE.pattern == want
+    assert backend.DOMAIN_ROW_KEYS == (
+        "name", "root", "owner", "network", "persistence", "id"
+    )
+    for value in ("alice", "9user", ".dot", "-dash", "_under", "a.b-c_9"):
+        assert backend._OWNER_RE.fullmatch(value), value
+        assert backend._ACCOUNT_RE.fullmatch(value), value
+    for value in ("", "a" * 33, "a/b", "a b", "caf\u00e9", "a\n"):
+        assert backend._OWNER_RE.fullmatch(value) is None, value
+        assert backend._ACCOUNT_RE.fullmatch(value) is None, value
 
 
 PASSWD_OPS = write_passwd(PASSWD_GOOD)
@@ -1123,11 +1144,12 @@ def test_lines_nonempty_rejects():
 
 
 def test_ordered_kv_accepts():
-    line = "name=work root=/var/lib/copper/veil/domains/work owner=alice network=none persistence=persistent"
+    line = "name=work root=/var/lib/copper/veil/domains/work owner=alice network=none persistence=persistent id=%s" % UUID1
     got = backend._ordered_kv_line(line, backend.DOMAIN_ROW_KEYS, "domain")
     assert got == {
         "name": "work", "root": "/var/lib/copper/veil/domains/work",
         "owner": "alice", "network": "none", "persistence": "persistent",
+        "id": UUID1,
     }
     got2 = backend._ordered_kv_line("a=x=y b=z", ("a", "b"), "x")
     assert got2 == {"a": "x=y", "b": "z"}
@@ -1356,17 +1378,18 @@ def test_parse_ledger_text_rejects_newlines():
         raises_out_bad(lambda v=text: backend.parse_ledger_text(v))
 
 
-def domain_row_text(name="work", root=None, owner="alice", network="none", persistence="persistent"):
+def domain_row_text(name="work", root=None, owner="alice", network="none", persistence="persistent", id=UUID3):
     if root is None:
         root = "/var/lib/copper/veil/domains/%s" % name
-    return "name=%s root=%s owner=%s network=%s persistence=%s" % (
-        name, root, owner, network, persistence)
+    return "name=%s root=%s owner=%s network=%s persistence=%s id=%s" % (
+        name, root, owner, network, persistence, id)
 
 
 def snapshot_text(
     landlock=("landlock_abi=7", "landlock_scopes=abstract-unix-socket,signal"),
     domains=(), leases=(), ledger=(), domains_count=None, leases_count=None,
-    ledger_bytes=None, ledger_events=None, extra_status=(), header="snapshot=1",
+    ledger_bytes=None, ledger_events=None, ledger_pending=0,
+    extra_status=(), header="snapshot=1",
 ):
     if domains_count is None:
         domains_count = len(domains)
@@ -1384,7 +1407,8 @@ def snapshot_text(
              "domains=%d" % domains_count,
              "leases=%d" % leases_count,
              "ledger_bytes=%d" % ledger_bytes,
-             "ledger_events=%d" % ledger_events]
+             "ledger_events=%d" % ledger_events,
+             "ledger_pending=%d" % ledger_pending]
     lines.extend(extra_status)
     lines.extend(landlock)
     lines.append("@domains")
@@ -1402,21 +1426,25 @@ def test_parse_snapshot_minimal_available():
     assert got["landlock"] == {"degraded": False, "abi": 7, "scopes": "abstract-unix-socket,signal"}
     assert got["domains"] == [] and got["leases"] == [] and got["ledger"] == []
     assert got["status"]["domains"] == 0 and got["status"]["leases"] == 0
+    assert got["status"]["ledger_pending"] == 0
     got = backend.parse_snapshot(snapshot_text(), "50")
     assert got["count"] == 50
+    assert backend.parse_snapshot(snapshot_text(ledger_pending=3), 50)["status"]["ledger_pending"] == 3
 
 
 def test_parse_snapshot_populated_and_limited():
     domains = [
-        domain_row_text("work", persistence="persistent"),
-        domain_row_text("ephem", root="/run/copper/veil/domains/ephem", persistence="ephemeral", network="local"),
+        domain_row_text("work", persistence="persistent", id=UUID3),
+        domain_row_text("ephem", root="/run/copper/veil/domains/ephem", persistence="ephemeral", network="local", id=UUID4),
     ]
     leases = [lease_row_text(id=UUID1), lease_row_text(id=UUID2, domain="ephem", state="revoked", persistence="ephemeral")]
     ledger = [ledger_fields(), ledger_fields(event="lease.grant", lease=UUID1, network="local")]
-    full = snapshot_text(domains=domains, leases=leases, ledger=ledger, ledger_bytes=123, ledger_events=2)
+    full = snapshot_text(domains=domains, leases=leases, ledger=ledger, ledger_bytes=123, ledger_events=2, ledger_pending=1)
     got = backend.parse_snapshot(full, 10)
     assert len(got["domains"]) == 2 and len(got["leases"]) == 2
+    assert got["domains"][0]["id"] == UUID3 and got["domains"][1]["id"] == UUID4
     assert len(got["ledger"]) == 2 and got["status"]["ledger_events"] == 2
+    assert got["status"]["ledger_pending"] == 1
     limited = snapshot_text(domains=domains, leases=leases, ledger=ledger[:1], ledger_bytes=123, ledger_events=2)
     got = backend.parse_snapshot(limited, 1)
     assert len(got["ledger"]) == 1 and got["count"] == 1
@@ -1435,6 +1463,9 @@ def test_parse_snapshot_rejects_header_status():
         snapshot_text().replace("domains=0", "domains=abc", 1),
         snapshot_text().replace("leases=0", "leases=-1", 1),
         snapshot_text().replace("ledger_bytes=0", "ledger_bytes=x", 1),
+        snapshot_text().replace("ledger_pending=0", "ledger_pending=x", 1),
+        snapshot_text().replace("ledger_pending=0\n", "", 1),
+        snapshot_text().replace("ledger_pending=0", "ledger_pending=-1", 1),
         snapshot_text().rstrip("\n"), snapshot_text() + "\n",
         snapshot_text().replace("\n", "\r\n"),
     ]
@@ -1469,6 +1500,8 @@ def test_parse_snapshot_rejects_sections_and_rows():
         snapshot_text(leases=("bogus row",)),
         snapshot_text(ledger=("bogus row",)),
         snapshot_text(domains=(good_d, domain_row_text("work", root="/tmp/work"))),
+        snapshot_text(domains=(domain_row_text("work", id="bad"),)),
+        snapshot_text(domains=(good_d, domain_row_text("work", id=UUID4))),
         snapshot_text(leases=(good_l, lease_row_text(id=UUID1, state="used"))),
         snapshot_text(domains=(good_d, good_d)),
         snapshot_text(leases=(good_l, good_l)),
@@ -1517,7 +1550,7 @@ class CallCapture:
 
 
 def test_create_domain():
-    out = "name=work root=/var/lib/copper/veil/domains/work owner=alice network=local persistence=ephemeral\n"
+    out = "name=work root=/var/lib/copper/veil/domains/work owner=alice network=local persistence=ephemeral id=%s\n" % UUID1
     cap = CallCapture(out)
     with patched(backend, "_run_ok", cap):
         row = backend.create_domain("work", "alice", "local", "ephemeral")
@@ -1525,17 +1558,20 @@ def test_create_domain():
     assert row == {
         "name": "work", "root": "/var/lib/copper/veil/domains/work",
         "owner": "alice", "network": "local", "persistence": "ephemeral",
+        "id": UUID1,
     }
 
 
 def test_create_domain_bad_output():
-    good = "name=work root=/var/lib/copper/veil/domains/work owner=alice network=local persistence=ephemeral\n"
+    good = "name=work root=/var/lib/copper/veil/domains/work owner=alice network=local persistence=ephemeral id=%s\n" % UUID1
     bads = [
         good.replace("name=work", "name=home"),
         good.replace("owner=alice", "owner=bob"),
         good.replace("network=local", "network=none"),
         good.replace("persistence=ephemeral", "persistence=persistent"),
         good.replace("root=/var/lib/copper/veil/domains/work", "root=relative"),
+        good.replace("id=" + UUID1, "id=bad"),
+        good.replace(" id=" + UUID1, ""),
         good + "extra=1\n", good.rstrip("\n"), "",
     ]
     for text in bads:
@@ -1555,22 +1591,25 @@ def test_create_domain_validation_before_run():
 
 
 def test_list_domains():
-    cap = CallCapture("", domain_row_text("a") + "\n" + domain_row_text("b", root="/tmp/b") + "\n")
+    cap = CallCapture("", domain_row_text("a") + "\n" + domain_row_text("b", root="/tmp/b", id=UUID4) + "\n")
     with patched(backend, "_run_ok", cap):
         assert backend.list_domains() == []
         rows = backend.list_domains()
     assert cap.calls == [["list"], ["list"]]
     assert [r["name"] for r in rows] == ["a", "b"]
-    for text in (domain_row_text("a") + "\n" + domain_row_text("a") + "\n", "bad\n", "x\r\n"):
+    assert [r["id"] for r in rows] == [UUID3, UUID4]
+    for text in (domain_row_text("a") + "\n" + domain_row_text("a") + "\n", "bad\n", "x\r\n",
+                 domain_row_text("a", id="bad") + "\n",
+                 domain_row_text("a").replace(" id=" + UUID3, "") + "\n"):
         with patched(backend, "_run_ok", CallCapture(text)):
             raises_out_bad(backend.list_domains)
 
 
-def show_text(name="work"):
+def show_text(name="work", id=UUID1):
     return (
         "name=%s\nroot=/var/lib/copper/veil/domains/%s\n"
         "workspace=/run/copper-veil/%s\nowner=alice\nnetwork=none\n"
-        "persistence=persistent\nlive_leases=0\n" % (name, name, name)
+        "persistence=persistent\nlive_leases=0\nid=%s\n" % (name, name, name, id)
     )
 
 
@@ -1579,11 +1618,13 @@ def test_show_domain():
     with patched(backend, "_run_ok", cap):
         got = backend.show_domain("work")
     assert cap.calls == [["show", "work"]]
-    assert got["name"] == "work" and got["live_leases"] == "0"
+    assert got["name"] == "work" and got["live_leases"] == "0" and got["id"] == UUID1
     for text in (show_text("other"), show_text().replace("live_leases=0", "live_leases=x"),
                  show_text().replace("network=none", "network=lan"),
                  show_text().replace("workspace=/run/copper-veil/work", "workspace=relative"),
-                 show_text() + "extra\n", show_text().rstrip("\n")):
+                 show_text(id="bad"),
+                 show_text().replace("id=" + UUID1 + "\n", ""),
+                 show_text() + "extra=1\n", show_text().rstrip("\n")):
         with patched(backend, "_run_ok", CallCapture(text)):
             raises_out_bad(lambda v=text: backend.show_domain("work"))
     cap = CallCapture()
@@ -1785,6 +1826,101 @@ def test_handoff_validation_before_run():
         raises_validation(lambda: backend.handoff("work", "Bad", "report.txt"))
         raises_validation(lambda: backend.handoff("work", "ephem", ".bad"))
     assert cap.calls == []
+
+
+def test_identity_flags():
+    sha = "0123456789abcdef" * 4
+    cap = CallCapture(
+        "name=work network=local result=ok\n",
+        "destroyed name=work persistence=persistent\n",
+        "vanished name=work persistence=ephemeral\n",
+        grant_out(False),
+        "ok name=report.txt from=work to=ephem size=1234 sha256=%s\n" % sha,
+    )
+    with patched(backend, "_run_ok", cap):
+        backend.set_network("work", "local", domain_id=UUID1)
+        backend.destroy_domain("work", domain_id=UUID1)
+        backend.vanish_domain("work", domain_id=UUID1)
+        backend.grant_lease("work", "research notes", "10m", False, domain_id=UUID1)
+        backend.handoff(
+            "work", "ephem", "report.txt", source_id=UUID1, destination_id=UUID2
+        )
+    assert cap.calls == [
+        ["set-network", "work", "local", "--id", UUID1],
+        ["destroy", "work", "--yes", "--id", UUID1],
+        ["vanish", "work", "--yes", "--id", UUID1],
+        ["lease", "grant", "work", "--purpose", "research notes",
+         "--duration", "10m", "--id", UUID1],
+        ["handoff", "--from", "work", "--to", "ephem", "--name", "report.txt",
+         "--yes", "--from-id", UUID1, "--to-id", UUID2],
+    ]
+    cap = CallCapture()
+    with patched(backend, "_run_ok", cap):
+        raises_validation(lambda: backend.set_network("work", "local", domain_id="bad"))
+        raises_validation(lambda: backend.destroy_domain("work", domain_id="bad"))
+        raises_validation(lambda: backend.vanish_domain("work", domain_id="bad"))
+        raises_validation(
+            lambda: backend.grant_lease("work", "note", "10m", False, domain_id="bad")
+        )
+        raises_validation(
+            lambda: backend.handoff("work", "ephem", "file", source_id="bad")
+        )
+        raises_validation(
+            lambda: backend.handoff("work", "ephem", "file", destination_id="bad")
+        )
+    assert cap.calls == []
+
+
+def reconcile_line(**over):
+    fields = {
+        "pending": "0", "committed": "0", "uncommitted": "0",
+        "unverifiable": "0", "appended": "0", "duplicate": "0",
+    }
+    fields.update(over)
+    return "reconcile " + " ".join(
+        "%s=%s" % (key, fields[key]) for key in backend.RECONCILE_KEYS
+    ) + "\n"
+
+
+def test_reconcile_ledger():
+    cap = CallCapture(
+        reconcile_line(pending="3", committed="2", uncommitted="1",
+                       appended="1", duplicate="1"),
+        reconcile_line(pending="4", committed="1", uncommitted="1",
+                       unverifiable="2", appended="0", duplicate="1"),
+    )
+    with patched(backend, "_run_ok", cap):
+        got = backend.reconcile_ledger()
+        got2 = backend.reconcile_ledger()
+    assert cap.calls == [["ledger", "reconcile"], ["ledger", "reconcile"]]
+    assert got == {
+        "pending": 3, "committed": 2, "uncommitted": 1,
+        "unverifiable": 0, "appended": 1, "duplicate": 1,
+    }
+    assert got2 == {
+        "pending": 4, "committed": 1, "uncommitted": 1,
+        "unverifiable": 2, "appended": 0, "duplicate": 1,
+    }
+    assert backend.RECONCILE_KEYS == (
+        "pending", "committed", "uncommitted", "unverifiable", "appended",
+        "duplicate",
+    )
+    bads = [
+        reconcile_line().replace("reconcile ", "reconciled ", 1),
+        reconcile_line().replace(" duplicate=0", "", 1),
+        reconcile_line() + " duplicate=0",
+        reconcile_line().replace(" duplicate=0", " extra=0", 1),
+        reconcile_line(pending="x"),
+        reconcile_line(appended="-1"),
+        reconcile_line(pending="1", committed="1", appended="0", duplicate="0"),
+        reconcile_line(pending="2", appended="0", duplicate="0"),
+        reconcile_line().rstrip("\n"),
+        reconcile_line() + "\n",
+        "",
+    ]
+    for text in bads:
+        with patched(backend, "_run_ok", CallCapture(text)):
+            raises_out_bad(lambda v=text: backend.reconcile_ledger())
 
 
 def test_show_ledger():
@@ -2002,6 +2138,7 @@ try:
     check("eligible_local_account enforces uid/gid bounds and single records", test_eligible_local_account_bounds)
     check("eligible_local_account rejects bad names, missing and oversize files", test_eligible_local_account_name_and_file_errors)
     check("validate_owner rejects root, missing and malformed owners", test_validate_owner_rejects)
+    check("owner regexes match the root CLI policy and account grammar", test_owner_regex_alignment)
 
     check("sanitized_env keeps all whitelisted session variables", test_sanitized_env_whitelist)
     check("sanitized_env drops COPPER_VEIL_*, loader and interpreter variables", test_sanitized_env_drops_danger)
@@ -2070,9 +2207,11 @@ try:
     check("handoff passes fixed argv and parses verification output", test_handoff_operation)
     check("handoff rejects malformed or mismatched output", test_handoff_rejects_output)
     check("handoff validates domains/name before invoking the runner", test_handoff_validation_before_run)
+    check("identity flags pass validated --id/--from-id/--to-id argv", test_identity_flags)
     check("show_ledger requests bounded rows and parses TSV", test_show_ledger)
     check("rotate_ledger maps exact rotate/empty messages", test_rotate_ledger)
     check("clear_ledger requires the exact cleared message", test_clear_ledger)
+    check("reconcile_ledger parses counts and rejects inconsistent totals", test_reconcile_ledger)
     check("snapshot accepts rc0 available and rc1 degraded snapshots", test_snapshot_wrapper_success)
     check("snapshot maps failures and rc/degraded mismatches", test_snapshot_wrapper_failures)
     check("snapshot validates count before invoking the runner", test_snapshot_wrapper_validation)
@@ -2101,8 +2240,8 @@ VEIL_UI_UNIT_PY
     done < "$UNIT_RESULTS"
     if [ "$_rc" -ne 0 ]; then
         bad "Python unit suite exited cleanly" "rc=$_rc $(head -c 200 "$ERR" | tr '\n' '|')"
-    elif [ "$_n" -ne 93 ]; then
-        bad "Python unit suite completed all 93 checks" "got $_n result rows"
+    elif [ "$_n" -ne 96 ]; then
+        bad "Python unit suite completed all 96 checks" "got $_n result rows"
     fi
 fi
 
@@ -2346,17 +2485,23 @@ def test_invalid_inputs_do_not_invoke_wrapper():
         lambda: backend.show_domain("Bad"),
         lambda: backend.set_network("Bad", "none"),
         lambda: backend.set_network("okay", "lan"),
+        lambda: backend.set_network("okay", "none", domain_id="bad"),
         lambda: backend.destroy_domain("Bad"),
+        lambda: backend.destroy_domain("okay", domain_id="bad"),
         lambda: backend.vanish_domain("Bad"),
+        lambda: backend.vanish_domain("okay", domain_id="bad"),
         lambda: backend.grant_lease("Bad", "purpose", "10m", False),
         lambda: backend.grant_lease("okay", "", "10m", False),
         lambda: backend.grant_lease("okay", "purpose", "0", False),
         lambda: backend.grant_lease("okay", "purpose", "10m", 1),
+        lambda: backend.grant_lease("okay", "purpose", "10m", False, domain_id="bad"),
         lambda: backend.show_lease("not-a-uuid"),
         lambda: backend.revoke_lease("not-a-uuid"),
         lambda: backend.handoff("Bad", "okay", "file"),
         lambda: backend.handoff("okay", "okay", "file"),
         lambda: backend.handoff("okay", "other", "../escape"),
+        lambda: backend.handoff("okay", "other", "file", source_id="bad"),
+        lambda: backend.handoff("okay", "other", "file", destination_id="bad"),
         lambda: backend.show_ledger(0),
         lambda: backend.show_ledger(100001),
         lambda: backend.show_ledger(True),
@@ -2379,12 +2524,14 @@ def test_create_work_domain():
     row = backend.create_domain("work", OWNER, "none", "persistent")
     root = os.path.join(STATE, "domains", "work")
     workspace = os.path.join(WSROOT, "work")
+    backend.validate_uuid(row["id"])
     assert row == {
         "name": "work",
         "root": root,
         "owner": OWNER,
         "network": "none",
         "persistence": "persistent",
+        "id": row["id"],
     }, row
     assert os.path.isdir(root) and not os.path.islink(root)
     assert stat.S_IMODE(os.lstat(root).st_mode) == 0o711
@@ -2394,6 +2541,11 @@ def test_create_work_domain():
     with open(policy, "r", encoding="ascii") as handle:
         text = handle.read()
     assert text == "version=1\nowner=%s\nnetwork=none\npersistence=persistent\nscope=strict\n" % OWNER
+    identity = os.path.join(root, ".copper-id")
+    assert stat_is_root_0600(identity)
+    assert os.path.getsize(identity) == 37
+    with open(identity, "rb") as handle:
+        assert handle.read() == (row["id"] + "\n").encode("ascii")
     for name in ("home", "inbox", "outbox", "tmp"):
         path = os.path.join(root, name)
         st = os.lstat(path)
@@ -2414,9 +2566,11 @@ def test_create_work_domain():
         "network": "none",
         "persistence": "persistent",
         "live_leases": "0",
+        "id": row["id"],
     }, shown
     rows = backend.list_domains()
     assert len(rows) == 1 and rows[0] == row, rows
+    CTX["work_id"] = row["id"]
     CTX["work_ready"] = True
 
 
@@ -2424,16 +2578,27 @@ step("backend create_domain creates a validated persistent domain and show/list 
 
 
 def test_set_network():
-    first = backend.set_network("work", "local")
+    work_id = CTX["work_id"]
+    before_events = len(backend.show_ledger(1000))
+    exc = backend_error(
+        "command-failed",
+        lambda: backend.set_network(
+            "work", "local", domain_id="00000000-0000-0000-0000-000000000000"
+        ),
+    )
+    assert "identity mismatch" in exc.message, exc.message
+    assert backend.show_domain("work")["network"] == "none"
+    assert len(backend.show_ledger(1000)) == before_events
+    first = backend.set_network("work", "local", domain_id=work_id)
     assert first == {"name": "work", "network": "local", "result": "ok"}, first
-    same = backend.set_network("work", "local")
+    same = backend.set_network("work", "local", domain_id=work_id)
     assert same == {"name": "work", "network": "local", "result": "unchanged"}, same
-    moved = backend.set_network("work", "internet")
+    moved = backend.set_network("work", "internet", domain_id=work_id)
     assert moved == {"name": "work", "network": "internet", "result": "ok"}, moved
-    back = backend.set_network("work", "local")
+    back = backend.set_network("work", "local", domain_id=work_id)
     assert back == {"name": "work", "network": "local", "result": "ok"}, back
     shown = backend.show_domain("work")
-    assert shown["network"] == "local"
+    assert shown["network"] == "local" and shown["id"] == work_id
     with open(os.path.join(STATE, "domains", "work", "policy"), "r", encoding="ascii") as handle:
         policy = handle.read()
     assert "network=local\n" in policy
@@ -2482,8 +2647,14 @@ def test_snapshot_reflects_state():
     assert st["workspace"] == WSROOT and st["lib"] == LIB
     assert st["domains"] == 1 and st["leases"] == 0, st
     assert st["ledger_events"] >= 4 and st["ledger_bytes"] > 0, st
+    assert st["ledger_pending"] == 0, st
+    pending_dir = os.path.join(STATE, "ledger", "pending")
+    pst = os.lstat(pending_dir)
+    assert stat.S_ISDIR(pst.st_mode) and pst.st_uid == 0 and pst.st_gid == 0
+    assert stat.S_IMODE(pst.st_mode) == 0o700 and os.listdir(pending_dir) == []
     assert len(snap["domains"]) == 1 and snap["domains"][0]["name"] == "work"
     assert snap["domains"][0]["network"] == "local"
+    assert snap["domains"][0]["id"] == CTX["work_id"]
     assert snap["leases"] == []
     assert len(snap["ledger"]) == min(50, st["ledger_events"])
     assert {r["event"] for r in snap["ledger"]} >= {"domain.create", "policy.modify"}
@@ -2505,15 +2676,22 @@ def test_create_ephemeral_domain():
         raise Skip("tmpfs mount unavailable in this environment")
     row = backend.create_domain("ephem", OWNER, "none", "ephemeral")
     root = os.path.join(RUN, "domains", "ephem")
+    backend.validate_uuid(row["id"])
+    assert row["id"] != CTX["work_id"]
     assert row == {
         "name": "ephem",
         "root": root,
         "owner": OWNER,
         "network": "none",
         "persistence": "ephemeral",
+        "id": row["id"],
     }, row
     assert os.path.ismount(root), "ephemeral domain root is not a mount point"
     assert stat_is_root_0600(os.path.join(root, "policy"))
+    identity = os.path.join(root, ".copper-id")
+    assert stat_is_root_0600(identity) and os.path.getsize(identity) == 37
+    with open(identity, "rb") as handle:
+        assert handle.read() == (row["id"] + "\n").encode("ascii")
     for name in ("home", "inbox", "outbox", "tmp"):
         pst = os.lstat(os.path.join(root, name))
         assert stat.S_ISDIR(pst.st_mode) and pst.st_uid == OWNER_UID and pst.st_gid == OWNER_GID
@@ -2521,9 +2699,11 @@ def test_create_ephemeral_domain():
     shown = backend.show_domain("ephem")
     assert shown["persistence"] == "ephemeral" and shown["root"] == root
     assert shown["workspace"] == os.path.join(WSROOT, "ephem")
+    assert shown["id"] == row["id"]
     names = sorted(r["name"] for r in backend.list_domains())
     assert names == ["ephem", "work"], names
     CTX["ephem_root"] = root
+    CTX["ephem_id"] = row["id"]
     CTX["ephem_ready"] = True
 
 
@@ -2534,7 +2714,7 @@ step("backend create_domain mounts an ephemeral tmpfs domain with validated layo
 
 def test_grant_work_lease():
     purpose = "VEILPURPOSE-unique-marker-123 review notes"
-    lease = backend.grant_lease("work", purpose, "10m", True)
+    lease = backend.grant_lease("work", purpose, "10m", True, domain_id=CTX["work_id"])
     lease_id = lease["id"]
     assert lease["domain"] == "work" and lease["network"] == "local"
     assert lease["persistence"] == "persistent" and lease["owner"] == OWNER
@@ -2592,7 +2772,10 @@ def test_handoff_copy():
     os.chown(src, OWNER_UID, OWNER_GID)
     os.chmod(src, 0o600)
     digest = hashlib.sha256(data).hexdigest()
-    row = backend.handoff("work", "ephem", "note.bin")
+    row = backend.handoff(
+        "work", "ephem", "note.bin",
+        source_id=CTX["work_id"], destination_id=CTX["ephem_id"],
+    )
     assert row == {
         "name": "note.bin",
         "from": "work",
@@ -2600,6 +2783,7 @@ def test_handoff_copy():
         "size": str(len(data)),
         "sha256": digest,
     }, row
+    assert os.listdir(os.path.join(STATE, "ledger", "pending")) == []
     dest = os.path.join(CTX["ephem_root"], "inbox", "note.bin")
     dst = os.lstat(dest)
     assert stat.S_ISREG(dst.st_mode) and not stat.S_ISLNK(dst.st_mode)
@@ -2623,14 +2807,27 @@ def test_handoff_denies():
     with open(dest, "rb") as handle:
         before = handle.read()
     count = len(elevate_lines())
-    exc = backend_error("command-failed", lambda: backend.handoff("work", "ephem", "note.bin"))
+    exc = backend_error(
+        "command-failed",
+        lambda: backend.handoff(
+            "work", "ephem", "note.bin",
+            source_id=CTX["work_id"], destination_id=CTX["ephem_id"],
+        ),
+    )
     assert "status 6" in exc.message, exc.message
     assert len(elevate_lines()) == count + 1, "collision refusal must still reach the CLI"
     with open(dest, "rb") as handle:
         assert handle.read() == before
-    exc = backend_error("command-failed", lambda: backend.handoff("work", "ephem", "missing.bin"))
+    exc = backend_error(
+        "command-failed",
+        lambda: backend.handoff(
+            "work", "ephem", "missing.bin",
+            source_id=CTX["work_id"], destination_id=CTX["ephem_id"],
+        ),
+    )
     assert "status 5" in exc.message, exc.message
     assert not os.path.lexists(os.path.join(CTX["ephem_root"], "inbox", "missing.bin"))
+    assert os.listdir(os.path.join(STATE, "ledger", "pending")) == []
 
 
 step("backend handoff surfaces CLI refusals for collisions and missing files", test_handoff_denies, needs=("work_ready",))
@@ -2641,13 +2838,16 @@ step("backend handoff surfaces CLI refusals for collisions and missing files", t
 def test_ephemeral_lease_and_vanish():
     if not CTX.get("ephem_ready"):
         raise Skip("ephemeral destination unavailable (tmpfs mount)")
-    lease = backend.grant_lease("ephem", "ephemeral lease", "5m", False)
+    lease = backend.grant_lease("ephem", "ephemeral lease", "5m", False, domain_id=CTX["ephem_id"])
     lease_id = lease["id"]
     assert lease["domain"] == "ephem" and lease["state"] == "issued"
     assert lease["network"] == "none" and lease["persistence"] == "ephemeral"
     assert lease["reusable"] == "no"
     root = CTX["ephem_root"]
-    exc = backend_error("command-failed", lambda: backend.vanish_domain("ephem"))
+    exc = backend_error(
+        "command-failed",
+        lambda: backend.vanish_domain("ephem", domain_id=CTX["ephem_id"]),
+    )
     assert "live lease" in exc.message, exc.message
     assert os.path.ismount(root) and os.path.isdir(root)
     revoked = backend.revoke_lease(lease_id)
@@ -2657,11 +2857,12 @@ def test_ephemeral_lease_and_vanish():
     assert shown["reusable"] == "no" and shown["purpose"] == "ephemeral lease"
     with open(shown["gate"], "r", encoding="ascii") as handle:
         assert handle.read() == "revoked\n"
-    vanished = backend.vanish_domain("ephem")
+    vanished = backend.vanish_domain("ephem", domain_id=CTX["ephem_id"])
     assert vanished == {"name": "ephem", "persistence": "ephemeral"}, vanished
     assert not os.path.lexists(root), "ephemeral root survived vanish"
     assert not os.path.isdir(root) and not os.path.ismount(root)
     assert not os.path.lexists(os.path.join(WSROOT, "ephem"))
+    assert os.listdir(os.path.join(STATE, "ledger", "pending")) == []
     names = [r["name"] for r in backend.list_domains()]
     assert names == ["work"], names
     states = {row["id"]: row["state"] for row in backend.list_leases()}
@@ -2687,10 +2888,20 @@ def test_revoke_and_destroy_work():
     with open(shown["gate"], "r", encoding="ascii") as handle:
         assert handle.read() == "revoked\n"
     assert backend.show_domain("work")["live_leases"] == "0"
-    destroyed = backend.destroy_domain("work")
+    exc = backend_error(
+        "command-failed",
+        lambda: backend.destroy_domain(
+            "work", domain_id="00000000-0000-0000-0000-000000000000"
+        ),
+    )
+    assert "identity mismatch" in exc.message, exc.message
+    assert os.path.isdir(os.path.join(STATE, "domains", "work"))
+    assert os.path.isdir(os.path.join(WSROOT, "work"))
+    destroyed = backend.destroy_domain("work", domain_id=CTX["work_id"])
     assert destroyed == {"name": "work", "persistence": "persistent"}, destroyed
     assert not os.path.lexists(os.path.join(STATE, "domains", "work"))
     assert not os.path.lexists(os.path.join(WSROOT, "work"))
+    assert os.listdir(os.path.join(STATE, "ledger", "pending")) == []
     assert backend.list_domains() == []
 
 
@@ -2732,6 +2943,14 @@ def test_ledger_events_and_no_secrets():
             assert row["name"] == "-" and row["size"] == "-" and row["sha256"] == "-"
         assert row["network"] in ("none", "local", "internet")
         assert row["persistence"] in ("persistent", "ephemeral")
+    pending_dir = os.path.join(STATE, "ledger", "pending")
+    assert os.listdir(pending_dir) == []
+    reconciled = backend.reconcile_ledger()
+    assert reconciled == {
+        "pending": 0, "committed": 0, "uncommitted": 0,
+        "unverifiable": 0, "appended": 0, "duplicate": 0,
+    }, reconciled
+    assert os.listdir(pending_dir) == []
     ledger_path = os.path.join(STATE, "ledger", "events.log")
     with open(ledger_path, "rb") as handle:
         raw = handle.read()
@@ -2760,6 +2979,7 @@ def test_rotate_ledger():
     assert backend.show_ledger(10) == []
     snap = backend.snapshot(50)
     assert snap["status"]["ledger_events"] == 0 and snap["status"]["ledger_bytes"] == 0
+    assert snap["status"]["ledger_pending"] == 0
     assert snap["ledger"] == [] and snap["status"]["domains"] == 0
     expected_leases = 2 if CTX.get("ephem_ready") else 1
     assert snap["status"]["leases"] == expected_leases and len(snap["leases"]) == expected_leases
@@ -2789,6 +3009,8 @@ def test_clear_ledger():
     expected_leases = 2 if CTX.get("ephem_ready") else 1
     assert snap["status"]["domains"] == 0 and snap["status"]["leases"] == expected_leases
     assert snap["status"]["ledger_events"] == 0 and snap["ledger"] == []
+    assert snap["status"]["ledger_pending"] == 0
+    assert os.listdir(os.path.join(STATE, "ledger", "pending")) == []
     assert len(snap["leases"]) == expected_leases
 
 
@@ -2831,6 +3053,10 @@ def test_elevate_log_and_wrapper():
         ), "unexpected CLI command: %r" % (tokens[:2],)
     joined = "\n".join(lines)
     assert "sudo" not in joined and "lease run" not in joined
+    assert any(line.startswith(CLI + " ledger reconcile") for line in lines), "ledger reconcile not exercised"
+    assert any(" --id " in line for line in lines), "identity --id not exercised"
+    assert any(" --from-id " in line for line in lines), "handoff --from-id not exercised"
+    assert any(" --to-id " in line for line in lines), "handoff --to-id not exercised"
     # The last backend call was clear_ledger() after the corrupt-policy test.
     assert lines[-1].startswith(CLI + " ledger clear --yes"), lines[-1][:160]
 
@@ -2908,14 +3134,19 @@ else
 
 # Headless GTK smoke tests for iso/veil/ui/view.py.
 # Results: argv[1] TSV status<TAB>name<TAB>reason. UI dir: argv[2].
+# Mode: argv[3] in plain, current or broadway.
 # If Gtk-3.0 typelib or a usable display is unavailable every check is an
-# explicit skip; no skip is reported as passing.
+# explicit skip; no skip is reported as passing.  Import errors in backend or
+# view are real failures and are never converted into skips.
 
 import os
 import sys
 
 RESULTS_PATH = sys.argv[1]
 UI_DIR = sys.argv[2]
+SMOKE_MODE = sys.argv[3] if len(sys.argv) > 3 else "plain"
+if SMOKE_MODE not in ("plain", "current", "broadway"):
+    raise SystemExit("unknown smoke mode: %r" % (SMOKE_MODE,))
 
 CHECKS = (
     "view App starts with six tabs and all actions disabled",
@@ -2929,6 +3160,8 @@ CHECKS = (
     "view ledger CLEAR confirmation gates clear while rotate needs loaded state",
     "view guarded and unavailable callbacks never invoke backend or spawn work",
     "view stale refresh results are ignored by generation check",
+    "view reconcile action formats counts and stays gated by loaded state",
+    "view detail actions skip refresh and mutations pass selected domain ids",
 )
 
 
@@ -2958,15 +3191,21 @@ try:
 
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gtk
-
-    import backend
-    import view
-except Exception as exc:  # noqa: BLE001 - report environment limitation as a skip
+except Exception as exc:  # noqa: BLE001 - genuinely missing GTK bindings
     skip_all("GTK 3 Python bindings unavailable: %s: %s" % (type(exc).__name__, exc))
     sys.exit(0)
 
+# A broken backend or view module is a product failure, not an environment
+# skip; import both outside the binding guard so exceptions fail the suite.
+import backend
+import view
+
 if Gtk.get_major_version() != 3:
     skip_all("GTK major version is not 3")
+    sys.exit(0)
+
+if SMOKE_MODE == "plain":
+    skip_all("no usable GTK 3 display selected for headless smoke tests (plain mode)")
     sys.exit(0)
 
 try:
@@ -2976,11 +3215,13 @@ try:
 except Exception:  # noqa: BLE001
     display_ok = False
 if not display_ok:
-    skip_all("no usable display for GTK 3 (set DISPLAY/WAYLAND_DISPLAY or start broadwayd)")
+    skip_all("no usable display for GTK 3 in %s mode" % SMOKE_MODE)
     sys.exit(0)
 
 UUID1 = "11111111-2222-3333-4444-555555555555"
 UUID2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+UUID_WORK = "33333333-3333-3333-3333-333333333333"
+UUID_SCRATCH = "44444444-4444-4444-4444-444444444444"
 APP_BUTTONS = (
     "domain_create_button",
     "domain_show_button",
@@ -2992,6 +3233,7 @@ APP_BUTTONS = (
     "lease_revoke_button",
     "handoff_copy_button",
     "ledger_rotate_button",
+    "ledger_reconcile_button",
     "ledger_clear_button",
 )
 
@@ -3006,6 +3248,7 @@ def make_snapshot(degraded=False):
         "leases": 2,
         "ledger_bytes": 1234,
         "ledger_events": 2,
+        "ledger_pending": 1,
     }
     if degraded:
         landlock = {"degraded": True, "abi": None, "scopes": "unavailable"}
@@ -3022,6 +3265,7 @@ def make_snapshot(degraded=False):
             "owner": "alice",
             "network": "local",
             "persistence": "persistent",
+            "id": UUID_WORK,
         },
         {
             "name": "scratch",
@@ -3029,6 +3273,7 @@ def make_snapshot(degraded=False):
             "owner": "alice",
             "network": "none",
             "persistence": "ephemeral",
+            "id": UUID_SCRATCH,
         },
     ]
     leases = [
@@ -3135,6 +3380,8 @@ def run_smoke():
             (CHECKS[8], lambda: test_ledger_confirm(app)),
             (CHECKS[9], lambda: test_guards(app)),
             (CHECKS[10], lambda: test_stale(app)),
+            (CHECKS[11], lambda: test_reconcile_action(app)),
+            (CHECKS[12], lambda: test_detail_and_identity_args(app)),
         ]
         for name, fn in tests:
             try:
@@ -3166,7 +3413,7 @@ def test_initial(app):
     all_actions_insensitive(app)
     assert app.refresh_button.get_sensitive()
     assert app.ledger_refresh_button.get_sensitive()
-    assert app.domain_store.get_n_columns() == 5
+    assert app.domain_store.get_n_columns() == 6
     assert app.lease_store.get_n_columns() == 8
     assert app.ledger_store.get_n_columns() == 11
     assert app.rows_spin.get_value() == float(view.ROWS_DEFAULT)
@@ -3184,9 +3431,10 @@ def test_refresh_active(app):
     store = app.domain_store
     rows = [list(row) for row in store]
     assert rows == [
-        ["work", "alice", "local", "persistent", "/var/lib/copper/veil/domains/work"],
-        ["scratch", "alice", "none", "ephemeral", "/run/copper/veil/domains/scratch"],
+        ["work", "alice", "local", "persistent", "/var/lib/copper/veil/domains/work", UUID_WORK],
+        ["scratch", "alice", "none", "ephemeral", "/run/copper/veil/domains/scratch", UUID_SCRATCH],
     ], rows
+    assert app.domain_ids == {"work": UUID_WORK, "scratch": UUID_SCRATCH}
     lrows = [list(row) for row in app.lease_store]
     assert len(lrows) == 2 and lrows[0][0] == UUID1 and lrows[1][2] == "revoked", lrows
     grows = [list(row) for row in app.ledger_store]
@@ -3194,6 +3442,7 @@ def test_refresh_active(app):
     assert app.overview_values["domains"].get_text() == "2"
     assert app.overview_values["leases"].get_text() == "2"
     assert app.overview_values["ledger_events"].get_text() == "2"
+    assert app.overview_values["ledger_pending"].get_text() == "1"
     assert app.status_label.get_text() == (
         "State loaded: 2 domain(s), 2 lease(s), Landlock ABI 7."
     ), app.status_label.get_text()
@@ -3211,6 +3460,7 @@ def test_active(app):
         "domain_create_button",
         "lease_grant_button",
         "ledger_rotate_button",
+        "ledger_reconcile_button",
         "refresh_button",
     ):
         assert getattr(app, name).get_sensitive(), name
@@ -3266,8 +3516,10 @@ def test_domain_confirm(app):
     load_ok(app, make_snapshot(degraded=False))
     select_row(app.domain_view, app.domain_store, 0)
     assert app.selected_domain == "work"
+    assert app.selected_domain_id == UUID_WORK
     assert app.selected_domain_persistence == "persistent"
     assert "Selected domain: work" in app.domain_selected_label.get_text()
+    assert ("id " + UUID_WORK) in app.domain_selected_label.get_text()
     assert app.domain_show_button.get_sensitive()
     assert app.domain_setnet_button.get_sensitive()
     assert not app.domain_destroy_button.get_sensitive()
@@ -3277,6 +3529,7 @@ def test_domain_confirm(app):
     assert not app.domain_vanish_button.get_sensitive(), "persistent domain must not vanish"
     select_row(app.domain_view, app.domain_store, 1)
     assert app.selected_domain == "scratch"
+    assert app.selected_domain_id == UUID_SCRATCH
     assert app.selected_domain_persistence == "ephemeral"
     assert not app.domain_destroy_button.get_sensitive()
     assert not app.domain_vanish_button.get_sensitive()
@@ -3325,6 +3578,7 @@ def test_handoff_ack(app):
 def test_ledger_confirm(app):
     load_ok(app, make_snapshot(degraded=False))
     assert app.ledger_rotate_button.get_sensitive()
+    assert app.ledger_reconcile_button.get_sensitive()
     assert not app.ledger_clear_button.get_sensitive()
     app.ledger_clear_entry.set_text("clear")
     assert not app.ledger_clear_button.get_sensitive()
@@ -3335,6 +3589,7 @@ def test_ledger_confirm(app):
     app.ledger_clear_entry.set_text("")
     load_ok(app, make_snapshot(degraded=True))
     assert app.ledger_rotate_button.get_sensitive()
+    assert app.ledger_reconcile_button.get_sensitive()
     assert app.state is not None
 
 
@@ -3371,12 +3626,14 @@ def test_guards(app):
         app._on_handoff_copy()
         app.ledger_clear_entry.set_text("CLEAR")
         app._on_clear_ledger()
+        app._on_reconcile_ledger()
         labels = [call[0] for call in recorder.calls]
         assert labels == [
             "Destroying domain...",
             "Vanishing ephemeral domain...",
             "Copying handoff file...",
             "Clearing ledger...",
+            "Reconciling pending journal...",
         ], labels
         recorder.calls.clear()
     finally:
@@ -3388,16 +3645,19 @@ def test_guards(app):
         backend.create_domain,
         backend.grant_lease,
         backend.rotate_ledger,
+        backend.reconcile_ledger,
     )
     backend.create_domain = trip
     backend.grant_lease = trip
     backend.rotate_ledger = trip
+    backend.reconcile_ledger = trip
     try:
         app._set_busy(True, "busy")
         app.domain_name_entry.set_text("nope")
         app._on_create_domain()
         app._on_grant_lease()
         app._on_rotate_ledger()
+        app._on_reconcile_ledger()
         assert trip.calls == [] and app.busy is True
         app._set_busy(False)
         # With state cleared, a valid-looking click is refused before threads.
@@ -3408,6 +3668,7 @@ def test_guards(app):
         app._on_rotate_ledger()
         app._on_handoff_copy()
         app._on_clear_ledger()
+        app._on_reconcile_ledger()
         assert trip.calls == [], trip.calls
         assert app.busy is False
     finally:
@@ -3415,6 +3676,7 @@ def test_guards(app):
             backend.create_domain,
             backend.grant_lease,
             backend.rotate_ledger,
+            backend.reconcile_ledger,
         ) = saved_backend
         app.handoff_confirm.set_active(False)
         app.ledger_clear_entry.set_text("")
@@ -3437,6 +3699,146 @@ def test_stale(app):
     assert "DEGRADED" in app.banner_label.get_text()
 
 
+def test_reconcile_action(app):
+    load_ok(app, make_snapshot(degraded=False))
+    assert app.ledger_reconcile_button.get_sensitive()
+    saved_run_action = app.run_action
+    cap = Recorder()
+    app.run_action = cap
+    try:
+        app._on_reconcile_ledger()
+    finally:
+        app.run_action = saved_run_action
+    assert len(cap.calls) == 1, cap.calls
+    label, fn, on_success, target = cap.calls[0]
+    assert label == "Reconciling pending journal...", label
+    assert fn is backend.reconcile_ledger
+    assert target is app.ledger_result
+    on_success({
+        "pending": 2, "committed": 1, "uncommitted": 1,
+        "unverifiable": 0, "appended": 1, "duplicate": 0,
+    })
+    assert app.ledger_result.get_text() == (
+        "Reconcile pending=2 committed=1 uncommitted=1 "
+        "unverifiable=0 appended=1 duplicate=0"
+    ), app.ledger_result.get_text()
+
+
+def test_detail_and_identity_args(app):
+    load_ok(app, make_snapshot(degraded=False))
+    select_row(app.domain_view, app.domain_store, 0)
+    select_row(app.lease_view, app.lease_store, 0)
+    assert app.selected_domain == "work" and app.selected_domain_id == UUID_WORK
+    assert app.selected_lease == UUID1
+    app.lease_purpose_entry.set_text("task")
+    app.lease_duration_entry.set_text("10m")
+    app.lease_reusable_check.set_active(False)
+    app.handoff_name_entry.set_text("note.bin")
+    app.handoff_confirm.set_active(True)
+    app.domain_confirm_entry.set_text("work")
+    assert app.lease_domain_combo.get_active_text() == "work"
+    assert app.handoff_from_combo.get_active_text() == "work"
+    assert app.handoff_to_combo.get_active_text() == "scratch"
+
+    captured = []
+    saved_run_action = app.run_action
+
+    def capture_run_action(label, fn, on_success, target_label, refresh_after=True):
+        captured.append((label, fn, on_success, target_label, refresh_after))
+
+    app.run_action = capture_run_action
+    try:
+        app._on_show_domain()
+        app._on_show_lease()
+        app._on_set_domain_network()
+        app._on_destroy_domain()
+        app._on_grant_lease()
+        app._on_handoff_copy()
+        select_row(app.domain_view, app.domain_store, 1)
+        assert app.selected_domain == "scratch"
+        assert app.selected_domain_id == UUID_SCRATCH
+        app.domain_confirm_entry.set_text("scratch")
+        app._on_vanish_domain()
+    finally:
+        app.run_action = saved_run_action
+
+    assert [(item[0], item[4]) for item in captured] == [
+        ("Reading domain...", False),
+        ("Reading lease...", False),
+        ("Updating network policy...", True),
+        ("Destroying domain...", True),
+        ("Granting Privacy Lease...", True),
+        ("Copying handoff file...", True),
+        ("Vanishing ephemeral domain...", True),
+    ], [(item[0], item[4]) for item in captured]
+
+    names = (
+        "show_domain", "show_lease", "set_network", "destroy_domain",
+        "grant_lease", "handoff", "vanish_domain",
+    )
+    saved_backend = {name: getattr(backend, name) for name in names}
+    backend_calls = []
+
+    def fake(name):
+        def recorder(*args, **kwargs):
+            backend_calls.append((name, args, kwargs))
+            return None
+        return recorder
+
+    try:
+        for name in names:
+            setattr(backend, name, fake(name))
+        for item in captured:
+            item[1]()
+    finally:
+        for name, value in saved_backend.items():
+            setattr(backend, name, value)
+
+    assert backend_calls == [
+        ("show_domain", ("work",), {}),
+        ("show_lease", (UUID1,), {}),
+        ("set_network", ("work", "local"), {"domain_id": UUID_WORK}),
+        ("destroy_domain", ("work",), {"domain_id": UUID_WORK}),
+        ("grant_lease", ("work", "task", "10m", False), {"domain_id": UUID_WORK}),
+        ("handoff", ("work", "scratch", "note.bin"),
+         {"source_id": UUID_WORK, "destination_id": UUID_SCRATCH}),
+        ("vanish_domain", ("scratch",), {"domain_id": UUID_SCRATCH}),
+    ], backend_calls
+
+    captured[0][2]({
+        "name": "work",
+        "root": "/var/lib/copper/veil/domains/work",
+        "workspace": "/run/copper-veil/work",
+        "owner": "alice",
+        "network": "local",
+        "persistence": "persistent",
+        "live_leases": "0",
+        "id": UUID_WORK,
+    })
+    buf = app.domain_detail.get_buffer()
+    shown = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+    assert shown.count("\n") == 8 and ("id=%s\n" % UUID_WORK) in shown, shown
+
+    refresh_calls = []
+    saved_refresh = app.refresh
+    app.refresh = lambda: refresh_calls.append(1)
+    try:
+        app.generation = 41
+        app.busy = True
+        app._finish_action(
+            41, ("ok", None), lambda result: None, app.ledger_result, False
+        )
+        assert refresh_calls == [] and app.busy is False
+        app.generation = 42
+        app.busy = True
+        app._finish_action(
+            42, ("ok", None), lambda result: None, app.ledger_result, True
+        )
+        assert refresh_calls == [1] and app.busy is False
+    finally:
+        app.refresh = saved_refresh
+
+
 run_smoke()
 
 VEIL_UI_SMOKE_PY
@@ -3444,11 +3846,14 @@ VEIL_UI_SMOKE_PY
     : > "$SMOKE_RESULTS"
     if [ "$SMOKE_MODE" = broadway ]; then
         env -u DISPLAY -u WAYLAND_DISPLAY GDK_BACKEND=broadway BROADWAY_DISPLAY="$BD_DISPLAY" \
-            "$PY" -I -B "$CAP/test_smoke.py" "$SMOKE_RESULTS" "$UI_DIR" >"$OUT" 2>"$ERR"
+            "$PY" -I -B "$CAP/test_smoke.py" "$SMOKE_RESULTS" "$UI_DIR" "$SMOKE_MODE" >"$OUT" 2>"$ERR"
+        _rc=$?
+    elif [ "$SMOKE_MODE" = current ]; then
+        "$PY" -I -B "$CAP/test_smoke.py" "$SMOKE_RESULTS" "$UI_DIR" "$SMOKE_MODE" >"$OUT" 2>"$ERR"
         _rc=$?
     else
         env -u DISPLAY -u WAYLAND_DISPLAY \
-            "$PY" -I -B "$CAP/test_smoke.py" "$SMOKE_RESULTS" "$UI_DIR" >"$OUT" 2>"$ERR"
+            "$PY" -I -B "$CAP/test_smoke.py" "$SMOKE_RESULTS" "$UI_DIR" "$SMOKE_MODE" >"$OUT" 2>"$ERR"
         _rc=$?
     fi
     if [ -n "${BD_PID:-}" ]; then
@@ -3469,8 +3874,8 @@ VEIL_UI_SMOKE_PY
     done < "$SMOKE_RESULTS"
     if [ "$_rc" -ne 0 ]; then
         bad "GTK smoke suite exited cleanly" "rc=$_rc $(head -c 200 "$ERR" | tr '\n' '|')"
-    elif [ "$_n" -ne 11 ]; then
-        bad "GTK smoke suite produced all 11 results" "got $_n result rows"
+    elif [ "$_n" -ne 13 ]; then
+        bad "GTK smoke suite produced all 13 results" "got $_n result rows"
     fi
 fi
 

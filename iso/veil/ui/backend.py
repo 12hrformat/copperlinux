@@ -39,7 +39,7 @@ ALLOWED_ENV = (
 FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 _DOMAIN_RE = re.compile(r"[a-z][a-z0-9-]{0,31}", re.ASCII)
-_OWNER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", re.ASCII)
+_OWNER_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}", re.ASCII)
 _ACCOUNT_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}", re.ASCII)
 _HANDOFF_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 _UUID_RE = re.compile(
@@ -98,7 +98,7 @@ LEASE_SHOW_KEYS = (
     "unit",
     "gate",
 )
-DOMAIN_ROW_KEYS = ("name", "root", "owner", "network", "persistence")
+DOMAIN_ROW_KEYS = ("name", "root", "owner", "network", "persistence", "id")
 LEDGER_KEYS = (
     "timestamp",
     "event",
@@ -601,6 +601,7 @@ def _parse_domain_row(line):
     _out_owner(row["owner"])
     _out_network(row["network"])
     _out_persistence(row["persistence"])
+    _out_uuid(row["id"], "domain id")
     return row
 
 
@@ -752,6 +753,7 @@ def parse_snapshot(text, count):
         "leases",
         "ledger_bytes",
         "ledger_events",
+        "ledger_pending",
     ):
         if index >= len(lines):
             _out_bad("snapshot status is truncated")
@@ -870,6 +872,7 @@ def create_domain(name, owner, network, persistence):
     _out_owner(parsed["owner"])
     _out_network(parsed["network"])
     _out_persistence(parsed["persistence"])
+    _out_uuid(parsed["id"], "domain id")
     if (
         parsed["name"] != name
         or parsed["owner"] != owner
@@ -905,6 +908,7 @@ def show_domain(name):
         "network",
         "persistence",
         "live_leases",
+        "id",
     )
     if len(lines) != len(keys):
         _out_bad("show output has the wrong line count")
@@ -922,13 +926,18 @@ def show_domain(name):
     _out_network(values["network"])
     _out_persistence(values["persistence"])
     _out_uint(values["live_leases"], "live lease count")
+    _out_uuid(values["id"], "domain id")
     return values
 
 
-def set_network(name, network):
+def set_network(name, network, domain_id=None):
     validate_domain(name)
     validate_network(network)
-    out = _run_ok(["set-network", name, network])
+    args = ["set-network", name, network]
+    if domain_id is not None:
+        validate_uuid(domain_id)
+        args.extend(["--id", domain_id])
+    out = _run_ok(args)
     lines = _lines_nonempty(out, "set-network")
     if len(lines) != 1:
         _out_bad("set-network output must be one line")
@@ -940,9 +949,13 @@ def set_network(name, network):
     return parsed
 
 
-def destroy_domain(name):
+def destroy_domain(name, domain_id=None):
     validate_domain(name)
-    out = _run_ok(["destroy", name, "--yes"])
+    args = ["destroy", name, "--yes"]
+    if domain_id is not None:
+        validate_uuid(domain_id)
+        args.extend(["--id", domain_id])
+    out = _run_ok(args)
     parsed = _prefixed_kv_line(
         out, "destroyed", ("name", "persistence"), "destroy"
     )
@@ -952,16 +965,20 @@ def destroy_domain(name):
     return parsed
 
 
-def vanish_domain(name):
+def vanish_domain(name, domain_id=None):
     validate_domain(name)
-    out = _run_ok(["vanish", name, "--yes"])
+    args = ["vanish", name, "--yes"]
+    if domain_id is not None:
+        validate_uuid(domain_id)
+        args.extend(["--id", domain_id])
+    out = _run_ok(args)
     parsed = _prefixed_kv_line(out, "vanished", ("name", "persistence"), "vanish")
     if parsed["name"] != name or parsed["persistence"] != "ephemeral":
         _out_bad("vanish output does not match the request")
     return parsed
 
 
-def grant_lease(domain, purpose, duration, reusable=False):
+def grant_lease(domain, purpose, duration, reusable=False, domain_id=None):
     validate_domain(domain)
     validate_purpose(purpose)
     validate_duration(duration)
@@ -977,6 +994,9 @@ def grant_lease(domain, purpose, duration, reusable=False):
     ]
     if reusable:
         args.append("--reusable")
+    if domain_id is not None:
+        validate_uuid(domain_id)
+        args.extend(["--id", domain_id])
     out = _run_ok(args)
     lines = _lines_nonempty(out, "lease grant")
     if len(lines) != 1:
@@ -1047,24 +1067,29 @@ def lease_run_hint(lease_id):
     return "sudo /usr/bin/copper-veil lease run %s -- <program> [args...]" % lease_id
 
 
-def handoff(source, destination, name):
+def handoff(source, destination, name, source_id=None, destination_id=None):
     validate_domain(source)
     validate_domain(destination)
     validate_handoff_name(name)
     if source == destination:
         raise ValidationError("source and destination domains must differ")
-    out = _run_ok(
-        [
-            "handoff",
-            "--from",
-            source,
-            "--to",
-            destination,
-            "--name",
-            name,
-            "--yes",
-        ]
-    )
+    args = [
+        "handoff",
+        "--from",
+        source,
+        "--to",
+        destination,
+        "--name",
+        name,
+        "--yes",
+    ]
+    if source_id is not None:
+        validate_uuid(source_id)
+        args.extend(["--from-id", source_id])
+    if destination_id is not None:
+        validate_uuid(destination_id)
+        args.extend(["--to-id", destination_id])
+    out = _run_ok(args)
     parsed = _prefixed_kv_line(
         out, "ok", ("name", "from", "to", "size", "sha256"), "handoff"
     )
@@ -1096,6 +1121,32 @@ def clear_ledger():
     if out != "ledger cleared\n":
         _out_bad("unexpected ledger clear output")
     return {"message": "ledger cleared"}
+
+
+RECONCILE_KEYS = (
+    "pending",
+    "committed",
+    "uncommitted",
+    "unverifiable",
+    "appended",
+    "duplicate",
+)
+
+
+def reconcile_ledger():
+    out = _run_ok(["ledger", "reconcile"])
+    parsed = _prefixed_kv_line(out, "reconcile", RECONCILE_KEYS, "reconcile")
+    values = {}
+    for key in RECONCILE_KEYS:
+        values[key] = _out_uint(parsed[key], "reconcile " + key)
+    if values["committed"] != values["appended"] + values["duplicate"]:
+        _out_bad("reconcile committed count is inconsistent")
+    if (
+        values["pending"]
+        != values["committed"] + values["uncommitted"] + values["unverifiable"]
+    ):
+        _out_bad("reconcile pending count is inconsistent")
+    return values
 
 
 def snapshot(count=50):

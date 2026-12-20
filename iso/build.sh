@@ -2236,6 +2236,15 @@ build_niri() {
     chown 0:0 "$TGT/usr/lib/polkit-1/polkit-agent-helper-1"
     chmod 4755 "$TGT/usr/lib/polkit-1/polkit-agent-helper-1"
   fi
+  # pkexec is the unprivileged GUI's fixed privilege bridge; ownership changes in
+  # the build clear setuid, so re-pin it here and again after the final sweep.
+  if [ -e "$TGT/usr/bin/pkexec" ]; then
+    chown 0:0 "$TGT/usr/bin/pkexec"
+    chmod 4755 "$TGT/usr/bin/pkexec"
+  else
+    echo "iso: no /usr/bin/pkexec in the tree; the Copper Veil GUI cannot elevate" >&2
+    exit 1
+  fi
   local polkit_gid d
   polkit_gid=$(awk -F: '$1 == "polkitd" { print $3 }' "$TGT/etc/group" 2>/dev/null | head -n1)
   if [ -n "$polkit_gid" ]; then
@@ -3529,7 +3538,7 @@ verify_rootfs_privileges() {
 
   # Mandatory setuid entry points must be present, root-owned and 4755 before
   # the allowlist scan below ever gets a chance to see them.
-  for req in usr/bin/sudo usr/bin/su; do
+  for req in usr/bin/sudo usr/bin/su usr/bin/pkexec; do
     if [ ! -f "$root/$req" ] || [ -L "$root/$req" ]; then
       echo "iso: required setuid binary /$req is missing" >&2
       return 1
@@ -3775,6 +3784,15 @@ build_iso() {
     chmod 4755 "$TGT/usr/bin/su"
   else
     echo "iso: no /usr/bin/su in the tree; 'su' would fall through to a busybox applet" >&2
+    exit 1
+  fi
+  # pkexec is the GUI's fixed privilege bridge. A cache restore or the find
+  # chown above strips setuid, so pin root ownership and 4755 before hashing.
+  if [ -e "$TGT/usr/bin/pkexec" ]; then
+    chown 0:0 "$TGT/usr/bin/pkexec"
+    chmod 4755 "$TGT/usr/bin/pkexec"
+  else
+    echo "iso: no /usr/bin/pkexec in the tree; the Copper Veil GUI cannot elevate" >&2
     exit 1
   fi
   for pf in common-auth common-account common-session common-password; do
@@ -4072,6 +4090,21 @@ build_iso() {
     fi
   done
   echo "  iso: /usr/bin/su is 4755 root:root and its PAM includes are on the disc"
+
+  # pkexec is the only privilege bridge the unprivileged Copper Veil GUI uses.
+  # Read its mode and ownership back from the disc, not from the staging tree.
+  xorriso -osirrox on -indev "$OUT/copper.iso" \
+      -extract /usr/bin/pkexec "$ex/pkexec" >/dev/null 2>&1 || true
+  if [ "$(stat -c '%a' "$ex/pkexec" 2>/dev/null)" != "4755" ]; then
+    echo "iso: /usr/bin/pkexec in the ISO is mode $(stat -c '%a' "$ex/pkexec" 2>/dev/null || echo 'missing'), not 4755" >&2
+    echo "iso: the Copper Veil GUI would be unable to elevate" >&2
+    exit 1
+  fi
+  if [ "$(stat -c '%u:%g' "$ex/pkexec" 2>/dev/null)" != "0:0" ]; then
+    echo "iso: /usr/bin/pkexec in the ISO is owned by $(stat -c '%u:%g' "$ex/pkexec" 2>/dev/null || echo 'missing'), not 0:0" >&2
+    exit 1
+  fi
+  echo "  iso: /usr/bin/pkexec is 4755 root:root, on the disc"
 
   # polkit's helper, same readback discipline. Missing is allowed only when the
   # image has no polkitd at all; present-but-not-setuid is the failure that

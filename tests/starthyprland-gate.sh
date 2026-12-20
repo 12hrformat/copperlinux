@@ -374,6 +374,9 @@ W="$TMP/wrap"
 mkdir -p "$W"
 echo
 echo "=== case: Copper Veil wrapper for Hyprland ==="
+# Host environments may export HYPRLAND_CONFIG; clear it so only the explicit
+# override case below exercises a pre-set value.
+unset HYPRLAND_CONFIG
 
 # A fresh home: the seeded config stays untouched and the wrapper is created.
 H1="$W/home1"; rm -rf "$H1"; mkdir -p "$H1"

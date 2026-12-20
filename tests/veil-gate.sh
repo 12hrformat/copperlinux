@@ -652,7 +652,7 @@ req "CLI ledger uses flock, 1 MiB rotation limit and 11 TSV fields" "$CLI" \
     'printf '\''%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n'\'''
 req "CLI strict policy schema v1 and passwd lookup" "$CLI" \
     'version=1' \
-    'owner=[A-Za-z_][A-Za-z0-9_.-]*' \
+    'owner=[A-Za-z0-9_.-]+' \
     'network=(none|local|internet)' \
     'persistence=(persistent|ephemeral)' \
     'scope=strict' \
@@ -866,14 +866,42 @@ lease_expiry() { run_cli lease show "$1"; sed -n 's/^expires_at=//p' "$OUT"; }
 LANDLOCK_OK=0; LL_ABI=; LL_WHY="exec helper unavailable"
 if [ "$HELPERS_BUILT" = 1 ]; then
     run_cap "$L/copper-veil-exec" --check
-    LL_ABI=$(sed -n 's/^landlock_abi=//p' "$OUT")
-    if [ "$RC" = 0 ] && grep -qxF 'landlock_scopes=abstract-unix-socket,signal' "$OUT" \
-       && printf '%s' "$LL_ABI" | grep -qE '^[0-9]+$' && [ "$LL_ABI" -ge 6 ]; then
+    _ll_rc=$RC
+    _ll_first=$(sed -n '1p' "$OUT")
+    _ll_second=$(sed -n '2p' "$OUT")
+    _ll_extra=$(sed -n '3p' "$OUT")
+    _ll_abi=${_ll_second#landlock_abi=}
+    _ll_shape=bad
+    if [ "$_ll_first" = "landlock_scopes=abstract-unix-socket,signal" ] \
+       && [ -z "$_ll_extra" ]; then
+        if [ -z "$_ll_second" ]; then
+            _ll_shape=none
+        elif [ "$_ll_second" = "landlock_abi=$_ll_abi" ] \
+             && case "$_ll_abi" in
+                    ''|0*|*[!0-9]*) false ;;
+                    *) [ "${#_ll_abi}" -le 12 ] ;;
+                esac; then
+            _ll_shape=abi
+        fi
+    fi
+    if [ "$_ll_rc" = 0 ] && [ "$_ll_shape" = abi ] && [ "$_ll_abi" -ge 6 ]; then
+        LL_ABI=$_ll_abi
         LANDLOCK_OK=1
         ok "Landlock probe: ABI $LL_ABI >= 6, scopes abstract-unix-socket,signal"
-    else
-        LL_WHY="Landlock ABI ${LL_ABI:-unavailable} is below 6 or helper --check failed (rc=$RC)"
+    elif [ "$_ll_rc" = 0 ] && [ "$_ll_shape" = abi ] && [ "$_ll_abi" -lt 6 ]; then
+        LL_ABI=$_ll_abi
+        LL_WHY="Landlock ABI $_ll_abi is below 6 (helper reported success)"
         skipn "Landlock probe: ABI >= 6 and scopes" "$LL_WHY"
+    elif [ "$_ll_rc" = 125 ] \
+         && { [ "$_ll_shape" = none ] \
+              || { [ "$_ll_shape" = abi ] && [ "$_ll_abi" -lt 6 ]; }; }; then
+        LL_ABI=$_ll_abi
+        LL_WHY="Landlock unavailable (helper rc=125${LL_ABI:+, ABI $LL_ABI below 6})"
+        skipn "Landlock probe: ABI >= 6 and scopes" "$LL_WHY"
+    else
+        LL_ABI=
+        LL_WHY="Landlock probe failed unexpectedly: rc=$_ll_rc out=$(head -c 200 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|')"
+        bad "Landlock probe: helper reports ABI >= 6 and scopes cleanly" "$LL_WHY"
     fi
 fi
 
@@ -1160,10 +1188,21 @@ else
 fi
 
 run_cli create persist --user "$OWNER" --network none --persistence persistent
-if [ "$RC" = 0 ] && out_eq "name=persist root=$S/domains/persist owner=$OWNER network=none persistence=persistent"; then
+PERSIST_ID=$(cat -- "$S/domains/persist/.copper-id" 2>/dev/null)
+if [ "$RC" = 0 ] && printf '%s' "$PERSIST_ID" | grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+   && out_eq "name=persist root=$S/domains/persist owner=$OWNER network=none persistence=persistent id=$PERSIST_ID"; then
     ok "create persistent domain persists exact policy and prints summary"
 else
     bad "create persistent domain persists exact policy and prints summary" "rc=$RC out=$(cat "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|')"
+fi
+check_mode "persistent domain .copper-id is root:root 0600" "$S/domains/persist/.copper-id" "0:0 600"
+if [ -f "$S/domains/persist/.copper-id" ] && [ ! -L "$S/domains/persist/.copper-id" ] \
+   && [ "$(wc -c < "$S/domains/persist/.copper-id" | tr -d ' ')" = 37 ] \
+   && [ -n "$PERSIST_ID" ] \
+   && [ "$(cat -- "$S/domains/persist/.copper-id")" = "$PERSIST_ID" ]; then
+    ok "persistent domain identity file is a 37-byte canonical UUID line"
+else
+    bad "persistent domain identity file is a 37-byte canonical UUID line" "id='$PERSIST_ID' bytes=$(wc -c < "$S/domains/persist/.copper-id" 2>/dev/null | tr -d ' ')"
 fi
 if row_ok "domain.create|persist|-|none|persistent|-|-|-|ok|owner=$OWNER"; then
     ok "create appends domain.create ledger row with 11 TSV fields"
@@ -1194,7 +1233,7 @@ else
 fi
 
 run_cli show persist
-_expect_show=$(printf 'name=persist\nroot=%s\nworkspace=%s\nowner=%s\nnetwork=none\npersistence=persistent\nlive_leases=0' "$S/domains/persist" "$W/persist" "$OWNER")
+_expect_show=$(printf 'name=persist\nroot=%s\nworkspace=%s\nowner=%s\nnetwork=none\npersistence=persistent\nlive_leases=0\nid=%s' "$S/domains/persist" "$W/persist" "$OWNER" "$PERSIST_ID")
 if [ "$RC" = 0 ] && out_eq "$_expect_show"; then
     ok "show reports domain paths, policy and live_leases=0"
 else
@@ -1207,7 +1246,7 @@ else
     bad "policy command prints the stored strict policy" "rc=$RC out=$(cat "$OUT" | tr '\n' '|')"
 fi
 run_cli list
-if [ "$RC" = 0 ] && out_eq "name=persist root=$S/domains/persist owner=$OWNER network=none persistence=persistent"; then
+if [ "$RC" = 0 ] && out_eq "name=persist root=$S/domains/persist owner=$OWNER network=none persistence=persistent id=$PERSIST_ID"; then
     ok "list shows persist with policy fields"
 else
     bad "list shows persist with policy fields" "rc=$RC out=$(cat "$OUT" | tr '\n' '|')"
@@ -1689,7 +1728,8 @@ mount_has_mp() { awk -v mp="$1" '$5 == mp { found = 1 } END { exit(found ? 0 : 1
 mount_is_tmpfs() { awk -v mp="$1" '$5 == mp { for (i=1;i<=NF;i++) if ($i=="-" && $(i+1)=="tmpfs") f=1 } END { exit(f ? 0 : 1) }' /proc/self/mountinfo; }
 if [ "$TMPFS_OK" = 1 ]; then
     run_cli create eph --user "$OWNER" --network local --persistence ephemeral
-    if [ "$RC" = 0 ] && out_eq "name=eph root=$R/domains/eph owner=$OWNER network=local persistence=ephemeral" \
+    EPH_ID=$(cat -- "$R/domains/eph/.copper-id" 2>/dev/null)
+    if [ "$RC" = 0 ] && out_eq "name=eph root=$R/domains/eph owner=$OWNER network=local persistence=ephemeral id=$EPH_ID" \
        && row_ok "domain.create|eph|-|local|ephemeral|-|-|-|ok|owner=$OWNER"; then
         ok "create ephemeral domain prints root under run dir and logs domain.create"
     else
@@ -2566,7 +2606,8 @@ if command -v busybox >/dev/null 2>&1; then
         fi
     fi
     bbx_cli create bbx --user "$OWNER" --network none --persistence persistent
-    if [ "$RC" = 0 ] && out_eq "name=bbx root=$S/domains/bbx owner=$OWNER network=none persistence=persistent" \
+    BBX_ID=$(cat -- "$S/domains/bbx/.copper-id" 2>/dev/null)
+    if [ "$RC" = 0 ] && out_eq "name=bbx root=$S/domains/bbx owner=$OWNER network=none persistence=persistent id=$BBX_ID" \
        && row_ok "domain.create|bbx|-|none|persistent|-|-|-|ok|owner=$OWNER"; then
         ok "busybox sh CLI create persists domain and logs domain.create"
     else
@@ -3289,7 +3330,9 @@ EOF
             ok "seccomp filter probe injects ENOSYS into a real syscall"
             SECCOMP_OK=1
         else
-            skip_seccomp "seccomp filter unavailable here (probe rc=$RC err=$(head -c 160 "$ERR" | tr '\n' '|'))"
+            bad "seccomp filter probe injects ENOSYS into a real syscall" \
+                "probe did not observe ENOSYS: rc=$RC err=$(head -c 160 "$ERR" | tr '\n' '|')"
+            skip_seccomp "seccomp injection probe failed unexpectedly (rc=$RC)"
         fi
     fi
 fi
@@ -3830,8 +3873,9 @@ else
 fi
 
 run_rot create rot --user "$OWNER" --network none --persistence persistent
+ROT_ID=$(cat -- "$ROT_S/domains/rot/.copper-id" 2>/dev/null)
 if [ "$RC" = 0 ] \
-   && out_eq "name=rot root=$ROT_S/domains/rot owner=$OWNER network=none persistence=persistent"; then
+   && out_eq "name=rot root=$ROT_S/domains/rot owner=$OWNER network=none persistence=persistent id=$ROT_ID"; then
     ok "create dedicated rotation-test domain rot"
 else
     bad "create dedicated rotation-test domain rot" "rc=$RC out=$(head -c 160 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|')"
@@ -3953,7 +3997,7 @@ snap_expect_usage "snapshot abc is a usage error (rc 2, empty stdout)" abc
 snap_expect_usage "snapshot -1 is a usage error (rc 2, empty stdout)" -1
 snap_expect_usage "snapshot with two counts is a usage error (rc 2, empty stdout)" 50 60
 
-printf 'snapshot=1\n@status\nstate_dir=%s\nrun_dir=%s\nworkspace=%s\nlib=%s\ndomains=0\nleases=0\nledger_bytes=0\nledger_events=0\nlandlock=unavailable\nlandlock_scopes=unavailable\n@domains\n@leases\n@ledger\n' \
+printf 'snapshot=1\n@status\nstate_dir=%s\nrun_dir=%s\nworkspace=%s\nlib=%s\ndomains=0\nleases=0\nledger_bytes=0\nledger_events=0\nledger_pending=0\nlandlock=unavailable\nlandlock_scopes=unavailable\n@domains\n@leases\n@ledger\n' \
     "$SN_S" "$SN_R" "$SN_W" "$SN_L" > "$CAP/snap-fresh-expect.txt"
 run_snap snapshot
 if [ "$RC" = 1 ] && [ ! -s "$ERR" ] && cmp -s "$OUT" "$CAP/snap-fresh-expect.txt" \
@@ -4009,6 +4053,9 @@ else
     printf 'version=1\nowner=%s\nnetwork=local\npersistence=ephemeral\nscope=strict\n' "$OWNER" > "$SN_R/domains/beta/policy"
     chown 0:0 "$SN_R/domains/beta/policy"
     chmod 600 "$SN_R/domains/beta/policy"
+    cat /proc/sys/kernel/random/uuid > "$SN_R/domains/beta/.copper-id"
+    chown 0:0 "$SN_R/domains/beta/.copper-id"
+    chmod 600 "$SN_R/domains/beta/.copper-id"
     ok "snapshot fixture: staged root-owned ephemeral domain beta (tmpfs mount unavailable)"
 fi
 
@@ -4054,9 +4101,10 @@ if [ "$_sn_rc_full" = 1 ] && [ "$(snap_tmp_count "$SN_BASE")" = 0 ] \
         NR == 8 && index($0, "leases=") != 1 { bad = 1 }
         NR == 9 && index($0, "ledger_bytes=") != 1 { bad = 1 }
         NR == 10 && index($0, "ledger_events=") != 1 { bad = 1 }
-        NR == 11 && $0 != "landlock=unavailable" { bad = 1 }
-        NR == 12 && $0 != "landlock_scopes=unavailable" { bad = 1 }
-        NR == 13 && $0 != "@domains" { bad = 1 }
+        NR == 11 && $0 != "ledger_pending=0" { bad = 1 }
+        NR == 12 && $0 != "landlock=unavailable" { bad = 1 }
+        NR == 13 && $0 != "landlock_scopes=unavailable" { bad = 1 }
+        NR == 14 && $0 != "@domains" { bad = 1 }
         END { exit bad }
       ' "$CAP/snap-full.txt" \
    && grep -qF "id=$SN_L2 domain=beta state=issued network=local persistence=ephemeral owner=$OWNER reusable=yes expires_at=" "$CAP/snap-sec-leases.txt"; then
@@ -4088,14 +4136,15 @@ if [ "$(sed -n 's/^domains=//p' "$CAP/snap-full.txt")" = 2 ] \
    && [ "$(sed -n 's/^leases=//p' "$CAP/snap-full.txt")" = 2 ] \
    && [ "$(sed -n 's/^ledger_bytes=//p' "$CAP/snap-full.txt")" = "$_sn_bytes" ] \
    && [ "$(sed -n 's/^ledger_events=//p' "$CAP/snap-full.txt")" = "$_sn_events" ] \
+   && [ "$(sed -n 's/^ledger_pending=//p' "$CAP/snap-full.txt")" = 0 ] \
    && [ "$(wc -l < "$CAP/snap-sec-domains.txt" | tr -d ' ')" = 2 ] \
    && [ "$(wc -l < "$CAP/snap-sec-leases.txt" | tr -d ' ')" = 2 ] \
    && [ "$(wc -l < "$CAP/snap-sec-ledger.txt" | tr -d ' ')" = "$_sn_events" ] \
-   && [ "$(wc -l < "$CAP/snap-full.txt" | tr -d ' ')" = $((15 + 2 + 2 + _sn_events)) ]; then
-    ok "snapshot @status counts, ledger bytes/events and total line count match validated state"
+   && [ "$(wc -l < "$CAP/snap-full.txt" | tr -d ' ')" = $((16 + 2 + 2 + _sn_events)) ]; then
+    ok "snapshot @status counts, ledger bytes/events, pending=0 and total line count match validated state"
 else
-    bad "snapshot @status counts, ledger bytes/events and total line count match validated state" \
-        "domains=$(sed -n 's/^domains=//p' "$CAP/snap-full.txt") leases=$(sed -n 's/^leases=//p' "$CAP/snap-full.txt") bytes=$(sed -n 's/^ledger_bytes=//p' "$CAP/snap-full.txt")/$_sn_bytes events=$(sed -n 's/^ledger_events=//p' "$CAP/snap-full.txt")/$_sn_events lines=$(wc -l < "$CAP/snap-full.txt" | tr -d ' ')"
+    bad "snapshot @status counts, ledger bytes/events, pending=0 and total line count match validated state" \
+        "domains=$(sed -n 's/^domains=//p' "$CAP/snap-full.txt") leases=$(sed -n 's/^leases=//p' "$CAP/snap-full.txt") bytes=$(sed -n 's/^ledger_bytes=//p' "$CAP/snap-full.txt")/$_sn_bytes events=$(sed -n 's/^ledger_events=//p' "$CAP/snap-full.txt")/$_sn_events pending=$(sed -n 's/^ledger_pending=//p' "$CAP/snap-full.txt") lines=$(wc -l < "$CAP/snap-full.txt" | tr -d ' ')"
 fi
 
 run_snap snapshot 2
@@ -4190,12 +4239,14 @@ fi
 snap_fixture() {
     _sfx=$1
     rm -rf -- "$_sfx"
-    mkdir -p -- "$_sfx/state/domains" "$_sfx/state/ledger" \
+    mkdir -p -- "$_sfx/state/domains" "$_sfx/state/ledger/pending" \
         "$_sfx/run/leases" "$_sfx/run/domains" "$_sfx/ws" "$_sfx/lib"
-    chown 0:0 "$_sfx" "$_sfx/state" "$_sfx/state/domains" "$_sfx/state/ledger" \
+    chown 0:0 "$_sfx" "$_sfx/state" "$_sfx/state/domains" \
+        "$_sfx/state/ledger" "$_sfx/state/ledger/pending" \
         "$_sfx/run" "$_sfx/run/leases" "$_sfx/run/domains" "$_sfx/ws" "$_sfx/lib"
     chmod 711 "$_sfx" "$_sfx/ws"
-    chmod 700 "$_sfx/state" "$_sfx/state/domains" "$_sfx/state/ledger" \
+    chmod 700 "$_sfx/state" "$_sfx/state/domains" \
+        "$_sfx/state/ledger" "$_sfx/state/ledger/pending" \
         "$_sfx/run" "$_sfx/run/leases" "$_sfx/run/domains"
     chmod 755 "$_sfx/lib"
 }
@@ -4209,12 +4260,15 @@ snap_fix_domain() { # dir area name persistence [network]
         "$OWNER" "$_sfd_net" "$_sfd_pers" > "$_sfd_root/policy"
     chown 0:0 "$_sfd_root/policy"
     chmod 600 "$_sfd_root/policy"
+    cat /proc/sys/kernel/random/uuid > "$_sfd_root/.copper-id"
+    chown 0:0 "$_sfd_root/.copper-id"
+    chmod 600 "$_sfd_root/.copper-id"
 }
 snap_fix_lease() { # dir uuid [state]
     _sfl_dir=$1; _sfl_id=$2; _sfl_state=${3:-issued}
     _sfl_now=$(date +%s)
     _sfl_exp=$((_sfl_now + 3600))
-    if [ "$_sfl_state" = "active" ]; then
+    if [ "$_sfl_state" = "active" ] || [ "$_sfl_state" = "revoking" ]; then
         _sfl_claimed=$_sfl_now
         _sfl_unit="copper-veil-$_sfl_id"
     else
@@ -4227,11 +4281,14 @@ snap_fix_lease() { # dir uuid [state]
         "$_sfl_claimed" "$_sfl_unit" "$_sfl_file" > "$_sfl_file"
     chown 0:0 "$_sfl_file"
     chmod 600 "$_sfl_file"
-    if [ "$_sfl_state" = "active" ]; then
-        printf 'active %s %s\n' "$_sfl_id" "$_sfl_exp" > "$_sfl_file.gate"
-    else
-        printf 'closed\n' > "$_sfl_file.gate"
-    fi
+    case "$_sfl_state" in
+        active)
+            printf 'active %s %s\n' "$_sfl_id" "$_sfl_exp" > "$_sfl_file.gate" ;;
+        revoking|revoked)
+            printf 'revoked\n' > "$_sfl_file.gate" ;;
+        *)
+            printf 'closed\n' > "$_sfl_file.gate" ;;
+    esac
     chown 0:0 "$_sfl_file.gate"
     chmod 644 "$_sfl_file.gate"
 }
@@ -4369,6 +4426,1128 @@ snap_fixture "$_C"; snap_fix_ledger "$_C"
 snap_valid_row > "$_C/state/ledger/events.log.1"
 chown 0:0 "$_C/state/ledger/events.log.1"; chmod 644 "$_C/state/ledger/events.log.1"
 snap_expect_reject "snapshot rejects a rotation archive .1 with mode 0644" "$_C"
+
+# ================================================================ landlock probe
+echo
+echo "=== landlock_probe: exact helper reply, degraded reporting and output bounds"
+
+tree_sig() { # dir
+    (
+        cd "$1" 2>/dev/null || exit 1
+        find . -printf '%y %m %U:%G %p %l\n' | LC_ALL=C sort
+        find . -type f -exec sha256sum -- {} + | LC_ALL=C sort
+    )
+}
+
+ll_install_exec() { # dir body
+    _lie_dir=$1
+    _lie_body=$2
+    printf '#!/bin/sh\n%s\n' "$_lie_body" > "$_lie_dir/lib/copper-veil-exec" || return 1
+    chown 0:0 "$_lie_dir/lib/copper-veil-exec" || return 1
+    chmod 0755 "$_lie_dir/lib/copper-veil-exec" || return 1
+    return 0
+}
+
+ll_check() { # label dir want_rc abi_line scopes_line
+    _lck_label=$1; _lck_dir=$2; _lck_want_rc=$3; _lck_abi=$4; _lck_scopes=$5
+    _lck_want_status=$(printf 'state_dir=%s\nrun_dir=%s\nworkspace=%s\nlib=%s\ndomains=0\nleases=0\nledger_bytes=0\nledger_events=0\n%s\n%s' \
+        "$_lck_dir/state" "$_lck_dir/run" "$_lck_dir/ws" "$_lck_dir/lib" \
+        "$_lck_abi" "$_lck_scopes")
+    _lck_want_snap=$(printf 'snapshot=1\n@status\nstate_dir=%s\nrun_dir=%s\nworkspace=%s\nlib=%s\ndomains=0\nleases=0\nledger_bytes=0\nledger_events=0\nledger_pending=0\n%s\n%s\n@domains\n@leases\n@ledger' \
+        "$_lck_dir/state" "$_lck_dir/run" "$_lck_dir/ws" "$_lck_dir/lib" \
+        "$_lck_abi" "$_lck_scopes")
+    run_alt "$_lck_dir/state" "$_lck_dir/run" "$_lck_dir/ws" "$_lck_dir/lib" status
+    _lck_src=$RC; _lck_sout=$(cat -- "$OUT"); _lck_serr=$(head -c 160 "$ERR" | tr '\n' '|')
+    run_alt "$_lck_dir/state" "$_lck_dir/run" "$_lck_dir/ws" "$_lck_dir/lib" snapshot 50
+    _lck_nrc=$RC; _lck_nout=$(cat -- "$OUT"); _lck_ntmp=$(snap_tmp_count "$_lck_dir")
+    if [ "$_lck_src" = "$_lck_want_rc" ] && [ "$_lck_sout" = "$_lck_want_status" ] \
+       && [ "$_lck_nrc" = "$_lck_want_rc" ] && [ "$_lck_nout" = "$_lck_want_snap" ] \
+       && [ "$_lck_ntmp" = 0 ]; then
+        ok "$_lck_label"
+    else
+        bad "$_lck_label" \
+            "status_rc=$_lck_src/$_lck_want_rc snap_rc=$_lck_nrc/$_lck_want_rc status=$(printf '%s' "$_lck_sout" | tr '\n' '|') snap=$(printf '%s' "$_lck_nout" | tr '\n' '|') tmp=$_lck_ntmp err=$_lck_serr"
+    fi
+}
+
+_LL="$BASE/ll-valid"
+snap_fixture "$_LL"
+if ll_install_exec "$_LL" "printf 'landlock_scopes=abstract-unix-socket,signal\\nlandlock_abi=6\\n'"; then
+    ll_check "landlock_probe accepts exact rc0 reply ABI 6 in status and snapshot" \
+        "$_LL" 0 "landlock_abi=6" "landlock_scopes=abstract-unix-socket,signal"
+else
+    bad "landlock_probe accepts exact rc0 reply ABI 6 in status and snapshot" "cannot install fake exec helper"
+fi
+
+_LL="$BASE/ll-crash"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" 'kill -KILL $$'
+ll_check "landlock_probe treats a crashed helper as degraded without echoing scopes" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=unavailable"
+
+_LL="$BASE/ll-reversed"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock_abi=6\\nlandlock_scopes=abstract-unix-socket,signal\\n'"
+ll_check "landlock_probe rejects reversed helper line order as degraded" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=abstract-unix-socket,signal"
+
+_LL="$BASE/ll-extra"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock_scopes=abstract-unix-socket,signal\\nlandlock_abi=6\\nextra\\n'"
+ll_check "landlock_probe rejects an extra helper output line as degraded" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=abstract-unix-socket,signal"
+
+_LL="$BASE/ll-abi5"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock_scopes=abstract-unix-socket,signal\\nlandlock_abi=5\\n'"
+ll_check "landlock_probe treats ABI 5 below requirement as degraded" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=abstract-unix-socket,signal"
+
+_LL="$BASE/ll-abi-leading-zero"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock_scopes=abstract-unix-socket,signal\\nlandlock_abi=06\\n'"
+ll_check "landlock_probe rejects non-canonical ABI spelling with leading zero" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=abstract-unix-socket,signal"
+
+_LL="$BASE/ll-abi-13-digits"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock_scopes=abstract-unix-socket,signal\\nlandlock_abi=1234567890123\\n'"
+ll_check "landlock_probe rejects a 13-digit ABI number as degraded" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=abstract-unix-socket,signal"
+
+_LL="$BASE/ll-rc1-valid-lines"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock_scopes=abstract-unix-socket,signal\\nlandlock_abi=6\\n'; exit 1"
+ll_check "landlock_probe treats exact valid lines with rc1 as degraded" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=abstract-unix-socket,signal"
+
+_LL="$BASE/ll-degraded-safe"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock=unavailable\\nlandlock_scopes=abstract-unix-socket,signal\\n'; exit 1"
+ll_check "landlock_probe echoes bounded safe scopes from a degraded helper" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=abstract-unix-socket,signal"
+
+_LL="$BASE/ll-unsafe-scopes"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock_scopes=bad;rm\\n'; exit 1"
+ll_check "landlock_probe replaces unsafe scopes containing ';' and 'rm' with unavailable" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=unavailable"
+
+_LL="$BASE/ll-space-scopes"
+snap_fixture "$_LL"
+ll_install_exec "$_LL" "printf 'landlock_scopes=has space\\n'; exit 1"
+ll_check "landlock_probe replaces scopes containing spaces with unavailable" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=unavailable"
+
+_LL="$BASE/ll-long-scopes"
+snap_fixture "$_LL"
+_LL_LONG=$(printf 'a%.0s' {1..257})
+ll_install_exec "$_LL" "printf 'landlock_scopes=%s\\n' '$_LL_LONG'; exit 1"
+ll_check "landlock_probe replaces scopes longer than 256 bytes with unavailable" \
+    "$_LL" 1 "landlock=unavailable" "landlock_scopes=unavailable"
+
+# ================================================================ pending journal
+echo
+echo "=== ledger reconcile and pending journal: verification, archival, clear and corruption"
+
+pend_id() { printf '00000000-0000-4000-8000-0000000000%02x' "$1"; }
+pend_domid() { printf '10000000-0000-4000-8000-0000000000%02x' "$1"; }
+
+pend_add() { # dir id phase event domain network persistence name size sha detail domain_id root workspace target uid gid boot
+    _pa_dir=$1
+    _pa_id=$2
+    shift 2
+    _pa_file="$_pa_dir/state/ledger/pending/$_pa_id"
+    printf 'version=1\nid=%s\nphase=%s\nevent=%s\ndomain=%s\nnetwork=%s\npersistence=%s\nname=%s\nsize=%s\nsha256=%s\nresult=ok\ndetail=%s\ndomain_id=%s\nroot=%s\nworkspace=%s\ntarget=%s\nuid=%s\ngid=%s\nboot_id=%s\n' \
+        "$_pa_id" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
+        "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" > "$_pa_file" || return 1
+    chown 0:0 "$_pa_file" || return 1
+    chmod 600 "$_pa_file" || return 1
+    return 0
+}
+
+pend_fix_root() { # root id
+    _pfr_root=$1
+    _pfr_id=$2
+    mkdir -p -- "$_pfr_root/inbox" || return 1
+    chown 0:0 "$_pfr_root" || return 1
+    chmod 711 "$_pfr_root" || return 1
+    printf '%s\n' "$_pfr_id" > "$_pfr_root/.copper-id" || return 1
+    chown 0:0 "$_pfr_root/.copper-id" || return 1
+    chmod 600 "$_pfr_root/.copper-id" || return 1
+    chown "$OWNER_ID" "$_pfr_root/inbox" || return 1
+    chmod 700 "$_pfr_root/inbox" || return 1
+    return 0
+}
+
+pend_row_sig() { # ledger_file
+    awk -F'\t' 'NF == 11 { s = $2; for (i = 3; i <= 11; i++) s = s "|" $i; print s }' "$1" \
+        | LC_ALL=C sort
+}
+
+P_R="$BASE/pend-rich"
+snap_fixture "$P_R"
+ll_install_exec "$P_R" "printf 'landlock_scopes=abstract-unix-socket,signal\\nlandlock_abi=6\\n'"
+P_BOOT=$(cat /proc/sys/kernel/random/boot_id)
+P_OTHER_BOOT=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+if [ "$P_BOOT" = "$P_OTHER_BOOT" ]; then
+    P_OTHER_BOOT=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
+fi
+P_ZERO_SHA=$(printf '0%.0s' {1..64})
+
+# 001: handoff intent, target absent, destination identity matches -> uncommitted
+_p_root="$P_R/pdata/domains/hs001"
+pend_fix_root "$_p_root" "$(pend_domid 1)"
+pend_add "$P_R" "$(pend_id 1)" intent handoff.copy hs001 none persistent \
+    note001.txt - - from=src001 "$(pend_domid 1)" "$_p_root" - \
+    "$_p_root/inbox/note001.txt" "$OWNER_UID" "$OWNER_GID" -
+
+# 002: handoff intent, target present -> unverifiable
+_p_root="$P_R/pdata/domains/hs002"
+pend_fix_root "$_p_root" "$(pend_domid 2)"
+printf 'present target 002\n' > "$_p_root/inbox/note002.txt"
+chown "$OWNER_ID" "$_p_root/inbox/note002.txt"; chmod 600 "$_p_root/inbox/note002.txt"
+pend_add "$P_R" "$(pend_id 2)" intent handoff.copy hs002 none persistent \
+    note002.txt - - from=src002 "$(pend_domid 2)" "$_p_root" - \
+    "$_p_root/inbox/note002.txt" "$OWNER_UID" "$OWNER_GID" -
+
+# 003: handoff published, verified target -> committed, appended
+_p_root="$P_R/pdata/domains/hs003"
+pend_fix_root "$_p_root" "$(pend_domid 3)"
+_p_tgt="$_p_root/inbox/note003.txt"
+printf 'handoff committed content 003\n' > "$_p_tgt"
+chown "$OWNER_ID" "$_p_tgt"; chmod 600 "$_p_tgt"
+P_SIZE3=$(wc -c < "$_p_tgt" | tr -d ' ')
+P_SHA3=$(sha256sum -- "$_p_tgt" | awk '{print $1}')
+pend_add "$P_R" "$(pend_id 3)" published handoff.copy hs003 none persistent \
+    note003.txt "$P_SIZE3" "$P_SHA3" from=src003 "$(pend_domid 3)" "$_p_root" - \
+    "$_p_tgt" "$OWNER_UID" "$OWNER_GID" -
+
+# 004: handoff published, row already in archive .1 -> committed, duplicate
+_p_root="$P_R/pdata/domains/hs004"
+pend_fix_root "$_p_root" "$(pend_domid 4)"
+_p_tgt="$_p_root/inbox/note004.txt"
+printf 'handoff duplicate archive 004\n' > "$_p_tgt"
+chown "$OWNER_ID" "$_p_tgt"; chmod 600 "$_p_tgt"
+P_SIZE4=$(wc -c < "$_p_tgt" | tr -d ' ')
+P_SHA4=$(sha256sum -- "$_p_tgt" | awk '{print $1}')
+pend_add "$P_R" "$(pend_id 4)" published handoff.copy hs004 none persistent \
+    note004.txt "$P_SIZE4" "$P_SHA4" from=src004 "$(pend_domid 4)" "$_p_root" - \
+    "$_p_tgt" "$OWNER_UID" "$OWNER_GID" -
+
+# 005: handoff published, target digest does not match -> unverifiable
+_p_root="$P_R/pdata/domains/hs005"
+pend_fix_root "$_p_root" "$(pend_domid 5)"
+_p_tgt="$_p_root/inbox/note005.txt"
+printf 'handoff wrong sha 005\n' > "$_p_tgt"
+chown "$OWNER_ID" "$_p_tgt"; chmod 600 "$_p_tgt"
+P_SIZE5=$(wc -c < "$_p_tgt" | tr -d ' ')
+pend_add "$P_R" "$(pend_id 5)" published handoff.copy hs005 none persistent \
+    note005.txt "$P_SIZE5" "$P_ZERO_SHA" from=src005 "$(pend_domid 5)" "$_p_root" - \
+    "$_p_tgt" "$OWNER_UID" "$OWNER_GID" -
+
+# 006: destroy intent, original root identity still present -> uncommitted
+_p_root="$P_R/pdata/domains/ds006"
+_p_ws="$P_R/pws/ds006"
+pend_fix_root "$_p_root" "$(pend_domid 6)"
+mkdir -p -- "$_p_ws"; chown 0:0 "$_p_ws"; chmod 711 "$_p_ws"
+pend_add "$P_R" "$(pend_id 6)" intent domain.destroy ds006 none persistent \
+    - - - removed "$(pend_domid 6)" "$_p_root" "$_p_ws" - - - -
+
+# 007: destroy intent, root and workspace absent -> committed, appended
+_p_root="$P_R/pdata/domains/ds007"
+_p_ws="$P_R/pws/ds007"
+pend_add "$P_R" "$(pend_id 7)" intent domain.destroy ds007 none persistent \
+    - - - removed "$(pend_domid 7)" "$_p_root" "$_p_ws" - - - -
+
+# 008: destroy intent, matching row already in active log -> committed, duplicate
+_p_root="$P_R/pdata/domains/deldup"
+_p_ws="$P_R/pws/deldup"
+pend_add "$P_R" "$(pend_id 8)" intent domain.destroy deldup none persistent \
+    - - - removed "$(pend_domid 8)" "$_p_root" "$_p_ws" - - - -
+
+# 009: destroy intent, root replaced with a different valid identity -> committed, appended
+_p_root="$P_R/pdata/domains/ds009"
+_p_ws="$P_R/pws/ds009"
+pend_fix_root "$_p_root" "$(pend_domid 15)"
+pend_add "$P_R" "$(pend_id 9)" intent domain.destroy ds009 none persistent \
+    - - - removed "$(pend_domid 9)" "$_p_root" "$_p_ws" - - - -
+
+# 00a: destroy intent, root absent but workspace remains -> unverifiable
+_p_root="$P_R/pdata/domains/dsws"
+_p_ws="$P_R/pws/dsws"
+mkdir -p -- "$_p_ws"; chown 0:0 "$_p_ws"; chmod 711 "$_p_ws"
+pend_add "$P_R" "$(pend_id 10)" intent domain.destroy dsws none persistent \
+    - - - removed "$(pend_domid 10)" "$_p_root" "$_p_ws" - - - -
+
+# 00b: vanish intent, current boot, root and workspace absent -> committed, appended
+_p_root="$P_R/pdata/edomains/vn001"
+_p_ws="$P_R/pws/vn001"
+pend_add "$P_R" "$(pend_id 11)" intent domain.vanish vn001 none ephemeral \
+    - - - unmounted-and-removed "$(pend_domid 11)" "$_p_root" "$_p_ws" - - - "$P_BOOT"
+
+# 00c: vanish intent, original ephemeral root identity still present -> uncommitted
+_p_root="$P_R/pdata/edomains/vn002"
+_p_ws="$P_R/pws/vn002"
+pend_fix_root "$_p_root" "$(pend_domid 12)"
+mkdir -p -- "$_p_ws"; chown 0:0 "$_p_ws"; chmod 711 "$_p_ws"
+pend_add "$P_R" "$(pend_id 12)" intent domain.vanish vn002 none ephemeral \
+    - - - unmounted-and-removed "$(pend_domid 12)" "$_p_root" "$_p_ws" - - - "$P_BOOT"
+
+# 00d: vanish intent from an earlier boot -> unverifiable
+_p_root="$P_R/pdata/edomains/vn003"
+_p_ws="$P_R/pws/vn003"
+pend_add "$P_R" "$(pend_id 13)" intent domain.vanish vn003 none ephemeral \
+    - - - unmounted-and-removed "$(pend_domid 13)" "$_p_root" "$_p_ws" - - - "$P_OTHER_BOOT"
+
+# 00e: vanish intent, row already in archive .1 -> committed, duplicate
+_p_root="$P_R/pdata/edomains/vdup"
+_p_ws="$P_R/pws/vdup"
+pend_add "$P_R" "$(pend_id 14)" intent domain.vanish vdup none ephemeral \
+    - - - unmounted-and-removed "$(pend_domid 14)" "$_p_root" "$_p_ws" - - - "$P_BOOT"
+
+printf '1797700000\tdomain.destroy\tdeldup\t-\tnone\tpersistent\t-\t-\t-\tok\tremoved\n' \
+    > "$P_R/state/ledger/events.log"
+printf '1797700001\thandoff.copy\ths004\t-\tnone\tpersistent\tnote004.txt\t%s\t%s\tok\tfrom=src004\n1797700002\tdomain.vanish\tvdup\t-\tnone\tephemeral\t-\t-\t-\tok\tunmounted-and-removed\n' \
+    "$P_SIZE4" "$P_SHA4" > "$P_R/state/ledger/events.log.1"
+chown 0:0 "$P_R/state/ledger/events.log" "$P_R/state/ledger/events.log.1"
+chmod 600 "$P_R/state/ledger/events.log" "$P_R/state/ledger/events.log.1"
+
+run_alt "$P_R/state" "$P_R/run" "$P_R/ws" "$P_R/lib" snapshot 50
+if [ "$RC" = 0 ] && grep -qxF 'ledger_pending=14' "$OUT" \
+   && grep -qxF 'ledger_events=1' "$OUT" && [ "$(snap_tmp_count "$P_R")" = 0 ]; then
+    ok "snapshot validates and counts 14 pending journal entries"
+else
+    bad "snapshot validates and counts 14 pending journal entries" \
+        "rc=$RC pending=$(grep '^ledger_pending=' "$OUT" | tr '\n' '|') events=$(grep '^ledger_events=' "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|') tmp=$(snap_tmp_count "$P_R")"
+fi
+
+P_ARCH_EVENTS=$(sed -n '1,5p' "$P_R/state/ledger/events.log")
+P_ARCH_SHA=$(sha256sum -- "$P_R/state/ledger/events.log.1" | awk '{print $1}')
+
+run_alt "$P_R/state" "$P_R/run" "$P_R/ws" "$P_R/lib" ledger reconcile
+P_REC1_RC=$RC
+P_REC1_OUT=$(cat -- "$OUT")
+P_REC1_ERR=$(head -c 200 "$ERR" | tr '\n' '|')
+if [ "$P_REC1_RC" = 0 ] \
+   && [ "$P_REC1_OUT" = "reconcile pending=14 committed=7 uncommitted=3 unverifiable=4 appended=4 duplicate=3" ] \
+   && [ -z "$P_REC1_ERR" ]; then
+    ok "first ledger reconcile reports exact counts for 14 pending entries"
+else
+    bad "first ledger reconcile reports exact counts for 14 pending entries" \
+        "rc=$P_REC1_RC out=$(printf '%s' "$P_REC1_OUT" | tr '\n' '|') err=$P_REC1_ERR"
+fi
+
+_p_want_remain=$(printf '%s\n' "$(pend_id 2)" "$(pend_id 5)" "$(pend_id 10)" "$(pend_id 13)" \
+    | LC_ALL=C sort | tr '\n' ' ')
+_p_got_remain=$(find "$P_R/state/ledger/pending" -mindepth 1 -maxdepth 1 -printf '%f\n' \
+    | LC_ALL=C sort | tr '\n' ' ')
+if [ "$_p_got_remain" = "$_p_want_remain" ]; then
+    ok "reconcile removes committed and uncommitted entries and leaves only the four unverifiable ids"
+else
+    bad "reconcile removes committed and uncommitted entries and leaves only the four unverifiable ids" \
+        "got='$_p_got_remain' want='$_p_want_remain'"
+fi
+
+_p_expect_sig=$(printf '%s\n' \
+    'domain.destroy|deldup|-|none|persistent|-|-|-|ok|removed' \
+    "handoff.copy|hs003|-|none|persistent|note003.txt|$P_SIZE3|$P_SHA3|ok|from=src003" \
+    'domain.destroy|ds007|-|none|persistent|-|-|-|ok|removed' \
+    'domain.destroy|ds009|-|none|persistent|-|-|-|ok|removed' \
+    'domain.vanish|vn001|-|none|ephemeral|-|-|-|ok|unmounted-and-removed' \
+    | LC_ALL=C sort)
+_p_got_sig=$(pend_row_sig "$P_R/state/ledger/events.log")
+if [ "$(wc -l < "$P_R/state/ledger/events.log" | tr -d ' ')" = 5 ] \
+   && [ "$_p_got_sig" = "$_p_expect_sig" ] \
+   && [ "$(sha256sum -- "$P_R/state/ledger/events.log.1" | awk '{print $1}')" = "$P_ARCH_SHA" ] \
+   && [ "$(wc -l < "$P_R/state/ledger/events.log.1" | tr -d ' ')" = 2 ] \
+   && [ "$(find "$P_R/state/ledger" -maxdepth 1 -name '.pending.tmp.*' -print | wc -l | tr -d ' ')" = 0 ]; then
+    ok "reconcile appends exactly the four missing rows, preserves archive .1 and removes pending entries"
+else
+    bad "reconcile appends exactly the four missing rows, preserves archive .1 and removes pending entries" \
+        "lines=$(wc -l < "$P_R/state/ledger/events.log" | tr -d ' ') sig=$(printf '%s\n' "$_p_got_sig" | tr '\n' ';') arch_same=$([ "$(sha256sum -- "$P_R/state/ledger/events.log.1" | awk '{print $1}')" = "$P_ARCH_SHA" ] && echo yes || echo no)"
+fi
+
+run_alt "$P_R/state" "$P_R/run" "$P_R/ws" "$P_R/lib" ledger reconcile
+P_REC2_RC=$RC
+P_REC2_OUT=$(cat -- "$OUT")
+_p_got_remain2=$(find "$P_R/state/ledger/pending" -mindepth 1 -maxdepth 1 -printf '%f\n' \
+    | LC_ALL=C sort | tr '\n' ' ')
+if [ "$P_REC2_RC" = 0 ] \
+   && [ "$P_REC2_OUT" = "reconcile pending=4 committed=0 uncommitted=0 unverifiable=4 appended=0 duplicate=0" ] \
+   && [ "$_p_got_remain2" = "$_p_want_remain" ] \
+   && [ "$(wc -l < "$P_R/state/ledger/events.log" | tr -d ' ')" = 5 ] \
+   && [ "$(pend_row_sig "$P_R/state/ledger/events.log")" = "$_p_expect_sig" ]; then
+    ok "second reconcile is idempotent: four unverifiable entries remain and no rows are added"
+else
+    bad "second reconcile is idempotent: four unverifiable entries remain and no rows are added" \
+        "rc=$P_REC2_RC out=$(printf '%s' "$P_REC2_OUT" | tr '\n' '|') remain='$_p_got_remain2' lines=$(wc -l < "$P_R/state/ledger/events.log" | tr -d ' ')"
+fi
+
+run_alt "$P_R/state" "$P_R/run" "$P_R/ws" "$P_R/lib" ledger clear --yes
+if [ "$RC" = 0 ] && out_eq "ledger cleared" \
+   && [ -d "$P_R/state/ledger/pending" ] && [ ! -L "$P_R/state/ledger/pending" ] \
+   && [ "$(stat -c '%u:%g %a' "$P_R/state/ledger/pending")" = "0:0 700" ] \
+   && [ "$(find "$P_R/state/ledger/pending" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' ')" = 0 ] \
+   && [ -f "$P_R/state/ledger/events.log" ] && [ ! -L "$P_R/state/ledger/events.log" ] \
+   && [ ! -s "$P_R/state/ledger/events.log" ] \
+   && [ "$(stat -c '%u:%g %a' "$P_R/state/ledger/events.log")" = "0:0 600" ] \
+   && [ ! -e "$P_R/state/ledger/events.log.1" ] && [ ! -L "$P_R/state/ledger/events.log.1" ] \
+   && [ "$(find "$P_R/state/ledger" -maxdepth 1 -name '.pending.tmp.*' -print | wc -l | tr -d ' ')" = 0 ]; then
+    ok "ledger clear removes archives and pending entries and recreates an empty root:root 0600 log"
+else
+    bad "ledger clear removes archives and pending entries and recreates an empty root:root 0600 log" \
+        "rc=$RC out=$(head -c 120 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|') pending=$(find "$P_R/state/ledger/pending" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ') log=$(stat -c '%u:%g %a %s' "$P_R/state/ledger/events.log" 2>/dev/null) .1=$([ -e "$P_R/state/ledger/events.log.1" ] || [ -L "$P_R/state/ledger/events.log.1" ] && echo present || echo absent)"
+fi
+
+pend_corrupt_base() { # dir root
+    _pcb_dir=$1
+    snap_fixture "$_pcb_dir"
+    printf '1797700000\tdomain.create\tkeep\t-\tnone\tpersistent\t-\t-\t-\tok\towner=fixture\n' \
+        > "$_pcb_dir/state/ledger/events.log"
+    chown 0:0 "$_pcb_dir/state/ledger/events.log"
+    chmod 600 "$_pcb_dir/state/ledger/events.log"
+    pend_fix_root "$_pcb_dir/pkeep" "$(pend_domid 1)" || return 1
+    pend_add "$_pcb_dir" "$(pend_id 1)" intent domain.destroy keep none persistent \
+        - - - removed "$(pend_domid 1)" "$_pcb_dir/pkeep" "$_pcb_dir/ws/keep" - - - - || return 1
+    return 0
+}
+
+expect_corrupt_reject() { # label dir
+    _ecr_label=$1
+    _ecr_dir=$2
+    _ecr_before=$(tree_sig "$_ecr_dir/state/ledger")
+    _ecr_ok=1
+    _ecr_why=
+    for _ecr_cmd in reconcile clear snapshot; do
+        case "$_ecr_cmd" in
+            reconcile) run_alt "$_ecr_dir/state" "$_ecr_dir/run" "$_ecr_dir/ws" "$_ecr_dir/lib" ledger reconcile ;;
+            clear) run_alt "$_ecr_dir/state" "$_ecr_dir/run" "$_ecr_dir/ws" "$_ecr_dir/lib" ledger clear --yes ;;
+            snapshot) run_alt "$_ecr_dir/state" "$_ecr_dir/run" "$_ecr_dir/ws" "$_ecr_dir/lib" snapshot 50 ;;
+        esac
+        _ecr_rc=$RC
+        _ecr_out=$(wc -c < "$OUT" | tr -d ' ')
+        _ecr_err=$(wc -c < "$ERR" | tr -d ' ')
+        _ecr_tmp=$(find "$_ecr_dir/state" -maxdepth 1 \
+            \( -name '.snapshot.tmp.*' -o -name '.pending.tmp.*' \) -print | wc -l | tr -d ' ')
+        if [ "$_ecr_rc" != 1 ] || [ "$_ecr_out" != 0 ] || [ "$_ecr_err" = 0 ] \
+           || [ "$_ecr_tmp" != 0 ]; then
+            _ecr_ok=0
+            _ecr_why="$_ecr_why $_ecr_cmd(rc=$_ecr_rc out_bytes=$_ecr_out err_bytes=$_ecr_err tmp=$_ecr_tmp)"
+        fi
+    done
+    _ecr_after=$(tree_sig "$_ecr_dir/state/ledger")
+    if [ "$_ecr_before" != "$_ecr_after" ]; then
+        _ecr_ok=0
+        _ecr_why="$_ecr_why ledger-tree-changed"
+    fi
+    if [ "$_ecr_ok" = 1 ]; then
+        ok "$_ecr_label"
+    else
+        bad "$_ecr_label" "$_ecr_why"
+    fi
+}
+
+_pc="$BASE/pend-corrupt-mode"
+pend_corrupt_base "$_pc"
+chmod 644 "$_pc/state/ledger/pending/$(pend_id 1)"
+expect_corrupt_reject "pending mode 0644 fails reconcile, clear and snapshot closed without side effects" "$_pc"
+
+_pc="$BASE/pend-corrupt-extra-line"
+pend_corrupt_base "$_pc"
+printf 'extra=1\n' >> "$_pc/state/ledger/pending/$(pend_id 1)"
+expect_corrupt_reject "pending entry with an extra 20th line fails reconcile, clear and snapshot closed" "$_pc"
+
+_pc="$BASE/pend-corrupt-symlink"
+pend_corrupt_base "$_pc"
+mv -- "$_pc/state/ledger/pending/$(pend_id 1)" "$_pc/pending-real"
+chown 0:0 "$_pc/pending-real"; chmod 600 "$_pc/pending-real"
+ln -s "$_pc/pending-real" "$_pc/state/ledger/pending/$(pend_id 1)"
+expect_corrupt_reject "symlinked pending entry fails reconcile, clear and snapshot closed" "$_pc"
+
+_pc="$BASE/pend-corrupt-name"
+pend_corrupt_base "$_pc"
+mv -- "$_pc/state/ledger/pending/$(pend_id 1)" "$_pc/state/ledger/pending/not-a-uuid"
+expect_corrupt_reject "pending entry with a non-UUID filename fails reconcile, clear and snapshot closed" "$_pc"
+
+_pc="$BASE/pend-corrupt-ledger-archive"
+snap_fixture "$_pc"
+printf '1797700000\tdomain.create\tkeep\t-\tnone\tpersistent\t-\t-\t-\tok\towner=fixture\n' \
+    > "$_pc/state/ledger/events.log"
+printf '1797700001\tdomain.create\tkeep\t-\tnone\tpersistent\t-\t-\t-\tbogus\towner=fixture\n' \
+    > "$_pc/state/ledger/events.log.1"
+chown 0:0 "$_pc/state/ledger/events.log" "$_pc/state/ledger/events.log.1"
+chmod 600 "$_pc/state/ledger/events.log" "$_pc/state/ledger/events.log.1"
+expect_corrupt_reject "invalid row in archive .1 fails reconcile, clear and snapshot closed" "$_pc"
+
+# ================================================================ domain identity
+echo
+echo "=== domain identity: immutable UUID files, optional ID checks and strict identity failures"
+
+ID_DIR="$BASE/identity"
+snap_fixture "$ID_DIR"
+ll_install_exec "$ID_DIR" "printf 'landlock_scopes=abstract-unix-socket,signal\\nlandlock_abi=6\\n'"
+ID_CALLS="$ID_DIR/handoff.calls"
+: > "$ID_CALLS"
+chown 0:0 "$ID_CALLS"
+chmod 600 "$ID_CALLS"
+{
+    cat <<'ID_HANDOFF_EOF'
+#!/bin/sh
+id_dir='@ID_DIR@'
+log="$id_dir/handoff.calls"
+printf '%s\n' "$*" >> "$log" || exit 2
+[ "$#" -eq 3 ] || exit 2
+from=$1
+to=$2
+name=$3
+[ -f "$from/outbox/$name" ] || exit 3
+[ -d "$to/inbox" ] || exit 4
+cp -- "$from/outbox/$name" "$to/inbox/$name" || exit 5
+chown '@OWNER_ID@' "$to/inbox/$name" || exit 6
+chmod 600 "$to/inbox/$name" || exit 7
+size=$(wc -c < "$to/inbox/$name" | tr -d ' ') || exit 8
+sha=$(sha256sum -- "$to/inbox/$name" | awk '{print $1}') || exit 9
+printf 'ok name=%s size=%s sha256=%s\n' "$name" "$size" "$sha"
+ID_HANDOFF_EOF
+} | sed -e "s|@ID_DIR@|$ID_DIR|g" -e "s|@OWNER_ID@|$OWNER_ID|g" \
+    > "$ID_DIR/lib/copper-veil-handoff"
+chown 0:0 "$ID_DIR/lib/copper-veil-handoff"
+chmod 0755 "$ID_DIR/lib/copper-veil-handoff"
+
+run_id() {
+    run_alt "$ID_DIR/state" "$ID_DIR/run" "$ID_DIR/ws" "$ID_DIR/lib" "$@"
+}
+id_pending_count() {
+    find "$ID_DIR/state/ledger/pending" -mindepth 1 -maxdepth 1 -print 2>/dev/null \
+        | wc -l | tr -d ' '
+}
+id_row_ok() {
+    tail -n 1 -- "$ID_DIR/state/ledger/events.log" 2>/dev/null | awk -F'\t' -v want="$1" '
+        {
+            if (NF != 11) exit 1
+            t = $2
+            for (i = 3; i <= 11; i++) t = t "|" $i
+            exit !(($1 ~ /^[0-9]+$/) && t == want)
+        }'
+}
+check_id_file() { # label path id
+    if [ -f "$2" ] && [ ! -L "$2" ] \
+       && [ "$(stat -c '%u:%g %a' "$2" 2>/dev/null)" = "0:0 600" ] \
+       && [ "$(wc -c < "$2" | tr -d ' ')" = 37 ] \
+       && [ "$(tail -c 1 -- "$2" | od -An -tx1 | tr -d ' \n')" = 0a ] \
+       && printf '%s' "$3" | grep -qE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+       && [ "$(cat -- "$2")" = "$3" ]; then
+        ok "$1"
+    else
+        bad "$1" "path=$2 mode=$(stat -c '%u:%g %a' "$2" 2>/dev/null) bytes=$(wc -c < "$2" 2>/dev/null | tr -d ' ') id='$3'"
+    fi
+}
+id_expect_usage() { # label args...
+    _ieu_label=$1; shift
+    run_id "$@"
+    if [ "$RC" = 2 ] && [ ! -s "$OUT" ] && [ -s "$ERR" ]; then
+        ok "$_ieu_label"
+    else
+        bad "$_ieu_label" "rc=$RC out=$(head -c 160 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|')"
+    fi
+}
+id_expect_mismatch() { # label expected_stderr args...
+    _iem_label=$1; _iem_err=$2; shift 2
+    _iem_before=$(tree_sig "$ID_DIR")
+    run_id "$@"
+    _iem_after=$(tree_sig "$ID_DIR")
+    if [ "$RC" = 1 ] && [ ! -s "$OUT" ] \
+       && [ "$(tail -n 1 -- "$ERR")" = "$_iem_err" ] \
+       && [ "$_iem_before" = "$_iem_after" ] \
+       && [ "$(id_pending_count)" = 0 ] && [ ! -s "$ID_CALLS" ]; then
+        ok "$_iem_label"
+    else
+        bad "$_iem_label" "rc=$RC out=$(head -c 160 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|') tree_same=$([ "$_iem_before" = "$_iem_after" ] && echo yes || echo no) pending=$(id_pending_count) calls=$(wc -c < "$ID_CALLS" | tr -d ' ')"
+    fi
+}
+
+run_id create idsrc --user "$OWNER" --network none --persistence persistent
+ID_SRC_ID=$(cat -- "$ID_DIR/state/domains/idsrc/.copper-id" 2>/dev/null)
+if [ "$RC" = 0 ] && [ -n "$ID_SRC_ID" ] \
+   && out_eq "name=idsrc root=$ID_DIR/state/domains/idsrc owner=$OWNER network=none persistence=persistent id=$ID_SRC_ID"; then
+    ok "create idsrc prints summary including the new domain id"
+else
+    bad "create idsrc prints summary including the new domain id" "rc=$RC out=$(head -c 240 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|')"
+fi
+check_id_file "idsrc .copper-id is root:root 0600, 37 bytes, canonical lowercase UUID + LF" \
+    "$ID_DIR/state/domains/idsrc/.copper-id" "$ID_SRC_ID"
+
+run_id create iddst --user "$OWNER" --network none --persistence persistent
+ID_DST_ID=$(cat -- "$ID_DIR/state/domains/iddst/.copper-id" 2>/dev/null)
+if [ "$RC" = 0 ] && [ -n "$ID_DST_ID" ] \
+   && out_eq "name=iddst root=$ID_DIR/state/domains/iddst owner=$OWNER network=none persistence=persistent id=$ID_DST_ID"; then
+    ok "create iddst prints summary including the new domain id"
+else
+    bad "create iddst prints summary including the new domain id" "rc=$RC out=$(head -c 240 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|')"
+fi
+check_id_file "iddst .copper-id is root:root 0600, 37 bytes, canonical lowercase UUID + LF" \
+    "$ID_DIR/state/domains/iddst/.copper-id" "$ID_DST_ID"
+if [ -n "$ID_SRC_ID" ] && [ -n "$ID_DST_ID" ] && [ "$ID_SRC_ID" != "$ID_DST_ID" ]; then
+    ok "freshly created domains receive distinct UUID identities"
+else
+    bad "freshly created domains receive distinct UUID identities" "src='$ID_SRC_ID' dst='$ID_DST_ID'"
+fi
+
+ID_EPH_ID=
+if [ "$TMPFS_OK" = 1 ]; then
+    run_id create ideph --user "$OWNER" --network none --persistence ephemeral
+    ID_EPH_ID=$(cat -- "$ID_DIR/run/domains/ideph/.copper-id" 2>/dev/null)
+    if [ "$RC" = 0 ] && [ -n "$ID_EPH_ID" ] \
+       && out_eq "name=ideph root=$ID_DIR/run/domains/ideph owner=$OWNER network=none persistence=ephemeral id=$ID_EPH_ID"; then
+        ok "create ephemeral ideph prints summary including the new domain id"
+    else
+        bad "create ephemeral ideph prints summary including the new domain id" "rc=$RC out=$(head -c 240 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|')"
+    fi
+    check_id_file "ideph .copper-id is root:root 0600, 37 bytes, canonical lowercase UUID + LF" \
+        "$ID_DIR/run/domains/ideph/.copper-id" "$ID_EPH_ID"
+fi
+
+run_id list
+_id_list_ok=1
+grep -qxF "name=idsrc root=$ID_DIR/state/domains/idsrc owner=$OWNER network=none persistence=persistent id=$ID_SRC_ID" "$OUT" || _id_list_ok=0
+grep -qxF "name=iddst root=$ID_DIR/state/domains/iddst owner=$OWNER network=none persistence=persistent id=$ID_DST_ID" "$OUT" || _id_list_ok=0
+if [ "$TMPFS_OK" = 1 ]; then
+    grep -qxF "name=ideph root=$ID_DIR/run/domains/ideph owner=$OWNER network=none persistence=ephemeral id=$ID_EPH_ID" "$OUT" || _id_list_ok=0
+fi
+if [ "$RC" = 0 ] && [ "$_id_list_ok" = 1 ]; then
+    ok "list appends the immutable domain id to every row"
+else
+    bad "list appends the immutable domain id to every row" "rc=$RC out=$(head -c 400 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|')"
+fi
+
+run_id show idsrc
+_id_show=$(printf 'name=idsrc\nroot=%s\nworkspace=%s\nowner=%s\nnetwork=none\npersistence=persistent\nlive_leases=0\nid=%s' \
+    "$ID_DIR/state/domains/idsrc" "$ID_DIR/ws/idsrc" "$OWNER" "$ID_SRC_ID")
+if [ "$RC" = 0 ] && [ "$(cat -- "$OUT")" = "$_id_show" ]; then
+    ok "show appends id=<uuid> last after the policy and lease fields"
+else
+    bad "show appends id=<uuid> last after the policy and lease fields" "rc=$RC out=$(head -c 320 "$OUT" | tr '\n' '|')"
+fi
+
+run_id snapshot 50
+cp -f -- "$OUT" "$CAP/id-snap.txt"; _id_snap_rc=$RC
+run_id list; cp -f -- "$OUT" "$CAP/id-list.txt"; _id_list_rc=$RC
+snap_section "$CAP/id-snap.txt" @domains > "$CAP/id-snap-domains.txt"
+if [ "$_id_snap_rc" = 0 ] && [ "$_id_list_rc" = 0 ] \
+   && grep -qxF 'ledger_pending=0' "$CAP/id-snap.txt" \
+   && cmp -s "$CAP/id-snap-domains.txt" "$CAP/id-list.txt" \
+   && grep -qF "id=$ID_SRC_ID" "$CAP/id-snap-domains.txt" \
+   && grep -qF "id=$ID_DST_ID" "$CAP/id-snap-domains.txt"; then
+    ok "snapshot validates identities, emits snapshot @domains rows with ids and ledger_pending=0"
+else
+    bad "snapshot validates identities, emits snapshot @domains rows with ids and ledger_pending=0" \
+        "snap_rc=$_id_snap_rc list_rc=$_id_list_rc pending=$(grep '^ledger_pending=' "$CAP/id-snap.txt" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|')"
+fi
+
+# Optional identity flags: usage errors (rc 2) for missing, duplicate and invalid UUIDs.
+id_expect_usage "set-network rejects --id without a value" set-network idsrc local --id
+id_expect_usage "set-network rejects duplicate --id" set-network idsrc local --id "$ID_SRC_ID" --id "$ID_SRC_ID"
+id_expect_usage "set-network rejects an invalid --id UUID" set-network idsrc local --id not-a-uuid
+id_expect_usage "destroy rejects --id without a value" destroy idsrc --yes --id
+id_expect_usage "destroy rejects duplicate --id" destroy idsrc --yes --id "$ID_SRC_ID" --id "$ID_SRC_ID"
+id_expect_usage "destroy rejects an invalid --id UUID" destroy idsrc --yes --id not-a-uuid
+id_expect_usage "vanish rejects --id without a value" vanish ideph --yes --id
+id_expect_usage "vanish rejects duplicate --id" vanish ideph --yes --id "$ID_SRC_ID" --id "$ID_SRC_ID"
+id_expect_usage "vanish rejects an invalid --id UUID" vanish ideph --yes --id not-a-uuid
+id_expect_usage "lease grant rejects --id without a value" lease grant idsrc --purpose idtest --duration 60 --id
+id_expect_usage "lease grant rejects duplicate --id" lease grant idsrc --purpose idtest --duration 60 --id "$ID_SRC_ID" --id "$ID_SRC_ID"
+id_expect_usage "lease grant rejects an invalid --id UUID" lease grant idsrc --purpose idtest --duration 60 --id not-a-uuid
+id_expect_usage "handoff rejects --from-id without a value" handoff --from idsrc --to iddst --name id.txt --yes --from-id
+id_expect_usage "handoff rejects duplicate --from-id" handoff --from idsrc --to iddst --name id.txt --yes --from-id "$ID_SRC_ID" --from-id "$ID_SRC_ID"
+id_expect_usage "handoff rejects an invalid --from-id UUID" handoff --from idsrc --to iddst --name id.txt --yes --from-id not-a-uuid
+id_expect_usage "handoff rejects --to-id without a value" handoff --from idsrc --to iddst --name id.txt --yes --to-id
+id_expect_usage "handoff rejects duplicate --to-id" handoff --from idsrc --to iddst --name id.txt --yes --to-id "$ID_DST_ID" --to-id "$ID_DST_ID"
+id_expect_usage "handoff rejects an invalid --to-id UUID" handoff --from idsrc --to iddst --name id.txt --yes --to-id not-a-uuid
+
+# Mismatched identity flags fail with rc 1 and no side effects, ledger rows or helper calls.
+ID_WRONG=11111111-1111-4111-8111-111111111111
+id_expect_mismatch "set-network rejects a mismatched --id without side effects" \
+    "copper-veil: domain idsrc identity mismatch" \
+    set-network idsrc local --id "$ID_WRONG"
+id_expect_mismatch "destroy rejects a mismatched --id without side effects" \
+    "copper-veil: domain idsrc identity mismatch" \
+    destroy idsrc --yes --id "$ID_WRONG"
+if [ "$TMPFS_OK" = 1 ]; then
+    id_expect_mismatch "vanish rejects a mismatched --id without side effects" \
+        "copper-veil: domain ideph identity mismatch" \
+        vanish ideph --yes --id "$ID_WRONG"
+else
+    skipn "vanish rejects a mismatched --id without side effects" "tmpfs mount unavailable"
+fi
+id_expect_mismatch "lease grant rejects a mismatched --id without side effects" \
+    "copper-veil: domain idsrc identity mismatch" \
+    lease grant idsrc --purpose mismatch --duration 60 --id "$ID_WRONG"
+id_expect_mismatch "handoff rejects a mismatched --from-id without side effects" \
+    "copper-veil: source domain idsrc identity mismatch" \
+    handoff --from idsrc --to iddst --name note.txt --yes \
+    --from-id "$ID_WRONG" --to-id "$ID_DST_ID"
+id_expect_mismatch "handoff rejects a mismatched --to-id without side effects" \
+    "copper-veil: destination domain iddst identity mismatch" \
+    handoff --from idsrc --to iddst --name note.txt --yes \
+    --from-id "$ID_SRC_ID" --to-id "$ID_WRONG"
+
+# Matching identity flags allow each mutation to proceed and record the expected row.
+run_id set-network idsrc local --id "$ID_SRC_ID"
+if [ "$RC" = 0 ] && out_eq "name=idsrc network=local result=ok" \
+   && id_row_ok "policy.modify|idsrc|-|local|persistent|-|-|-|ok|none>local" \
+   && [ "$(sed -n '3p' "$ID_DIR/state/domains/idsrc/policy")" = "network=local" ] \
+   && [ "$(id_pending_count)" = 0 ]; then
+    ok "matching --id allows set-network and records policy.modify"
+else
+    bad "matching --id allows set-network and records policy.modify" \
+        "rc=$RC out=$(head -c 200 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|')"
+fi
+
+run_id lease grant idsrc --purpose "identity grant" --duration 300 --id "$ID_SRC_ID"
+ID_LEASE=$(sed -n 's/^id=\([^ ]*\) .*/\1/p' "$OUT")
+ID_LEASE_EXP=$(sed -n 's/^expires_at=//p' "$ID_DIR/run/leases/$ID_LEASE" 2>/dev/null)
+if [ "$RC" = 0 ] && [ -n "$ID_LEASE" ] && [ -n "$ID_LEASE_EXP" ] \
+   && out_eq "id=$ID_LEASE domain=idsrc network=local persistence=persistent owner=$OWNER state=issued expires_at=$ID_LEASE_EXP reusable=no" \
+   && id_row_ok "lease.grant|idsrc|$ID_LEASE|local|persistent|-|-|-|ok|duration=300 reusable=no expires=$ID_LEASE_EXP" \
+   && [ "$(id_pending_count)" = 0 ]; then
+    ok "matching --id allows lease grant and records lease.grant"
+else
+    bad "matching --id allows lease grant and records lease.grant" \
+        "rc=$RC out=$(head -c 240 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|')"
+fi
+if [ -n "$ID_LEASE" ]; then
+    run_id lease revoke "$ID_LEASE"
+else
+    RC=1
+fi
+if [ "$RC" = 0 ] && out_eq "revoked id=$ID_LEASE domain=idsrc state=revoked" \
+   && id_row_ok "lease.revoke|idsrc|$ID_LEASE|local|persistent|-|-|-|ok|was=issued" \
+   && [ "$(cat -- "$ID_DIR/run/leases/$ID_LEASE.gate" 2>/dev/null)" = "revoked" ] \
+   && [ "$(id_pending_count)" = 0 ]; then
+    ok "lease revoke after matching --id grant settles the lease and records lease.revoke"
+else
+    bad "lease revoke after matching --id grant settles the lease and records lease.revoke" \
+        "rc=$RC out=$(head -c 200 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|')"
+fi
+
+ID_NOTE="$ID_DIR/state/domains/idsrc/outbox/note.txt"
+printf 'identity handoff payload\n' > "$ID_NOTE"
+chown "$OWNER_ID" "$ID_NOTE"
+chmod 600 "$ID_NOTE"
+ID_NOTE_SIZE=$(wc -c < "$ID_NOTE" | tr -d ' ')
+ID_NOTE_SHA=$(sha256sum -- "$ID_NOTE" | awk '{print $1}')
+run_id handoff --from idsrc --to iddst --name note.txt --yes \
+    --from-id "$ID_SRC_ID" --to-id "$ID_DST_ID"
+ID_TARGET="$ID_DIR/state/domains/iddst/inbox/note.txt"
+if [ "$RC" = 0 ] \
+   && out_eq "ok name=note.txt from=idsrc to=iddst size=$ID_NOTE_SIZE sha256=$ID_NOTE_SHA" \
+   && id_row_ok "handoff.copy|iddst|-|none|persistent|note.txt|$ID_NOTE_SIZE|$ID_NOTE_SHA|ok|from=idsrc" \
+   && [ -f "$ID_TARGET" ] && [ ! -L "$ID_TARGET" ] \
+   && [ "$(stat -c '%u:%g %a' "$ID_TARGET" 2>/dev/null)" = "$OWNER_ID 600" ] \
+   && [ "$(wc -c < "$ID_TARGET" | tr -d ' ')" = "$ID_NOTE_SIZE" ] \
+   && [ "$(sha256sum -- "$ID_TARGET" | awk '{print $1}')" = "$ID_NOTE_SHA" ] \
+   && [ "$(wc -l < "$ID_CALLS" | tr -d ' ')" = 1 ] \
+   && [ "$(id_pending_count)" = 0 ]; then
+    ok "matching --from-id/--to-id handoff copies exact bytes, sets owner 0600, logs handoff.copy and calls the helper once"
+else
+    bad "matching --from-id/--to-id handoff copies exact bytes, sets owner 0600, logs handoff.copy and calls the helper once" \
+        "rc=$RC out=$(head -c 240 "$OUT" | tr '\n' '|') err=$(head -c 240 "$ERR" | tr '\n' '|') target=$(stat -c '%F %u:%g %a' "$ID_TARGET" 2>/dev/null) calls=$(wc -l < "$ID_CALLS" | tr -d ' ') pending=$(id_pending_count)"
+fi
+
+run_id destroy idsrc --yes --id "$ID_SRC_ID"
+if [ "$RC" = 0 ] && out_eq "destroyed name=idsrc persistence=persistent" \
+   && id_row_ok "domain.destroy|idsrc|-|local|persistent|-|-|-|ok|removed" \
+   && [ ! -e "$ID_DIR/state/domains/idsrc" ] && [ ! -L "$ID_DIR/state/domains/idsrc" ] \
+   && [ ! -e "$ID_DIR/ws/idsrc" ] && [ ! -L "$ID_DIR/ws/idsrc" ] \
+   && [ "$(id_pending_count)" = 0 ]; then
+    ok "matching --id allows destroy, removes root/workspace and records domain.destroy"
+else
+    bad "matching --id allows destroy, removes root/workspace and records domain.destroy" \
+        "rc=$RC out=$(head -c 200 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|') pending=$(id_pending_count)"
+fi
+
+if [ "$TMPFS_OK" = 1 ]; then
+    run_id vanish ideph --yes --id "$ID_EPH_ID"
+    if [ "$RC" = 0 ] && out_eq "vanished name=ideph persistence=ephemeral" \
+       && id_row_ok "domain.vanish|ideph|-|none|ephemeral|-|-|-|ok|unmounted-and-removed" \
+       && [ ! -e "$ID_DIR/run/domains/ideph" ] && [ ! -L "$ID_DIR/run/domains/ideph" ] \
+       && [ ! -e "$ID_DIR/ws/ideph" ] && [ ! -L "$ID_DIR/ws/ideph" ] \
+       && [ "$(id_pending_count)" = 0 ]; then
+        ok "matching --id allows vanish, removes root/workspace and records domain.vanish"
+    else
+        bad "matching --id allows vanish, removes root/workspace and records domain.vanish" \
+            "rc=$RC out=$(head -c 200 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|') pending=$(id_pending_count)"
+    fi
+else
+    skipn "matching --id allows vanish, removes root/workspace and records domain.vanish" "tmpfs mount unavailable"
+fi
+
+# Malformed identity files and invalid policy owners make list and snapshot fail closed.
+id_expect_reject() { # label dir expected_stderr
+    _ier_label=$1; _ier_dir=$2; _ier_want=$3
+    _ier_ok=1; _ier_why=
+    run_alt "$_ier_dir/state" "$_ier_dir/run" "$_ier_dir/ws" "$_ier_dir/lib" list
+    _ier_lrc=$RC; _ier_lbytes=$(wc -c < "$OUT" | tr -d ' ')
+    if [ "$_ier_lrc" != 1 ] || [ "$_ier_lbytes" != 0 ] \
+       || [ "$(cat -- "$ERR")" != "$_ier_want" ]; then
+        _ier_ok=0
+        _ier_why="list(rc=$_ier_lrc out=$_ier_lbytes err=$(head -c 160 "$ERR" | tr '\n' '|'))"
+    fi
+    run_alt "$_ier_dir/state" "$_ier_dir/run" "$_ier_dir/ws" "$_ier_dir/lib" snapshot 50
+    _ier_src=$RC; _ier_sbytes=$(wc -c < "$OUT" | tr -d ' ')
+    _ier_tmp=$(snap_tmp_count "$_ier_dir")
+    if [ "$_ier_src" != 1 ] || [ "$_ier_sbytes" != 0 ] \
+       || [ "$(cat -- "$ERR")" != "$_ier_want" ] || [ "$_ier_tmp" != 0 ]; then
+        _ier_ok=0
+        _ier_why="$_ier_why snapshot(rc=$_ier_src out=$_ier_sbytes tmp=$_ier_tmp err=$(head -c 160 "$ERR" | tr '\n' '|'))"
+    fi
+    if [ "$_ier_ok" = 1 ]; then
+        ok "$_ier_label"
+    else
+        bad "$_ier_label" "$_ier_why"
+    fi
+}
+
+_id_err="copper-veil: domain keep: domain identity file is missing or invalid"
+_id_bad="$BASE/id-missing"
+snap_fixture "$_id_bad"; snap_fix_domain "$_id_bad" state keep persistent
+rm -f -- "$_id_bad/state/domains/keep/.copper-id"
+id_expect_reject "list and snapshot reject a missing .copper-id" "$_id_bad" "$_id_err"
+
+_id_bad="$BASE/id-mode"
+snap_fixture "$_id_bad"; snap_fix_domain "$_id_bad" state keep persistent
+chmod 644 "$_id_bad/state/domains/keep/.copper-id"
+id_expect_reject "list and snapshot reject a .copper-id with mode 0644" "$_id_bad" "$_id_err"
+
+_id_bad="$BASE/id-symlink"
+snap_fixture "$_id_bad"; snap_fix_domain "$_id_bad" state keep persistent
+cp -p -- "$_id_bad/state/domains/keep/.copper-id" "$_id_bad/external-id"
+chown 0:0 "$_id_bad/external-id"; chmod 600 "$_id_bad/external-id"
+rm -f -- "$_id_bad/state/domains/keep/.copper-id"
+ln -s "$_id_bad/external-id" "$_id_bad/state/domains/keep/.copper-id"
+id_expect_reject "list and snapshot reject a .copper-id symlink to a valid external identity" "$_id_bad" "$_id_err"
+
+_id_bad="$BASE/id-uppercase"
+snap_fixture "$_id_bad"; snap_fix_domain "$_id_bad" state keep persistent
+_id_orig=$(cat -- "$_id_bad/state/domains/keep/.copper-id")
+_id_upper=$(printf '%s' "$_id_orig" | tr 'abcdef' 'ABCDEF')
+printf '%s\n' "$_id_upper" > "$_id_bad/state/domains/keep/.copper-id"
+chown 0:0 "$_id_bad/state/domains/keep/.copper-id"; chmod 600 "$_id_bad/state/domains/keep/.copper-id"
+id_expect_reject "list and snapshot reject an uppercase .copper-id UUID" "$_id_bad" "$_id_err"
+
+_id_bad="$BASE/id-no-lf"
+snap_fixture "$_id_bad"; snap_fix_domain "$_id_bad" state keep persistent
+_id_orig=$(cat -- "$_id_bad/state/domains/keep/.copper-id")
+printf '%s' "$_id_orig" > "$_id_bad/state/domains/keep/.copper-id"
+chown 0:0 "$_id_bad/state/domains/keep/.copper-id"; chmod 600 "$_id_bad/state/domains/keep/.copper-id"
+id_expect_reject "list and snapshot reject a 36-byte .copper-id without a trailing LF" "$_id_bad" "$_id_err"
+
+_id_bad="$BASE/id-owner"
+snap_fixture "$_id_bad"; snap_fix_domain "$_id_bad" state keep persistent
+chown "$OWNER_ID" "$_id_bad/state/domains/keep/.copper-id"
+chmod 600 "$_id_bad/state/domains/keep/.copper-id"
+id_expect_reject "list and snapshot reject a non-root-owned .copper-id" "$_id_bad" "$_id_err"
+
+_id_bad="$BASE/id-bad-policy-owner"
+snap_fixture "$_id_bad"; snap_fix_domain "$_id_bad" state keep persistent
+printf 'version=1\nowner=bad;owner\nnetwork=none\npersistence=persistent\nscope=strict\n' \
+    > "$_id_bad/state/domains/keep/policy"
+chown 0:0 "$_id_bad/state/domains/keep/policy"
+chmod 600 "$_id_bad/state/domains/keep/policy"
+id_expect_reject "list and snapshot reject policy owner=bad;owner as schema v1 violation" \
+    "$_id_bad" "copper-veil: domain keep: policy file does not match schema v1"
+
+# ================================================================ revocation
+echo
+echo "=== lease revocation: confirmation, failure recording, retry and unit state machine"
+
+RV_DIR="$BASE/revoke"
+RV_S="$RV_DIR/state"; RV_R="$RV_DIR/run"; RV_W="$RV_DIR/ws"; RV_L="$RV_DIR/lib"
+RV_LID=22222222-2222-4222-8222-222222222222
+RV_CLI="$RV_DIR/copper-veil"
+RV_BIN="$RV_DIR/fakebin"
+RV_CTL="$RV_DIR/ctl"
+RV_CALLS="$RV_DIR/calls"
+
+rv_ctl() {
+    printf 'query=%s\nstop=%s\nkill=%s\n' "$1" "$2" "$3" > "$RV_CTL" || return 1
+    chown 0:0 "$RV_CTL" || return 1
+    chmod 600 "$RV_CTL" || return 1
+    return 0
+}
+rv_counts() {
+    awk '
+        $1 == "show" { s++ }
+        $1 == "stop" { p++ }
+        $1 == "kill" { k++ }
+        END { printf "show=%d stop=%d kill=%d", s + 0, p + 0, k + 0 }
+    ' "$RV_CALLS" 2>/dev/null
+}
+rv_prepare() { # lease_state query stop kill
+    snap_fixture "$RV_DIR"
+    snap_fix_lease "$RV_DIR" "$RV_LID" "$1"
+    mkdir -p -- "$RV_BIN" || return 1
+    {
+        printf '#!/bin/sh\nrv=%s\n' "'$RV_DIR'"
+        cat <<'RV_FAKE_EOF'
+printf '%s\n' "$*" >> "$rv/calls" || exit 1
+qmode=$(sed -n 's/^query=//p' "$rv/ctl")
+smode=$(sed -n 's/^stop=//p' "$rv/ctl")
+kmode=$(sed -n 's/^kill=//p' "$rv/ctl")
+set_query() {
+    while IFS= read -r _line; do
+        case "$_line" in
+            query=*) printf 'query=%s\n' "$1" ;;
+            *) printf '%s\n' "$_line" ;;
+        esac
+    done < "$rv/ctl" > "$rv/ctl.tmp.$$" || exit 1
+    mv -- "$rv/ctl.tmp.$$" "$rv/ctl" || exit 1
+}
+case "${1:-}" in
+    show)
+        case "$qmode" in
+            active) printf 'LoadState=loaded\nActiveState=active\n' ;;
+            inactive) printf 'LoadState=loaded\nActiveState=inactive\n' ;;
+            missing) printf 'LoadState=not-found\nActiveState=inactive\n' ;;
+            rc1-inactive)
+                printf 'LoadState=loaded\nActiveState=inactive\n'
+                exit 1 ;;
+            badline) printf 'LoadState=loaded\n' ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    stop)
+        case "$smode" in
+            fail) exit 1 ;;
+            stay-active) exit 0 ;;
+            to-stopped) set_query inactive ;;
+            to-missing) set_query missing ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    kill)
+        case "$kmode" in
+            fail) exit 1 ;;
+            stay-active) exit 0 ;;
+            to-stopped) set_query inactive ;;
+            to-missing) set_query missing ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    *) exit 1 ;;
+esac
+RV_FAKE_EOF
+    } > "$RV_BIN/systemctl"
+    chown 0:0 "$RV_BIN" "$RV_BIN/systemctl" || return 1
+    chmod 755 "$RV_BIN" "$RV_BIN/systemctl" || return 1
+    awk -v bin="$RV_BIN" '
+        NR == 11 && index($0, "PATH=") == 1 { $0 = "PATH=" bin ":" substr($0, 6) }
+        { print }
+    ' "$CLI" > "$RV_CLI" || return 1
+    chown 0:0 "$RV_CLI" || return 1
+    chmod 755 "$RV_CLI" || return 1
+    rv_ctl "$2" "$3" "$4" || return 1
+    : > "$RV_CALLS" || return 1
+    chown 0:0 "$RV_CALLS" || return 1
+    chmod 600 "$RV_CALLS" || return 1
+    return 0
+}
+run_rv() {
+    run_cap env COPPER_VEIL_STATE_DIR="$RV_S" COPPER_VEIL_RUN_DIR="$RV_R" \
+        COPPER_VEIL_WORKSPACE="$RV_W" COPPER_VEIL_LIB="$RV_L" \
+        "${CLI_RUN[@]}" "$RV_CLI" "$@"
+}
+rv_last_row_ok() {
+    tail -n 1 -- "$RV_S/ledger/events.log" 2>/dev/null | awk -F'\t' -v want="$1" '
+        {
+            if (NF != 11) exit 1
+            t = $2
+            for (i = 3; i <= 11; i++) t = t "|" $i
+            exit !(($1 ~ /^[0-9]+$/) && t == want)
+        }'
+}
+rv_field() { # field
+    sed -n "s/^$1=//p" "$RV_R/leases/$RV_LID" 2>/dev/null
+}
+rv_expect_fail() { # label query stop kill detail want_show want_stop want_kill
+    _ref_label=$1; _ref_q=$2; _ref_s=$3; _ref_k=$4; _ref_detail=$5
+    _ref_show=$6; _ref_stop=$7; _ref_kill=$8
+    if ! rv_prepare active "$_ref_q" "$_ref_s" "$_ref_k"; then
+        bad "$_ref_label" "rv_prepare failed"
+        return
+    fi
+    run_rv lease revoke "$RV_LID"
+    _ref_counts=$(rv_counts)
+    _ref_want_counts="show=$_ref_show stop=$_ref_stop kill=$_ref_kill"
+    _ref_claimed=$(rv_field claimed_at)
+    _ref_state=$(rv_field state)
+    _ref_unit=$(rv_field unit)
+    _ref_gate=$(cat -- "$RV_R/leases/$RV_LID.gate" 2>/dev/null)
+    _ref_claimed_ok=0
+    case "$_ref_claimed" in
+        ''|*[!0-9]*) ;;
+        *) _ref_claimed_ok=1 ;;
+    esac
+    _ref_want_err="copper-veil: lease $RV_LID revocation is not confirmed: $_ref_detail"
+    _ref_want_row="lease.revoke|keep|$RV_LID|none|persistent|-|-|-|failed|was=active $_ref_detail"
+    if [ "$RC" = 1 ] && [ ! -s "$OUT" ] \
+       && [ "$(cat -- "$ERR")" = "$_ref_want_err" ] \
+       && [ "$_ref_counts" = "$_ref_want_counts" ] \
+       && [ "$_ref_state" = "revoking" ] && [ "$_ref_claimed_ok" = 1 ] \
+       && [ "$_ref_unit" = "copper-veil-$RV_LID" ] \
+       && [ "$_ref_gate" = "revoked" ] \
+       && rv_last_row_ok "$_ref_want_row"; then
+        ok "$_ref_label"
+    else
+        bad "$_ref_label" "rc=$RC out=$(head -c 160 "$OUT" | tr '\n' '|') err=$(head -c 220 "$ERR" | tr '\n' '|') counts=$_ref_counts want=$_ref_want_counts state=$_ref_state unit=$_ref_unit claimed=$_ref_claimed gate=$_ref_gate row=$(tail -n 1 "$RV_S/ledger/events.log" 2>/dev/null | tr '\t' '|')"
+    fi
+}
+rv_expect_retry() { # label query stop kill want_show want_stop want_kill
+    _rer_label=$1; _rer_q=$2; _rer_s=$3; _rer_k=$4
+    _rer_show=$5; _rer_stop=$6; _rer_kill=$7
+    if ! rv_prepare revoking "$_rer_q" "$_rer_s" "$_rer_k"; then
+        bad "$_rer_label" "rv_prepare failed"
+        return
+    fi
+    run_rv lease revoke "$RV_LID"
+    _rer_counts=$(rv_counts)
+    _rer_want_counts="show=$_rer_show stop=$_rer_stop kill=$_rer_kill"
+    _rer_state=$(rv_field state)
+    _rer_claimed=$(rv_field claimed_at)
+    _rer_unit=$(rv_field unit)
+    _rer_gate=$(cat -- "$RV_R/leases/$RV_LID.gate" 2>/dev/null)
+    _rer_want_row="lease.revoke|keep|$RV_LID|none|persistent|-|-|-|ok|was=revoking"
+    if [ "$RC" = 0 ] \
+       && out_eq "revoked id=$RV_LID domain=keep state=revoked" \
+       && [ ! -s "$ERR" ] && [ "$_rer_counts" = "$_rer_want_counts" ] \
+       && [ "$_rer_state" = "revoked" ] && [ "$_rer_claimed" = "-" ] \
+       && [ "$_rer_unit" = "-" ] && [ "$_rer_gate" = "revoked" ] \
+       && rv_last_row_ok "$_rer_want_row"; then
+        ok "$_rer_label"
+    else
+        bad "$_rer_label" "rc=$RC out=$(head -c 200 "$OUT" | tr '\n' '|') err=$(head -c 220 "$ERR" | tr '\n' '|') counts=$_rer_counts want=$_rer_want_counts state=$_rer_state unit=$_rer_unit claimed=$_rer_claimed gate=$_rer_gate row=$(tail -n 1 "$RV_S/ledger/events.log" 2>/dev/null | tr '\t' '|')"
+    fi
+}
+
+rv_expect_fail "revocation fails closed when the initial state query exits nonzero" \
+    rc1-inactive stay-active stay-active query-failed 1 0 0
+rv_expect_fail "revocation fails closed on malformed state query output" \
+    badline stay-active stay-active query-failed 1 0 0
+rv_expect_fail "revocation fails closed and records stop-failed when stop fails" \
+    active fail stay-active stop-failed 1 1 0
+rv_expect_fail "revocation fails closed and records kill-failed when kill fails after ten active polls" \
+    active stay-active fail kill-failed 11 1 1
+rv_expect_fail "revocation fails closed and records still-active when stop and kill leave the unit active" \
+    active stay-active stay-active still-active 21 1 1
+
+rv_expect_retry "revoking lease retries to revoked when the unit is already inactive" \
+    inactive stay-active stay-active 2 0 0
+rv_expect_retry "revoking lease retries to revoked when stop transitions the unit to inactive" \
+    active to-stopped stay-active 3 1 0
+rv_expect_retry "revoking lease retries to revoked when kill transitions the unit to inactive" \
+    active stay-active to-stopped 13 1 1
+
+# ================================================================ pty helper proxy
+echo
+echo "=== pty helper: fixed stdio properties and --pty/--pipe rejection"
+
+if [ "$HELPERS_BUILT" = 1 ]; then
+    PTY_BIN="$BASE/fake-run-bin"
+    PTY_LOG="$BASE/fake-run.log"
+    mkdir -p -- "$PTY_BIN"
+    cat > "$PTY_BIN/systemd-run" <<'PTY_FAKE_EOF'
+#!/bin/sh
+{
+    printf 'argc=%s\n' "$#"
+    i=1
+    for a in "$@"; do
+        printf 'arg%s=%s\n' "$i" "$a"
+        i=$((i + 1))
+    done
+    printf 'rc=0\n'
+} >> "$FAKE_RUN_LOG"
+exit 0
+PTY_FAKE_EOF
+    chown 0:0 "$PTY_BIN" "$PTY_BIN/systemd-run"
+    chmod 755 "$PTY_BIN" "$PTY_BIN/systemd-run"
+    pty_run() {
+        rm -f -- "$PTY_LOG"
+        run_cap env PATH="$PTY_BIN:/usr/bin:/bin" FAKE_RUN_LOG="$PTY_LOG" \
+            "$L/copper-veil-pty" "$@"
+    }
+
+    pty_run -- --wait --unit=pty1 -- /bin/tool --pty
+    if [ "$RC" = 0 ] && [ ! -s "$OUT" ] && [ ! -s "$ERR" ] \
+       && [ -f "$PTY_LOG" ] && [ "$(wc -l < "$PTY_LOG" | tr -d ' ')" = 11 ] \
+       && [ "$(sed -n '1p' "$PTY_LOG")" = "argc=9" ] \
+       && [ "$(sed -n '2p' "$PTY_LOG")" = "arg1=--property=StandardInput=tty" ] \
+       && [ "$(sed -n '3p' "$PTY_LOG")" = "arg2=--property=StandardOutput=tty" ] \
+       && [ "$(sed -n '4p' "$PTY_LOG")" = "arg3=--property=StandardError=tty" ] \
+       && printf '%s\n' "$(sed -n '5p' "$PTY_LOG")" | grep -qE '^arg4=--property=TTYPath=/dev/pts/[0-9]+$' \
+       && [ "$(sed -n '6p' "$PTY_LOG")" = "arg5=--wait" ] \
+       && [ "$(sed -n '7p' "$PTY_LOG")" = "arg6=--unit=pty1" ] \
+       && [ "$(sed -n '8p' "$PTY_LOG")" = "arg7=--" ] \
+       && [ "$(sed -n '9p' "$PTY_LOG")" = "arg8=/bin/tool" ] \
+       && [ "$(sed -n '10p' "$PTY_LOG")" = "arg9=--pty" ] \
+       && [ "$(sed -n '11p' "$PTY_LOG")" = "rc=0" ]; then
+        ok "pty helper prepends four fixed stdio/TTYPath properties and preserves args after '--' including --pty"
+    else
+        bad "pty helper prepends four fixed stdio/TTYPath properties and preserves args after '--' including --pty" \
+            "rc=$RC out=$(head -c 160 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|') log=$(head -c 500 "$PTY_LOG" 2>/dev/null | tr '\n' '|')"
+    fi
+
+    pty_run -- --system --wait --unit=pipe1 -- /bin/tool --pipe --pty
+    if [ "$RC" = 0 ] && [ ! -s "$OUT" ] && [ ! -s "$ERR" ] \
+       && [ -f "$PTY_LOG" ] && [ "$(wc -l < "$PTY_LOG" | tr -d ' ')" = 13 ] \
+       && [ "$(sed -n '1p' "$PTY_LOG")" = "argc=11" ] \
+       && [ "$(sed -n '2p' "$PTY_LOG")" = "arg1=--property=StandardInput=tty" ] \
+       && [ "$(sed -n '3p' "$PTY_LOG")" = "arg2=--property=StandardOutput=tty" ] \
+       && [ "$(sed -n '4p' "$PTY_LOG")" = "arg3=--property=StandardError=tty" ] \
+       && printf '%s\n' "$(sed -n '5p' "$PTY_LOG")" | grep -qE '^arg4=--property=TTYPath=/dev/pts/[0-9]+$' \
+       && [ "$(sed -n '6p' "$PTY_LOG")" = "arg5=--system" ] \
+       && [ "$(sed -n '7p' "$PTY_LOG")" = "arg6=--wait" ] \
+       && [ "$(sed -n '8p' "$PTY_LOG")" = "arg7=--unit=pipe1" ] \
+       && [ "$(sed -n '9p' "$PTY_LOG")" = "arg8=--" ] \
+       && [ "$(sed -n '10p' "$PTY_LOG")" = "arg9=/bin/tool" ] \
+       && [ "$(sed -n '11p' "$PTY_LOG")" = "arg10=--pipe" ] \
+       && [ "$(sed -n '12p' "$PTY_LOG")" = "arg11=--pty" ] \
+       && [ "$(sed -n '13p' "$PTY_LOG")" = "rc=0" ]; then
+        ok "pty helper preserves --system, --wait, unit flags and both --pipe/--pty after the command delimiter"
+    else
+        bad "pty helper preserves --system, --wait, unit flags and both --pipe/--pty after the command delimiter" \
+            "rc=$RC out=$(head -c 160 "$OUT" | tr '\n' '|') err=$(head -c 160 "$ERR" | tr '\n' '|') log=$(head -c 600 "$PTY_LOG" 2>/dev/null | tr '\n' '|')"
+    fi
+
+    pty_run -- --wait --pty -- /bin/tool
+    if [ "$RC" = 2 ] && [ ! -s "$OUT" ] \
+       && [ "$(cat -- "$ERR")" = "copper-veil-pty: --pty/--pipe must not be passed to the proxy" ] \
+       && [ ! -e "$PTY_LOG" ]; then
+        ok "pty helper rejects --pty before the delimiter rc 2 with no systemd-run invocation"
+    else
+        bad "pty helper rejects --pty before the delimiter rc 2 with no systemd-run invocation" \
+            "rc=$RC out=$(head -c 160 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|') log_exists=$([ -e "$PTY_LOG" ] && echo yes || echo no)"
+    fi
+
+    pty_run -- --pipe
+    if [ "$RC" = 2 ] && [ ! -s "$OUT" ] \
+       && [ "$(cat -- "$ERR")" = "copper-veil-pty: --pty/--pipe must not be passed to the proxy" ] \
+       && [ ! -e "$PTY_LOG" ]; then
+        ok "pty helper rejects a bare --pipe rc 2 with no systemd-run invocation"
+    else
+        bad "pty helper rejects a bare --pipe rc 2 with no systemd-run invocation" \
+            "rc=$RC out=$(head -c 160 "$OUT" | tr '\n' '|') err=$(head -c 200 "$ERR" | tr '\n' '|') log_exists=$([ -e "$PTY_LOG" ] && echo yes || echo no)"
+    fi
+else
+    skipn "pty helper prepends four fixed stdio/TTYPath properties and preserves args after '--' including --pty" \
+        "helpers did not compile"
+    skipn "pty helper preserves --system, --wait, unit flags and both --pipe/--pty after the command delimiter" \
+        "helpers did not compile"
+    skipn "pty helper rejects --pty before the delimiter rc 2 with no systemd-run invocation" \
+        "helpers did not compile"
+    skipn "pty helper rejects a bare --pipe rc 2 with no systemd-run invocation" \
+        "helpers did not compile"
+fi
 
 echo
 echo "veil gate: $pass passed, $fail failed, $skip skipped"

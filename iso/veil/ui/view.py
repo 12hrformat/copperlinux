@@ -129,8 +129,10 @@ class App:
         self.busy = False
         self.generation = 0
         self.selected_domain = None
+        self.selected_domain_id = None
         self.selected_domain_network = None
         self.selected_domain_persistence = None
+        self.domain_ids = {}
         self.selected_lease = None
         self.selected_lease_state = None
         self.selected_lease_domain = None
@@ -232,6 +234,7 @@ class App:
             ("leases", "Leases"),
             ("ledger_bytes", "Ledger bytes"),
             ("ledger_events", "Ledger events"),
+            ("ledger_pending", "Pending journal"),
             ("landlock", "Landlock"),
         )
         self.overview_values = {}
@@ -295,7 +298,7 @@ class App:
 
         list_frame = _frame("Domains")
         self.domain_store, self.domain_view = _make_tree(
-            ("Name", "Owner", "Network", "Persistence", "Root")
+            ("Name", "Owner", "Network", "Persistence", "Root", "Id")
         )
         self.domain_view.get_selection().connect(
             "changed", self._on_domain_selected
@@ -488,8 +491,10 @@ class App:
         note = _wrap_label(
             "The Privacy Ledger is append-only and rotated as a whole. It "
             "records events, never lease purposes, commands, file contents, "
-            "or credentials. Clear removes the active log and every rotation "
-            "archive after validating all of them."
+            "or credentials. Clear removes the active log, every rotation "
+            "archive, and pending journal entries after validating all of "
+            "them. Reconcile verifies pending entries and appends any missing "
+            "audit rows."
         )
         box.pack_start(note, False, False, 0)
 
@@ -518,8 +523,12 @@ class App:
             "Clear ledger", self._on_clear_ledger
         )
         controls.attach(self.ledger_clear_button, 2, 2, 1, 1)
+        self.ledger_reconcile_button = _button(
+            "Reconcile pending", self._on_reconcile_ledger
+        )
+        controls.attach(self.ledger_reconcile_button, 0, 3, 1, 1)
         self.ledger_result = _wrap_label(selectable=True)
-        controls.attach(self.ledger_result, 0, 3, 3, 1)
+        controls.attach(self.ledger_result, 0, 4, 3, 1)
         box.pack_start(controls, False, False, 0)
 
         self.ledger_store, self.ledger_view = _make_tree(
@@ -644,6 +653,7 @@ class App:
         )
 
         self.ledger_rotate_button.set_sensitive(can)
+        self.ledger_reconcile_button.set_sensitive(can)
         self.ledger_clear_button.set_sensitive(
             can and self.ledger_clear_entry.get_text() == "CLEAR"
         )
@@ -713,7 +723,7 @@ class App:
         self._sync_buttons()
         return False
 
-    def run_action(self, label, fn, on_success, target_label):
+    def run_action(self, label, fn, on_success, target_label, refresh_after=True):
         if self.busy or self.state is None:
             return
         self.generation += 1
@@ -728,11 +738,18 @@ class App:
                 outcome = ("error", exc.kind, exc.message)
             except Exception:
                 outcome = ("error", "internal-error", "unexpected GUI error")
-            GLib.idle_add(self._finish_action, gen, outcome, on_success, target_label)
+            GLib.idle_add(
+                self._finish_action,
+                gen,
+                outcome,
+                on_success,
+                target_label,
+                refresh_after,
+            )
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_action(self, gen, outcome, on_success, target_label):
+    def _finish_action(self, gen, outcome, on_success, target_label, refresh_after):
         if gen != self.generation:
             return False
         self.spinner.stop()
@@ -746,7 +763,10 @@ class App:
                 self._sync_buttons()
                 return False
             self._set_message("Action completed.")
-            self.refresh()
+            if refresh_after:
+                self.refresh()
+            else:
+                self._sync_buttons()
         else:
             text = "%s: %s" % (outcome[1], outcome[2])
             target_label.set_text(text)
@@ -769,6 +789,7 @@ class App:
             "leases",
             "ledger_bytes",
             "ledger_events",
+            "ledger_pending",
         ):
             self.overview_values[key].set_text(str(status[key]))
 
@@ -796,6 +817,7 @@ class App:
 
         self.domain_store.clear()
         names = []
+        self.domain_ids = {}
         for row in data["domains"]:
             self.domain_store.append(
                 [
@@ -804,9 +826,11 @@ class App:
                     row["network"],
                     row["persistence"],
                     row["root"],
+                    row["id"],
                 ]
             )
             names.append(row["name"])
+            self.domain_ids[row["name"]] = row["id"]
         grant_pref = self.lease_domain_combo.get_active_text()
         from_pref = self.handoff_from_combo.get_active_text()
         to_pref = self.handoff_to_combo.get_active_text()
@@ -841,6 +865,7 @@ class App:
             )
 
         self.selected_domain = None
+        self.selected_domain_id = None
         self.selected_domain_network = None
         self.selected_domain_persistence = None
         self.domain_selected_label.set_text("No domain selected.")
@@ -870,7 +895,9 @@ class App:
         _fill_combo(self.lease_domain_combo, [])
         _fill_combo(self.handoff_from_combo, [])
         _fill_combo(self.handoff_to_combo, [])
+        self.domain_ids = {}
         self.selected_domain = None
+        self.selected_domain_id = None
         self.selected_domain_network = None
         self.selected_domain_persistence = None
         self.domain_selected_label.set_text("No domain selected.")
@@ -891,6 +918,7 @@ class App:
         model, treeiter = selection.get_selected()
         if treeiter is None:
             self.selected_domain = None
+            self.selected_domain_id = None
             self.selected_domain_network = None
             self.selected_domain_persistence = None
             self.domain_selected_label.set_text("No domain selected.")
@@ -899,12 +927,14 @@ class App:
             owner = model[treeiter][1]
             network = model[treeiter][2]
             persistence = model[treeiter][3]
+            domain_id = model[treeiter][5]
             self.selected_domain = name
+            self.selected_domain_id = domain_id
             self.selected_domain_network = network
             self.selected_domain_persistence = persistence
             self.domain_selected_label.set_text(
-                "Selected domain: %s (owner %s, network %s, persistence %s)"
-                % (name, owner, network, persistence)
+                "Selected domain: %s (owner %s, network %s, persistence %s, id %s)"
+                % (name, owner, network, persistence, domain_id)
             )
             _set_combo_active(self.domain_setnet_combo, NETWORKS, network)
         self._sync_buttons()
@@ -957,13 +987,15 @@ class App:
 
     def _domain_created(self, row):
         self.domain_result.set_text(
-            "Created domain name=%s root=%s owner=%s network=%s persistence=%s"
+            "Created domain name=%s root=%s owner=%s network=%s "
+            "persistence=%s id=%s"
             % (
                 row["name"],
                 row["root"],
                 row["owner"],
                 row["network"],
                 row["persistence"],
+                row["id"],
             )
         )
         self.domain_name_entry.set_text("")
@@ -977,6 +1009,7 @@ class App:
             lambda: backend.show_domain(name),
             self._domain_shown,
             self.domain_result,
+            refresh_after=False,
         )
 
     def _domain_shown(self, values):
@@ -990,6 +1023,7 @@ class App:
                 "network",
                 "persistence",
                 "live_leases",
+                "id",
             )
         ]
         self._set_text_view(self.domain_detail, "\n".join(lines) + "\n")
@@ -1001,10 +1035,11 @@ class App:
         name = self.selected_domain
         if name is None:
             return
+        domain_id = self.selected_domain_id
         network = self.domain_setnet_combo.get_active_text() or ""
         self.run_action(
             "Updating network policy...",
-            lambda: backend.set_network(name, network),
+            lambda: backend.set_network(name, network, domain_id=domain_id),
             self._network_set,
             self.domain_result,
         )
@@ -1019,9 +1054,10 @@ class App:
         name = self.selected_domain
         if name is None or self.domain_confirm_entry.get_text() != name:
             return
+        domain_id = self.selected_domain_id
         self.run_action(
             "Destroying domain...",
-            lambda: backend.destroy_domain(name),
+            lambda: backend.destroy_domain(name, domain_id=domain_id),
             self._domain_destroyed,
             self.domain_result,
         )
@@ -1039,9 +1075,10 @@ class App:
             return
         if self.selected_domain_persistence != "ephemeral":
             return
+        domain_id = self.selected_domain_id
         self.run_action(
             "Vanishing ephemeral domain...",
-            lambda: backend.vanish_domain(name),
+            lambda: backend.vanish_domain(name, domain_id=domain_id),
             self._domain_vanished,
             self.domain_result,
         )
@@ -1058,9 +1095,12 @@ class App:
         purpose = self.lease_purpose_entry.get_text()
         duration = self.lease_duration_entry.get_text()
         reusable = bool(self.lease_reusable_check.get_active())
+        domain_id = self.domain_ids.get(domain)
         self.run_action(
             "Granting Privacy Lease...",
-            lambda: backend.grant_lease(domain, purpose, duration, reusable),
+            lambda: backend.grant_lease(
+                domain, purpose, duration, reusable, domain_id=domain_id
+            ),
             self._lease_granted,
             self.lease_result,
         )
@@ -1093,6 +1133,7 @@ class App:
             lambda: backend.show_lease(lease_id),
             self._lease_shown,
             self.lease_result,
+            refresh_after=False,
         )
 
     def _lease_shown(self, values):
@@ -1148,9 +1189,17 @@ class App:
         source = self.handoff_from_combo.get_active_text() or ""
         destination = self.handoff_to_combo.get_active_text() or ""
         name = self.handoff_name_entry.get_text()
+        source_id = self.domain_ids.get(source)
+        destination_id = self.domain_ids.get(destination)
         self.run_action(
             "Copying handoff file...",
-            lambda: backend.handoff(source, destination, name),
+            lambda: backend.handoff(
+                source,
+                destination,
+                name,
+                source_id=source_id,
+                destination_id=destination_id,
+            ),
             self._handoff_copied,
             self.handoff_result,
         )
@@ -1178,6 +1227,28 @@ class App:
 
     def _ledger_rotated(self, result):
         self.ledger_result.set_text(result["message"])
+
+    def _on_reconcile_ledger(self):
+        self.run_action(
+            "Reconciling pending journal...",
+            backend.reconcile_ledger,
+            self._ledger_reconciled,
+            self.ledger_result,
+        )
+
+    def _ledger_reconciled(self, result):
+        self.ledger_result.set_text(
+            "Reconcile pending=%s committed=%s uncommitted=%s "
+            "unverifiable=%s appended=%s duplicate=%s"
+            % (
+                result["pending"],
+                result["committed"],
+                result["uncommitted"],
+                result["unverifiable"],
+                result["appended"],
+                result["duplicate"],
+            )
+        )
 
     def _on_clear_ledger(self):
         if self.ledger_clear_entry.get_text() != "CLEAR":

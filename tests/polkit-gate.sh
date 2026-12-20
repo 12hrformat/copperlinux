@@ -78,10 +78,30 @@ else
         "$fixes chmod site(s), wanted at least 2"
 fi
 if grep -q 'extract /usr/lib/polkit-1/polkit-agent-helper-1' "$BUILD"; then
-    ok "the ISO's mode is read back off the disc, not trusted from the tree"
+    ok "the ISO's helper mode is read back off the disc, not trusted from the tree"
 else
-    bad "the ISO's mode is read back off the disc, not trusted from the tree" \
+    bad "the ISO's helper mode is read back off the disc, not trusted from the tree" \
         "no xorriso extract for the helper"
+fi
+
+# ---- pkexec: the Copper Veil GUI's fixed privilege bridge ----------------
+if grep -q 'usr/bin/pkexec' "$BUILD"; then
+    ok "the build knows pkexec is required for the GUI privilege bridge"
+else
+    bad "the build knows pkexec is required for the GUI privilege bridge" "not gated"
+fi
+pfix=$(grep -c 'chmod 4755 "\$TGT/usr/bin/pkexec"' "$BUILD" 2>/dev/null || true)
+if [ "$pfix" -ge 2 ]; then
+    ok "both the package stage and the final iso pin make pkexec setuid root"
+else
+    bad "both the package stage and the final iso pin make pkexec setuid root" \
+        "$pfix chmod site(s), wanted at least 2"
+fi
+if grep -q 'extract /usr/bin/pkexec' "$BUILD"; then
+    ok "the ISO's pkexec mode is read back off the disc"
+else
+    bad "the ISO's pkexec mode is read back off the disc" \
+        "no xorriso extract for pkexec"
 fi
 
 # ---- the pieces polkitd activates ---------------------------------------
