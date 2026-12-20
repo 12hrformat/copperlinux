@@ -67,6 +67,9 @@ sig="stub$$"
 dir="$XDG_RUNTIME_DIR/hypr/$sig"
 mkdir -p "$dir" 2>/dev/null || exit 1
 [ -n "${HYP_SIGFILE:-}" ] && printf '%s\n' "$sig" > "$HYP_SIGFILE" 2>/dev/null
+if [ -n "${HYP_ENVFILE:-}" ]; then
+    printf 'HYPRLAND_CONFIG=%s\n' "${HYPRLAND_CONFIG-}" > "$HYP_ENVFILE" 2>/dev/null
+fi
 : > "$dir/.socket.sock" 2>/dev/null || exit 1
 trap 'rm -rf "$dir"' EXIT
 sleep "${HYP_STUB_SLEEP:-1}"
@@ -371,6 +374,182 @@ printf 'no symbol here\n' > "$TMP/libdir2/libinput.so.10"
 printf 'no symbol here\n' > "$TMP/libdir2/libxkbcommon.so.0"
 out=$(COPPER_LIBSTASH="" COPPER_LIBDIR="$TMP/libdir2" run_launcher --yes 2>&1); rc=$?
 eq "session still starts when there is no stash" 0 "$rc"
+
+# Copper Veil integration: the launcher writes a per-user wrapper next to
+# hyprland.lua, points HYPRLAND_CONFIG at it, and never edits the user's own
+# config.  A wrapper is only used when it can be written safely; otherwise the
+# session still starts without the hotkey.  These cases use private homes so
+# the shared $TMP/home state above cannot affect them.
+W="$TMP/wrap"
+mkdir -p "$W"
+echo
+echo "=== case: Copper Veil wrapper for Hyprland ==="
+# Host environments may export HYPRLAND_CONFIG; clear it so only the explicit
+# override case below exercises a pre-set value.
+unset HYPRLAND_CONFIG
+
+# A fresh home: the seeded config stays untouched and the wrapper is created.
+H1="$W/home1"; rm -rf "$H1"; mkdir -p "$H1"
+out=$(HOME="$H1" COPPER_USER_HYPR_CONF="$H1/.config/hypr" HYP_ENVFILE="$W/env1" \
+      run_launcher 2>&1); rc=$?
+eq "  launch with a fresh home exits 0" 0 "$rc"
+C1="$H1/.config/hypr"
+WRAP1="$C1/.copper-veil-session.lua"
+has "  launch announces the Copper Veil hotkey" \
+    "Copper Veil: SUPER + ALT + V opens the Copper Veil GUI" "$out"
+eq "  the user's seeded hyprland.lua is left untouched" "# stub hyprland config" \
+    "$(cat "$C1/hyprland.lua" 2>/dev/null)"
+eq "  the compositor inherits HYPRLAND_CONFIG pointing at the wrapper" \
+    "HYPRLAND_CONFIG=$WRAP1" "$(cat "$W/env1" 2>/dev/null)"
+if [ -f "$WRAP1" ] && [ ! -L "$WRAP1" ] \
+   && [ "$(stat -c '%a' "$WRAP1" 2>/dev/null)" = 600 ] \
+   && [ "$(stat -c '%u' "$WRAP1" 2>/dev/null)" = "$(id -u)" ] \
+   && [ "$(tail -c 1 "$WRAP1" | wc -l | tr -d ' ')" = 1 ] \
+   && [ "$(tr -d '\r' < "$WRAP1")" = "$(cat "$WRAP1")" ]; then
+    ok "  the wrapper is a regular 0600 file owned by the user with LF line endings"
+else
+    bad "  the wrapper is a regular 0600 file owned by the user with LF line endings" \
+        "stat=$(stat -c '%F %u:%g %a' "$WRAP1" 2>/dev/null)"
+fi
+if grep -qxF 'require("hyprland")' "$WRAP1" && \
+   grep -qxF 'hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("/usr/bin/copper-veil-ui"))' "$WRAP1"; then
+    ok "  the wrapper loads hyprland.lua via require and binds SUPER + ALT + V"
+else
+    bad "  the wrapper loads hyprland.lua via require and binds SUPER + ALT + V" \
+        "content=$(tr '\n' '|' < "$WRAP1" 2>/dev/null)"
+fi
+if [ "$(find "$C1" -maxdepth 1 -name '.copper-veil-session.lua*' \
+        ! -name '.copper-veil-session.lua' | wc -l | tr -d ' ')" = 0 ]; then
+    ok "  no wrapper temporary file is left behind"
+else
+    bad "  no wrapper temporary file is left behind" "$(ls -a "$C1" | tr '\n' ' ')"
+fi
+
+# A stale wrapper is replaced atomically on the next launch.
+printf 'stale junk\n' > "$WRAP1"
+chmod 644 "$WRAP1"
+out=$(HOME="$H1" COPPER_USER_HYPR_CONF="$C1" HYP_ENVFILE="$W/env1b" \
+      run_launcher 2>&1); rc=$?
+eq "  a second launch with an existing wrapper exits 0" 0 "$rc"
+if grep -qxF 'hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("/usr/bin/copper-veil-ui"))' "$WRAP1" \
+   && [ "$(stat -c '%a' "$WRAP1" 2>/dev/null)" = 600 ] \
+   && ! grep -q 'stale junk' "$WRAP1"; then
+    ok "  the wrapper is rewritten with fresh content and mode 0600"
+else
+    bad "  the wrapper is rewritten with fresh content and mode 0600" \
+        "mode=$(stat -c '%a' "$WRAP1" 2>/dev/null) content=$(tr '\n' '|' < "$WRAP1" 2>/dev/null)"
+fi
+
+# A user-supplied HYPRLAND_CONFIG is respected and nothing is written.
+H2="$W/home2"; rm -rf "$H2"; mkdir -p "$H2/.config/hypr"
+printf '# custom\n' > "$H2/.config/hypr/hyprland.lua"
+out=$(HOME="$H2" COPPER_USER_HYPR_CONF="$H2/.config/hypr" \
+      COPPER_HYPRLAND_SKEL="$TMP/noskel" HYPRLAND_CONFIG=/user/chosen.lua \
+      HYP_ENVFILE="$W/env2" run_launcher 2>&1); rc=$?
+eq "  a pre-set HYPRLAND_CONFIG still lets the session start" 0 "$rc"
+has "  a pre-set HYPRLAND_CONFIG is reported as respected" "already set" "$out"
+eq "  the compositor keeps the user's HYPRLAND_CONFIG value" \
+    "HYPRLAND_CONFIG=/user/chosen.lua" "$(cat "$W/env2" 2>/dev/null)"
+if [ ! -e "$H2/.config/hypr/.copper-veil-session.lua" ] \
+   && [ ! -L "$H2/.config/hypr/.copper-veil-session.lua" ]; then
+    ok "  no wrapper is written when HYPRLAND_CONFIG is already set"
+else
+    bad "  no wrapper is written when HYPRLAND_CONFIG is already set" \
+        "wrapper appeared"
+fi
+
+# --check is a report: it must not write a wrapper or start the compositor.
+H3="$W/home3"; rm -rf "$H3"; mkdir -p "$H3/.config/hypr"
+printf '# custom\n' > "$H3/.config/hypr/hyprland.lua"
+out=$(HOME="$H3" COPPER_USER_HYPR_CONF="$H3/.config/hypr" \
+      COPPER_HYPRLAND_SKEL="$TMP/noskel" HYP_ENVFILE="$W/env3" \
+      run_launcher --check 2>&1); rc=$?
+eq "  --check on a private home exits 0" 0 "$rc"
+if [ ! -e "$H3/.config/hypr/.copper-veil-session.lua" ] \
+   && [ ! -e "$W/env3" ]; then
+    ok "  --check writes no wrapper and starts no compositor"
+else
+    bad "  --check writes no wrapper and starts no compositor" \
+        "files=$(ls -a "$H3/.config/hypr" 2>/dev/null | tr '\n' ' ') env=$([ -e "$W/env3" ] && echo present || echo absent)"
+fi
+
+# A symlinked config directory is refused.
+H4="$W/home4"; REAL4="$W/realcfg4"; rm -rf "$H4" "$REAL4"
+mkdir -p "$H4" "$REAL4"
+printf '# real\n' > "$REAL4/hyprland.lua"
+ln -s "$REAL4" "$H4/cfg-link"
+out=$(HOME="$H4" COPPER_USER_HYPR_CONF="$H4/cfg-link" \
+      COPPER_HYPRLAND_SKEL="$TMP/noskel" HYP_ENVFILE="$W/env4" \
+      run_launcher 2>&1); rc=$?
+eq "  a symlinked config directory still lets the session start" 0 "$rc"
+has "  the symlinked config directory warning names the refusal" \
+    "is not a real directory" "$out"
+if [ ! -e "$REAL4/.copper-veil-session.lua" ] \
+   && [ ! -L "$REAL4/.copper-veil-session.lua" ] \
+   && [ "$(cat "$W/env4" 2>/dev/null)" = "HYPRLAND_CONFIG=" ]; then
+    ok "  no wrapper is written through a symlinked config directory and HYPRLAND_CONFIG stays unset"
+else
+    bad "  no wrapper is written through a symlinked config directory and HYPRLAND_CONFIG stays unset" \
+        "env=$(cat "$W/env4" 2>/dev/null) files=$(ls -a "$REAL4" 2>/dev/null | tr '\n' ' ')"
+fi
+
+# A symlinked wrapper path is refused; its target is never written.
+H5="$W/home5"; rm -rf "$H5"; mkdir -p "$H5/.config/hypr"
+printf '# cfg\n' > "$H5/.config/hypr/hyprland.lua"
+printf 'VICTIM-UNTOUCHED\n' > "$W/victim5"
+ln -s "$W/victim5" "$H5/.config/hypr/.copper-veil-session.lua"
+out=$(HOME="$H5" COPPER_USER_HYPR_CONF="$H5/.config/hypr" \
+      COPPER_HYPRLAND_SKEL="$TMP/noskel" HYP_ENVFILE="$W/env5" \
+      run_launcher 2>&1); rc=$?
+eq "  a symlinked wrapper path still lets the session start" 0 "$rc"
+has "  the symlinked wrapper warning names the refusal" "not a regular file" "$out"
+if [ -L "$H5/.config/hypr/.copper-veil-session.lua" ] \
+   && [ "$(cat "$W/victim5" 2>/dev/null)" = "VICTIM-UNTOUCHED" ] \
+   && [ "$(cat "$W/env5" 2>/dev/null)" = "HYPRLAND_CONFIG=" ]; then
+    ok "  a symlinked wrapper is refused, its target is untouched and HYPRLAND_CONFIG stays unset"
+else
+    bad "  a symlinked wrapper is refused, its target is untouched and HYPRLAND_CONFIG stays unset" \
+        "victim=$(cat "$W/victim5" 2>/dev/null) env=$(cat "$W/env5" 2>/dev/null) link=$([ -L "$H5/.config/hypr/.copper-veil-session.lua" ] && echo yes || echo no)"
+fi
+
+# A non-regular wrapper path (a directory) is refused.
+H6="$W/home6"; rm -rf "$H6"; mkdir -p "$H6/.config/hypr/.copper-veil-session.lua"
+printf '# cfg\n' > "$H6/.config/hypr/hyprland.lua"
+out=$(HOME="$H6" COPPER_USER_HYPR_CONF="$H6/.config/hypr" \
+      COPPER_HYPRLAND_SKEL="$TMP/noskel" HYP_ENVFILE="$W/env6" \
+      run_launcher 2>&1); rc=$?
+eq "  a directory at the wrapper path still lets the session start" 0 "$rc"
+has "  the non-regular wrapper warning names the refusal" "not a regular file" "$out"
+if [ -d "$H6/.config/hypr/.copper-veil-session.lua" ] \
+   && [ "$(cat "$W/env6" 2>/dev/null)" = "HYPRLAND_CONFIG=" ]; then
+    ok "  a non-regular wrapper is left alone and HYPRLAND_CONFIG stays unset"
+else
+    bad "  a non-regular wrapper is left alone and HYPRLAND_CONFIG stays unset" \
+        "env=$(cat "$W/env6" 2>/dev/null)"
+fi
+
+# A squatted temp name is never followed or truncated: noclobber moves on to
+# another temp name and still installs the wrapper.
+H7="$W/home7"; rm -rf "$H7"; mkdir -p "$H7/.config/hypr" "$W/squat7"
+printf '# cfg\n' > "$H7/.config/hypr/hyprland.lua"
+printf 'SQUAT-TARGET-UNTOUCHED\n' > "$W/squat7/target"
+ln -s "$W/squat7/target" "$H7/.config/hypr/.copper-veil-session.lua.tmp"
+C7="$H7/.config/hypr"; WRAP7="$C7/.copper-veil-session.lua"
+out=$(HOME="$H7" COPPER_USER_HYPR_CONF="$C7" COPPER_HYPRLAND_SKEL="$TMP/noskel" \
+      HYP_ENVFILE="$W/env7" run_launcher 2>&1); rc=$?
+eq "  a squatted temp name still lets the session start" 0 "$rc"
+if [ -L "$C7/.copper-veil-session.lua.tmp" ] \
+   && [ "$(cat "$W/squat7/target" 2>/dev/null)" = "SQUAT-TARGET-UNTOUCHED" ] \
+   && [ -f "$WRAP7" ] && [ ! -L "$WRAP7" ] \
+   && grep -qxF 'hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("/usr/bin/copper-veil-ui"))' "$WRAP7" \
+   && [ "$(cat "$W/env7" 2>/dev/null)" = "HYPRLAND_CONFIG=$WRAP7" ]; then
+    ok "  a squatted temp symlink is untouched, a fresh temp is used and the wrapper is installed"
+else
+    bad "  a squatted temp symlink is untouched, a fresh temp is used and the wrapper is installed" \
+        "target=$(cat "$W/squat7/target" 2>/dev/null) env=$(cat "$W/env7" 2>/dev/null) files=$(ls -a "$C7" 2>/dev/null | tr '\n' ' ')"
+fi
+_extra7=$(find "$C7" -maxdepth 1 -name '.copper-veil-session.lua.tmp.*' -print 2>/dev/null | wc -l | tr -d ' ')
+eq "  no additional wrapper temp files remain after the fallback" 0 "$_extra7"
 
 echo
 if [ "$fails" -gt 0 ]; then

@@ -65,7 +65,7 @@ fresh() {
              "$ROOT/tmp" "$ROOT/var" "$ROOT/usr/share" \
              "$ROOT/bin" "$ROOT/sbin" "$ROOT/lib"
     local f
-    for f in usr/bin/sudo usr/bin/su usr/bin/passwd usr/bin/chsh usr/bin/chfn \
+    for f in usr/bin/sudo usr/bin/su usr/bin/pkexec usr/bin/passwd usr/bin/chsh usr/bin/chfn \
              usr/bin/newgrp usr/bin/gpasswd usr/bin/mount usr/bin/umount \
              usr/bin/fusermount3 bin/fusermount bin/fusermount3 \
              usr/lib/polkit-1/polkit-agent-helper-1; do
@@ -158,6 +158,14 @@ fi
 
 rm -f "$ROOT/usr/bin/sudo"
 check_fail "missing required sudo rejected" "required setuid binary /usr/bin/sudo is missing"
+fresh
+
+rm -f "$ROOT/usr/bin/pkexec"
+check_fail "missing required pkexec rejected" "required setuid binary /usr/bin/pkexec is missing"
+fresh
+
+chmod 0755 "$ROOT/usr/bin/pkexec"
+check_fail "non-setuid pkexec rejected" "expected 0:0 mode 4755"
 fresh
 
 chmod 0644 "$ROOT/etc/shadow"

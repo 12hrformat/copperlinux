@@ -33,6 +33,8 @@ jobs:
                    tests/ingot-hardening-gate.sh \
                    tests/copperinstaller-gate.sh \
                    tests/fetch-gate.sh tests/hotspot-gate.sh \
+                   tests/veil-gate.sh \
+                   tests/veil-ui-gate.sh \
                    tests/rootfs-privilege-gate.sh \
                    tests/shutdown-gate.sh tests/xprobe-gate.sh \
                    tests/startniri-gate.sh \
@@ -68,7 +70,9 @@ jobs:
                    iso/systemd/copper-zram-stop \
                    iso/systemd/copper-splash-show \
                    iso/systemd/copper-splash-quit \
-                   iso/systemd/copper-firewall; do
+                   iso/systemd/copper-firewall \
+                   iso/veil/copper-veil-ui \
+                   iso/veil/copper-veil; do
             bash -n "$s" || { echo "::error::syntax:$s"; bad=1; }
           done
           exit $bad
@@ -106,7 +110,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
+          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**') }}
           restore-keys: |
             copper-work-${{ github.ref_name }}-
 
@@ -152,7 +156,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**') }}
+          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**') }}
 
       - name: Verify the systemd-only image tree
         run: sudo bash iso/build.sh unified

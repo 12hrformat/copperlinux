@@ -1,0 +1,37 @@
+#!/bin/sh
+# copper-veil-ui -- unprivileged launcher for the Copper Veil desktop GUI.
+#
+# The GUI is pure Python plus GTK 3 and runs as the logged-in user.  It never
+# touches /run/copper/veil or /var/lib/copper/veil directly: every privileged
+# operation goes through /usr/bin/pkexec to /usr/bin/copper-veil (root-only).
+# Nothing here is setuid; no root shell is spawned.
+#
+# Installed to /usr/bin/copper-veil-ui and started by the desktop entry,
+# the Niri Mod+Alt+V bind, or the Hyprland SUPER + ALT + V bind.
+#
+# Exit codes: 0 ok/help, 1 missing runtime or GUI prerequisites, 2 bad usage,
+# 20 the Python interpreter or GUI module is not installed.
+
+set -u
+
+PATH=/usr/bin:/bin
+export PATH
+
+PYTHON=/usr/bin/python3
+UIDIR=/usr/lib/copper/veil/ui
+MAIN=$UIDIR/main.py
+
+if [ ! -x "$PYTHON" ]; then
+    echo "copper-veil-ui: /usr/bin/python3 is missing from this image" >&2
+    exit 20
+fi
+
+if [ ! -f "$MAIN" ] || [ ! -r "$MAIN" ]; then
+    echo "copper-veil-ui: GUI module $MAIN is missing or unreadable" >&2
+    exit 20
+fi
+
+# -I isolates the interpreter from PYTHON* variables, the user site directory
+# and the current directory; main.py adds its own root-owned directory to
+# sys.path explicitly.  -B avoids writing .pyc files under /usr/lib.
+exec "$PYTHON" -I -B "$MAIN" "$@"

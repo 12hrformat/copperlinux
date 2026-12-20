@@ -179,6 +179,15 @@ PD="$TMP/payload"; mkdir -p "$PD/usr/lib/systemd/system" "$PD/usr/bin"
 printf '#!/bin/sh\nexit 0\n' > "$PD/usr/lib/systemd/systemd"; chmod 0755 "$PD/usr/lib/systemd/systemd"
 ln -sf ../lib/systemd/systemd "$PD/usr/bin/systemd"
 printf '#!/bin/sh\nexit 0\n' > "$PD/usr/bin/systemctl";  chmod 0755 "$PD/usr/bin/systemctl"
+# Copper Veil needs these in the image: build_systemd asserts each is executable.
+mkdir -p "$PD/usr/lib/copper/veil"
+for b in usr/bin/copper-veil \
+         usr/lib/copper/veil/copper-veil-exec \
+         usr/lib/copper/veil/copper-veil-handoff \
+         usr/lib/copper/veil/copper-veil-pty \
+         usr/bin/systemd-run usr/bin/flock usr/bin/mount usr/bin/umount; do
+    printf '#!/bin/sh\nexit 0\n' > "$PD/$b"; chmod 0755 "$PD/$b"
+done
 for u in sysinit.target multi-user.target getty.target; do
     printf '[Unit]\nDescription=%s\n' "$u" > "$PD/usr/lib/systemd/system/$u"
 done
@@ -931,13 +940,33 @@ done
 # ---- the stage asserts the commands the units name are in the tree ---------
 # A unit naming a missing ExecStart fails silently. Read build_systemd's own `for cmd in` loop (other loops exist) rather than grepping names that also appear in comments.
 # The names also appear in comments, so grepping the file would pass on a stage that had stopped asserting one.
-STAGE_EXEC_LOOPS=$(extract build_systemd | grep -oE 'for cmd in [^;]+;')
-for c in usr/bin/copper-dhcp sbin/udhcpc bin/sh usr/bin/copper-zram usr/bin/copper-zram-stop; do
+STAGE_EXEC_LOOPS=$(extract build_systemd | tr '\n' ' ' | grep -oE 'for cmd in [^;]+;')
+for c in usr/bin/copper-dhcp sbin/udhcpc bin/sh usr/bin/copper-zram usr/bin/copper-zram-stop \
+         usr/bin/copper-veil \
+         usr/lib/copper/veil/copper-veil-exec \
+         usr/lib/copper/veil/copper-veil-handoff \
+         usr/lib/copper/veil/copper-veil-pty \
+         usr/bin/systemd-run usr/bin/systemctl usr/bin/flock \
+         usr/bin/mount usr/bin/umount; do
     if printf '%s\n' "$STAGE_EXEC_LOOPS" | grep -qF "$c"; then
         ok "the stage asserts $c is in the tree"
     else
         bad "the stage asserts $c is in the tree" \
             "build_systemd's assertion loop does not cover $c: $STAGE_EXEC_LOOPS"
+    fi
+done
+# Copper Veil's CLI and helpers must actually be staged executable by the
+# package payload, and the util-linux/systemd tools the CLI drives must exist.
+for c in usr/bin/copper-veil \
+         usr/lib/copper/veil/copper-veil-exec \
+         usr/lib/copper/veil/copper-veil-handoff \
+         usr/lib/copper/veil/copper-veil-pty \
+         usr/bin/systemd-run usr/bin/systemctl usr/bin/flock \
+         usr/bin/mount usr/bin/umount; do
+    if [ -x "$TGT/$c" ]; then
+        ok "staged executable: $c"
+    else
+        bad "staged executable: $c" "$(ls -l "$TGT/$c" 2>&1)"
     fi
 done
 if grep -qF '[ ! -x "$TGT/$cmd" ]' "$BUILD"; then

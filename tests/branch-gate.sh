@@ -553,6 +553,45 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/veil-gate.sh: Copper Veil domains, leases, handoff, ledger ---"
+# Root: real transient systemd units, Landlock, mounts and helper binaries.
+# On hosts without Landlock ABI >= 6 the gate reports those checks as skipped.
+if out=$(bash tests/veil-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    ns=$(printf '%s\n' "$out" | grep -c '^  skip' || true)
+    if [ "$ns" -gt 0 ]; then
+        record veil-gate.sh skipped "$n checks ran; $ns skipped (not counted as passing)"
+        printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
+    else
+        record veil-gate.sh ok "$n checks"
+    fi
+else
+    record veil-gate.sh bad "a Copper Veil security or isolation check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/veil-ui-gate.sh: Copper Veil GUI, backend and desktop binds ---"
+# Root: integration through a fake elevate wrapper to the real CLI and compiled
+# helpers.  GTK 3 smoke runs on a headless display when available; otherwise
+# each smoke check is an explicit skip and is never counted as passing.
+if out=$(bash tests/veil-ui-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    ns=$(printf '%s\n' "$out" | grep -c '^  skip  ' || true)
+    if [ "$ns" -gt 0 ]; then
+        record veil-ui-gate.sh skipped "$n checks ran; $ns skipped (not counted as passing)"
+        printf '%s\n' "$out" | grep '^  skip  ' | sed 's/^/    /'
+    else
+        record veil-ui-gate.sh ok "$n checks"
+    fi
+else
+    record veil-ui-gate.sh bad "a Copper Veil GUI or desktop integration check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "=== summary ==="
 echo "  passed    $pass"
 echo "  skipped   $skip"
