@@ -344,13 +344,23 @@ SKEL="$TMP/skel"
 write_live_stub
 : > "$TMP/present-probe"
 cat > "$TMP/apps" <<EOF
+# a comment header must not read as a component
+   # indented comments are not components either
+
 firefox $TMP/present-probe ingot
 EOF
-APPS_MANIFEST="$TMP/apps"
+cat > "$TMP/ingot" <<'EOF'
+#!/bin/sh
+echo "ingot-stub: $*" >&2
+exit 0
+EOF
+chmod +x "$TMP/ingot"
+APPS_MANIFEST="$TMP/apps"; INGOT_STUB="$TMP/ingot"
 out=$(run_sut "$TMP/niri" 80); rc=$?
-SKEL=; APPS_MANIFEST=
+SKEL=; APPS_MANIFEST=; INGOT_STUB=
 eq "  exit code is 0" 0 "$rc"
 hasnt "  never asked about components" "do you want to install" "$out"
+hasnt "  comments were not installed as components" "installing the missing components" "$out"
 
 echo
 echo "=== case 15: a seatd socket is reported when one is listening ==="

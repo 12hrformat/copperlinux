@@ -549,6 +549,9 @@ reset
 : > "$TMP/present-probe"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/startxfce4"; chmod +x "$TMP/startxfce4"
 cat > "$TMP/apps" <<EOF
+# a comment header must not read as a component
+   # indented comments are not components either
+
 firefox $TMP/present-probe ingot
 EOF
 APPS_MANIFEST="$TMP/apps"
@@ -556,6 +559,7 @@ out=$(run_sut "$TMP/nope/Xorg" "$TMP/startxfce4" 5); rc=$?
 APPS_MANIFEST=
 eq "  no prompt, straight to the X check" 20 "$rc"
 hasnt "  never asked about components" "do you want to install" "$out"
+hasnt "  comments were not treated as missing components" "not a terminal" "$out"
 
 echo
 echo "=== case 16: a stale socket with NO probe is still not trusted (socket table) ==="

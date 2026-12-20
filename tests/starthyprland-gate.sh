@@ -38,6 +38,13 @@ has() {
     esac
 }
 
+hasnt() {
+    case "$3" in
+        *"$2"*) bad "$1" "should not have mentioned '$2'; it said: $(printf '%s' "$3" | tr '\n' '|')" ;;
+        *)      ok "$1" ;;
+    esac
+}
+
 # The launcher reads its config from the environment; defaults are exported once here and cases override one before run_launcher.
 # The launcher reads its configuration from the environment, not a file.
 # Defaults are exported once, here; a case overrides one by assigning it before run_launcher.
@@ -130,6 +137,8 @@ chmod +x "$TMP/skel/.config/waybar/scripts/workspaces.sh"
 # Default manifest has every component present so a plain launch never prompts.
 # The launcher reads it at launch, so a missing component would otherwise stop the plain case.
 {
+    printf '# comment headers and indented comments are not components\n'
+    printf '   # this indented note must be ignored too\n'
     printf 'waybar          %s/waybar          image\n' "$TMP"
     printf 'fuzzel          %s/fuzzel          ingot\n' "$TMP"
 } > "$TMP/hyprland-apps"
@@ -283,6 +292,7 @@ fi
 out=$(run_launcher 2>&1); rc=$?
 eq "session start exits 0" 0 "$rc"
 has "session start says the compositor came up" "hyprland is up" "$out"
+hasnt "session start ignores manifest comments" "installing the missing components" "$out"
 
 # A stale socket must not satisfy the probe; hyprctl must answer for the live signature.
 # hyprctl must answer for the instance signature, not merely see a socket file.
