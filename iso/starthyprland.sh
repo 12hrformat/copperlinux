@@ -11,7 +11,8 @@
 # Hyprland IS the session: unlike XFCE there is no display to hand over,
 # but the seat, runtime dir and session bus are prepared in the same order
 # as startxfce. No logind/systemd: seatd (started by PID 1) gives the seat,
-# and this script starts the dbus daemon. Startup spawns live in config.
+# and this script starts the dbus daemon. Startup apps live in config, but no
+# config starts a polkit agent, so the launcher dispatches one once IPC answers.
 #
 # POSIX sh: the image runs busybox ash and build.sh checks these as /bin/sh;
 # a bashism works on the build host and fails on the machine.
@@ -67,6 +68,12 @@ INPUT_SYS=${COPPER_INPUT_SYS:-/sys/class/input}
 UDEV_DATA=${COPPER_UDEV_DATA:-/run/udev/data}
 # The user's config tree defaults to $HOME/.config/hypr; overridable for the gate.
 USER_HYPR_CONF=${COPPER_USER_HYPR_CONF:-$HOME/.config/hypr}
+# Polkit agents: the hyprland ingot ships hyprpolkitagent; the base image ships
+# GNOME's agent (the one niri launches). Neither is D-Bus activated by a
+# consumer, and with no session manager nothing starts either on its own.
+# Overridable so the gate can prove candidate order and absence.
+HYPRPOLKIT_AGENT=${COPPER_HYPRPOLKIT_AGENT:-/usr/libexec/hyprpolkitagent}
+POLKIT_GNOME_AGENT=${COPPER_POLKIT_GNOME_AGENT:-/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1}
 
 # Components come from the manifest, not hardcoded. /usr/share ships it;
 # /etc is the fallback for installs from an older image.
@@ -83,6 +90,59 @@ SUDO=${COPPER_SUDO-sudo}
 if [ "$(id -u)" = 0 ]; then SUDO=; fi
 
 say() { printf 'starthyprland: %s\n' "$1"; }
+
+# An agent can be installed yet unable to load (the ingot payload carries its
+# own libraries). Check ldd when present; a stub or static binary has no "not
+# found" lines and stays usable.
+agent_usable() {
+    [ -x "$1" ] || return 1
+    if command -v ldd >"$NULLDEV" 2>&1; then
+        if ldd "$1" 2>&1 | grep -q 'not found'; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Prefer the compositor payload's own agent, then the image's GNOME agent.
+# Sets $polkit_agent (empty when neither is usable); returns 1 when none.
+select_polkit_agent() {
+    polkit_agent=
+    for _pk_cand in "$HYPRPOLKIT_AGENT" "$POLKIT_GNOME_AGENT"; do
+        if agent_usable "$_pk_cand"; then
+            polkit_agent=$_pk_cand
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Start one agent through Hyprland's IPC once the compositor answers: its
+# executor sets WAYLAND_DISPLAY and passes the session bus environment.
+# hyprctl dispatch in Lua config mode evaluates hl.dispatch(<arg>), so pass a
+# dispatcher expression, not the old hyprlang `exec` syntax.
+launch_polkit_agent() {
+    if ! select_polkit_agent; then
+        say "warning: no usable polkit authentication agent found"
+        say "  looked for $HYPRPOLKIT_AGENT and $POLKIT_GNOME_AGENT; pkexec prompts will fail"
+        return 0
+    fi
+    if ! command -v hyprctl >"$NULLDEV" 2>&1; then
+        say "warning: hyprctl is not on PATH; the polkit agent $polkit_agent was not started"
+        return 0
+    fi
+    _pk_disp='hl.dsp.exec_cmd("'"$polkit_agent"'")'
+    if _pk_out=$(HYPRLAND_INSTANCE_SIGNATURE="$ipc_sig" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                 hyprctl dispatch "$_pk_disp" 2>&1); then
+        say "polkit agent: started $polkit_agent"
+    else
+        say "warning: could not start the polkit agent ($polkit_agent) through hyprctl"
+        if [ -n "$_pk_out" ]; then
+            say "  $(printf '%s' "$_pk_out" | head -n 1)"
+        fi
+        say "  pkexec prompts may not appear"
+    fi
+}
 
 usage() {
     cat <<'EOF'
@@ -110,6 +170,8 @@ Environment, all optional:
   COPPER_RUNTIME_DIR       force the runtime directory; must be an existing
                            directory. Only for the gate -- a real session lets
                            the launcher make its own.
+  COPPER_HYPRPOLKIT_AGENT  Hyprland's polkit agent       (default /usr/libexec/hyprpolkitagent)
+  COPPER_POLKIT_GNOME_AGENT fallback image polkit agent  (default /usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1)
   XDG_RUNTIME_DIR          the session's private runtime directory (default /run/user/<uid>, made here when missing)
 
 Exit codes: 0 ok, 20 no hyprland, 21 no session config, 22 no runtime,
@@ -238,6 +300,13 @@ report_check() {
         say "config: none in $user_conf, but $SKEL can seed it"
     else
         say "config: NONE (no $user_conf/hyprland.lua and no $SKEL/.config/hypr/hyprland.lua)"
+    fi
+
+    # Polkit agent: without one on the session bus, pkexec cannot prompt.
+    if select_polkit_agent; then
+        say "polkit agent: $polkit_agent"
+    else
+        say "polkit agent: NONE (looked for $HYPRPOLKIT_AGENT and $POLKIT_GNOME_AGENT)"
     fi
 
     # Wayland utilities the session starts or binds keys to.
@@ -749,10 +818,12 @@ done
 
 if [ "$up" = 1 ]; then
     say "hyprland is up"
+    launch_polkit_agent
 else
     # Alive but no answering socket: a compositor that is drawing is not dead.
     # Say what was missing and keep waiting rather than fail a working session.
     say "no answering IPC socket appeared under $XDG_RUNTIME_DIR; waiting for hyprland anyway"
+    say "warning: the polkit agent was not started because hyprctl did not answer"
 fi
 
 wait "$hyprlandpid"

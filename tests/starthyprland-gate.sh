@@ -72,10 +72,22 @@ cat > "$TMP/hyprctl" <<'EOF'
 # Stub hyprctl. Real hyprctl speaks the IPC protocol to the instance named by
 # HYPRLAND_INSTANCE_SIGNATURE and fails for any other -- including a socket
 # left behind by a dead instance. Answering unconditionally would hide exactly
-# the bug this guard exists for.
+# the bug this guard exists for. Calls are logged when HYP_CALLFILE is set so
+# the launcher's agent dispatch can be inspected; HYP_DISPATCH_FAIL=1 makes a
+# dispatch return the error status real hyprctl gives for a Lua failure.
 live=
 [ -n "${HYP_SIGFILE:-}" ] && live=$(head -n1 "$HYP_SIGFILE" 2>/dev/null)
-[ -n "$live" ] && [ "$HYPRLAND_INSTANCE_SIGNATURE" = "$live" ] && exit 0
+if [ -n "$live" ] && [ "$HYPRLAND_INSTANCE_SIGNATURE" = "$live" ]; then
+    [ -n "${HYP_CALLFILE:-}" ] && printf '%s\n' "$*" >> "$HYP_CALLFILE" 2>/dev/null
+    if [ "${1:-}" = dispatch ]; then
+        if [ "${HYP_DISPATCH_FAIL:-0}" = 1 ]; then
+            echo "error: dispatch refused by the stub" >&2
+            exit 7
+        fi
+        echo "ok"
+    fi
+    exit 0
+fi
 exit 1
 EOF
 chmod +x "$TMP/hyprctl"
@@ -153,6 +165,19 @@ exit 0
 EOF
 chmod +x "$TMP/ingot"
 
+# Polkit agent stubs: the launcher selects one and dispatches it through the
+# hyprctl stub; neither agent stub is executed by the launcher. hyprpolkitagent
+# is preferred when usable; the GNOME agent is the image's fallback.
+cat > "$TMP/hyprpolkitagent" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$TMP/polkit-gnome-agent" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$TMP/hyprpolkitagent" "$TMP/polkit-gnome-agent"
+
 # Case assignments land in run_launcher's environment; they are not replaced here, so the launcher sees the case's value.
 # HOME and PATH are exported once; the COPPER_* defaults are set with : ${VAR:=}.
 # A case's assignment lands in run_launcher's environment and is not replaced here.
@@ -168,6 +193,8 @@ PATH="$TMP:$PATH";                        export PATH
 : "${COPPER_DRM_DIR:=$TMP/dev/dri}";       export COPPER_DRM_DIR
 : "${COPPER_INPUT_SYS:=$TMP/sys/class/input}"; export COPPER_INPUT_SYS
 : "${COPPER_UDEV_DATA:=$TMP/run/udev/data}"; export COPPER_UDEV_DATA
+: "${COPPER_HYPRPOLKIT_AGENT:=$TMP/hyprpolkitagent}"; export COPPER_HYPRPOLKIT_AGENT
+: "${COPPER_POLKIT_GNOME_AGENT:=$TMP/polkit-gnome-agent}"; export COPPER_POLKIT_GNOME_AGENT
 # No sudo: the gate must exercise the install path without a password prompt.
 : "${COPPER_SUDO=}";                       export COPPER_SUDO
 # Empty stash by default so an ordinary case never touches the real /usr/lib.
@@ -304,6 +331,99 @@ has "startup failure prints the reason" "exited while starting up" "$out"
 out=$(COPPER_HYPRLAND_APPS="$TMP/hyprland-apps-missing" run_launcher --yes 2>&1); rc=$?
 eq "install failure still starts the session" 0 "$rc"
 has "install failure is reported, not swallowed" "could not install nmap" "$out"
+
+# Polkit agent startup: neither the compositor nor its Lua config starts one,
+# and nothing asks for its D-Bus name, so the launcher dispatches the first
+# usable agent through Hyprland's IPC once the compositor answers.
+CALL1="$TMP/agent-calls-1"; rm -f "$CALL1"
+out=$(HYP_CALLFILE="$CALL1" run_launcher 2>&1); rc=$?
+eq "a session with a usable agent exits 0" 0 "$rc"
+has "the started polkit agent is announced" \
+    "polkit agent: started $TMP/hyprpolkitagent" "$out"
+if [ "$(grep -cxF "dispatch hl.dsp.exec_cmd(\"$TMP/hyprpolkitagent\")" "$CALL1" 2>/dev/null)" = 1 ]; then
+    ok "hyprpolkitagent is dispatched through hyprctl with a Lua dispatcher"
+else
+    bad "hyprpolkitagent is dispatched through hyprctl with a Lua dispatcher" \
+        "calls=$(tr '\n' '|' < "$CALL1" 2>/dev/null)"
+fi
+if [ "$(sed -n '1p' "$CALL1" 2>/dev/null)" = "-j version" ] && \
+   [ "$(sed -n '2p' "$CALL1" 2>/dev/null)" = "dispatch hl.dsp.exec_cmd(\"$TMP/hyprpolkitagent\")" ]; then
+    ok "the agent is dispatched only after hyprctl answers the liveness probe"
+else
+    bad "the agent is dispatched only after hyprctl answers the liveness probe" \
+        "calls=$(tr '\n' '|' < "$CALL1" 2>/dev/null)"
+fi
+
+# A non-executable hyprpolkitagent is not usable: use the image's GNOME agent.
+printf '#!/bin/sh\nexit 0\n' > "$TMP/hyprpolkit-notexec"
+chmod 644 "$TMP/hyprpolkit-notexec"
+CALL2="$TMP/agent-calls-2"; rm -f "$CALL2"
+out=$(COPPER_HYPRPOLKIT_AGENT="$TMP/hyprpolkit-notexec" HYP_CALLFILE="$CALL2" \
+      run_launcher 2>&1); rc=$?
+eq "the GNOME agent fallback still starts the session" 0 "$rc"
+has "the fallback agent is announced" \
+    "polkit agent: started $TMP/polkit-gnome-agent" "$out"
+if [ "$(grep -cxF "dispatch hl.dsp.exec_cmd(\"$TMP/polkit-gnome-agent\")" "$CALL2" 2>/dev/null)" = 1 ] \
+   && ! grep -q 'hyprpolkit-notexec' "$CALL2" 2>/dev/null; then
+    ok "a non-executable hyprpolkitagent is skipped for the GNOME agent"
+else
+    bad "a non-executable hyprpolkitagent is skipped for the GNOME agent" \
+        "calls=$(tr '\n' '|' < "$CALL2" 2>/dev/null)"
+fi
+
+# No usable agent anywhere: warn loudly, dispatch nothing, keep the session.
+CALL3="$TMP/agent-calls-3"; rm -f "$CALL3"
+out=$(COPPER_HYPRPOLKIT_AGENT="$TMP/no-hyprpolkit-agent" \
+      COPPER_POLKIT_GNOME_AGENT="$TMP/no-gnome-agent" \
+      HYP_CALLFILE="$CALL3" run_launcher 2>&1); rc=$?
+eq "a session with no polkit agent still starts" 0 "$rc"
+has "missing agents are reported as a warning" \
+    "no usable polkit authentication agent found" "$out"
+has "the missing-agent warning names the consequence" "pkexec prompts will fail" "$out"
+if ! grep -q '^dispatch ' "$CALL3" 2>/dev/null; then
+    ok "no agent dispatch is attempted when no agent is usable"
+else
+    bad "no agent dispatch is attempted when no agent is usable" \
+        "calls=$(tr '\n' '|' < "$CALL3" 2>/dev/null)"
+fi
+
+# A failed dispatch is reported, not fatal to the session.
+CALL4="$TMP/agent-calls-4"; rm -f "$CALL4"
+out=$(HYP_DISPATCH_FAIL=1 HYP_CALLFILE="$CALL4" run_launcher 2>&1); rc=$?
+eq "a failed agent dispatch still exits 0" 0 "$rc"
+has "a failed dispatch is reported as a warning" \
+    "could not start the polkit agent" "$out"
+has "the failed dispatch output is shown" "dispatch refused by the stub" "$out"
+has "a failed dispatch explains the consequence" "pkexec prompts may not appear" "$out"
+
+# --check reports the agent selection and never dispatches.
+CALL5="$TMP/agent-calls-5"; rm -f "$CALL5"
+out=$(HYP_CALLFILE="$CALL5" run_launcher --check 2>&1); rc=$?
+eq "--check with agent stubs exits 0" 0 "$rc"
+has "--check reports the selected polkit agent" \
+    "polkit agent: $TMP/hyprpolkitagent" "$out"
+if [ ! -e "$CALL5" ]; then
+    ok "--check dispatches no agent"
+else
+    bad "--check dispatches no agent" "calls=$(tr '\n' '|' < "$CALL5" 2>/dev/null)"
+fi
+
+out=$(COPPER_HYPRPOLKIT_AGENT="$TMP/no-hyprpolkit-agent" \
+      COPPER_POLKIT_GNOME_AGENT="$TMP/no-gnome-agent" \
+      run_launcher --check 2>&1); rc=$?
+eq "--check with no agent exits 0" 0 "$rc"
+has "--check reports a missing polkit agent" "polkit agent: NONE" "$out"
+
+# A compositor that dies while starting never reaches agent dispatch.
+CALL6="$TMP/agent-calls-6"; rm -f "$CALL6"
+out=$(HYP_FAIL=1 HYP_CALLFILE="$CALL6" run_launcher 2>&1); rc=$?
+eq "compositor startup failure with agent stubs exits 23" 23 "$rc"
+if [ ! -e "$CALL6" ]; then
+    ok "a compositor that dies while starting dispatches no agent"
+else
+    bad "a compositor that dies while starting dispatches no agent" \
+        "calls=$(tr '\n' '|' < "$CALL6" 2>/dev/null)"
+fi
 
 # Nothing Hyprland-specific is baked into the ISO: the payload supplies compositor, config and launcher; only the repo copy is gated.
 # The compositor, Lua config tree and launcher all come from the ingot payload.
