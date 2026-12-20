@@ -71,7 +71,7 @@ apply_xfce_theme() {
             _theme=backlight
             _gtk=Blacklight
             _xfwm=Blacklight
-            _wall=/usr/share/copper/wallpapers/backlight-final.png
+            _wall=/usr/share/copper/wallpapers/copper-default.png
             ;;
     esac
 

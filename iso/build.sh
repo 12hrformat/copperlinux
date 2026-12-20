@@ -3786,9 +3786,25 @@ build_iso() {
     file=$(fetch "$url")
     tar -xzf "$file" -C "$stage"
   done < "$ROOT/hyprland-runtime.lock"
+  # Include the apps Niri and XFCE otherwise install on first launch.
+  local desktop_stage="$WORK/desktop-apps-stage"
+  rm -rf "$desktop_stage"; mkdir -p "$desktop_stage"
+  while read -r archive digest url; do
+    case "$archive" in ''|'#'*) continue ;; esac
+    file=$(fetch "$url")
+    tar -xzf "$file" -C "$desktop_stage"
+  done < "$ROOT/desktop-apps.lock"
+  cp -a -n "$desktop_stage"/. "$stage"/
   cp -a -n "$stage"/. "$TGT"/
-  install -D -m 0644 "$ROOT/rootfs-overlay/usr/share/copper/hyprland-overlay/.config/hypr/custom.lua" \
-    "$TGT/usr/share/copper/hyprland-skel/.config/hypr/custom.lua"
+  local overlay="$ROOT/rootfs-overlay/usr/share/copper/hyprland-overlay" rel
+  local skel="$TGT/usr/share/copper/hyprland-skel"
+  for rel in .config/hypr/custom.lua .config/hypr/hyprpaper.conf .config/kitty/custom.conf \
+             .config/foot/foot.ini .config/cava/config \
+             .config/waybar/themes/ml4w-glass-center/config; do
+    install -D -m 0644 "$overlay/$rel" "$skel/$rel"
+  done
+  rel=.config/ml4w/scripts/copper-wallpaper
+  install -D -m 0755 "$overlay/$rel" "$skel/$rel"
   [ -x "$TGT/usr/bin/Hyprland" ] && [ -x "$TGT/usr/bin/hyprland-dialog" ] || {
     echo "iso: Hyprland or its GUI utilities were not staged" >&2; exit 1;
   }

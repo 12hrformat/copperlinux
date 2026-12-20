@@ -4,9 +4,10 @@ name: build-iso
 
 on:
   push:
-    branches: ['**']
+    branches: ['**', '!main']
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -86,6 +87,9 @@ jobs:
       - name: Desktop runtime and Fastfetch checks
         run: python3 -m unittest discover -s tests -p test_desktop_runtime.py
 
+      - name: Hyprland personalization checks
+        run: sh tests/hyprland-personalization-gate.sh
+
   build:
     runs-on: ubuntu-24.04
     permissions:
@@ -110,7 +114,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**') }}
+          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**','iso/hyprland-runtime.lock','iso/desktop-apps.lock','iso/startxfce.sh','iso/startniri.sh','iso/starthyprland.sh') }}
           restore-keys: |
             copper-work-${{ github.ref_name }}-
 
@@ -156,7 +160,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**') }}
+          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**','iso/hyprland-runtime.lock','iso/desktop-apps.lock','iso/startxfce.sh','iso/startniri.sh','iso/starthyprland.sh') }}
 
       - name: Verify the systemd-only image tree
         run: sudo bash iso/build.sh unified
@@ -164,11 +168,25 @@ jobs:
       - name: Make the ISO
         run: sudo bash iso/build.sh iso
 
+      - name: Prepare release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd iso/out
+          mkdir -p release
+          sha256sum copper.iso > release/copper.iso.sha256
+          if (( $(stat -c %s copper.iso) < 2147483648 )); then
+            ln copper.iso release/copper.iso
+          else
+            split -b 1900M -d -a 3 copper.iso release/copper.iso.part-
+            (cd release && sha256sum copper.iso.part-* > copper.iso.parts.sha256)
+          fi
+
       - name: Upload copper.iso
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: copper-iso
-          path: iso/out/copper.iso
+          path: iso/out/release/*
           if-no-files-found: error
           retention-days: 14
 

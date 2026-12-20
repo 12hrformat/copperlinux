@@ -25,6 +25,8 @@ hl.config({
 
 if not reduce_motion then
     hl.curve("copper_settle", { type = "bezier", points = { {0.16, 1}, {0.3, 1} } })
-    hl.animation({ leaf = "windows", enabled = true, speed = 3, bezier = "copper_settle" })
-    hl.animation({ leaf = "workspaces", enabled = true, speed = 4, bezier = "copper_settle" })
+    hl.animation({ leaf = "windows", enabled = true, speed = 6, bezier = "copper_settle" })
+    hl.animation({ leaf = "windowsIn", enabled = true, speed = 6, bezier = "copper_settle" })
+    hl.animation({ leaf = "windowsOut", enabled = true, speed = 6, bezier = "copper_settle" })
+    hl.animation({ leaf = "workspaces", enabled = true, speed = 5.5, bezier = "copper_settle" })
 end

@@ -1,0 +1,17 @@
+[general]
+framerate = 60
+autosens = 1
+bars = 0
+sleep_timer = 0
+
+[input]
+method = pulse
+source = auto
+
+[output]
+method = noncurses
+channels = mono
+
+[color]
+background = default
+foreground = default

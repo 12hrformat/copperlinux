@@ -49,7 +49,26 @@ class DesktopRuntimeTests(unittest.TestCase):
         matched = {a for package in packages for a in archives
                    if a == package or a.startswith(package + "-")}
         self.assertEqual(set(archives) - matched,
-                         {"hyprland-0.57.2-1ppa3.tar.gz", "hyprland-def-config-1.5.tar.gz"})
+                         {"hyprland-0.57.2-1ppa3.tar.gz"})
+
+    def test_desktop_apps_are_staged_for_offline_start(self):
+        locked = {}
+        for lock in ("hyprland-runtime.lock", "desktop-apps.lock"):
+            for line in (REPO / "iso" / lock).read_text(encoding="utf-8").splitlines():
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                archive, digest, url = line.split()
+                self.assertNotIn(archive, locked)
+                self.assertRegex(digest, r"^[0-9a-f]{64}$")
+                self.assertTrue(url.startswith("https://"))
+                self.assertEqual(url.rsplit("/", 1)[-1], archive)
+                locked[archive] = digest
+        for desktop in ("niri-apps", "xfce-apps"):
+            for line in (OVERLAY / "etc/copper" / desktop).read_text().splitlines():
+                fields = line.split()
+                if len(fields) == 3 and not fields[0].startswith("#") and fields[2] == "ingot":
+                    self.assertTrue(any(a.startswith(fields[0] + "-") for a in locked),
+                                    f"{desktop}: {fields[0]} is not staged")
 
     @unittest.skipUnless(shutil.which("cc") and shutil.which("readelf") and os.name == "posix",
                          "requires a Linux compiler and readelf")

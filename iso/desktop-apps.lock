@@ -1,0 +1,19 @@
+# Niri and XFCE applications and their Ingot dependencies
+cmatrix-2.0-6.tar.gz 6c830c40a3ccf258e9c36caed99b74c6a7a19ba6ad8c57970db2928cd2a47d26 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/cmatrix-2.0-6.tar.gz
+curl-8.5.0-2ubuntu10.15.tar.gz 141eaa079352de190f87a6c5e2a816c2caf156fa37b680172032bbf984d0fd58 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/curl-8.5.0-2ubuntu10.15.tar.gz
+fastfetch-2.69.0.tar.gz b990cbdbaf3482a42dc32a1749a0617185fa15533b3c9d4654b85f44d92b04c5 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/fastfetch-2.69.0.tar.gz
+libpcre2-8-0-10.42-4ubuntu2.1.tar.gz 2f993fbe318706a3e4cb71f9544ce8148145bebba5e5586fd673eeb9baf27f27 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/libpcre2-8-0-10.42-4ubuntu2.1.tar.gz
+libglib2.0-0t64-2.80.0-6ubuntu1.tar.gz 8d96cbb58343e2aa09dadcf170fdb74a7b0df0a985856cc10c1a18bb468d6a51 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/libglib2.0-0t64-2.80.0-6ubuntu1.tar.gz
+firefox-157.0.1-1.tar.gz 000850bd32f1f8c65d79cb548dbb36b4691a54bcf09f1b551a705b30ca3b95e0 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/firefox-157.0.1-1.tar.gz
+git-1_2.43.0-1ubuntu7.3.tar.gz d986ad31477cb304e54534d186a85699f52ec33979d56a304876d30fd0b61dc7 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/git-1_2.43.0-1ubuntu7.3.tar.gz
+mousepad-0.6.1-1build2.tar.gz fe683c98174fe4e3236291d20b733bfe02f8c30fadfab1b835faebec6c9afcbf https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/mousepad-0.6.1-1build2.tar.gz
+ristretto-0.13.1-1build2.tar.gz c7235e7ee931ae7099f8f3f1d51af3dae38a98264f1d3082ed186d8e624af785 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/ristretto-0.13.1-1build2.tar.gz
+tumbler-4.18.1-1.1build4.tar.gz 21124d94d45dd47efdb3c01dee31b776c711644d9b77436d0a115bd1205e54cb https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/tumbler-4.18.1-1.1build4.tar.gz
+ncurses-base-6.4+20240113-1ubuntu2.2.tar.gz fb516c1001c98c2373b349956fdbf7011b931c30867b52634b10d457f29d265a https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/ncurses-base-6.4+20240113-1ubuntu2.2.tar.gz
+vim-2_9.1.0016-1ubuntu7.20.tar.gz adf59525a3d8b1e82de2c7036746a8e927e0545d7c1a2fe5fe77130cd0c8851f https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/vim-2_9.1.0016-1ubuntu7.20.tar.gz
+xarchiver-1_0.5.4.22-1build2.tar.gz bf517eac298f46452ab82ffaf915e1cef1521484a37fc38e44892418c1bb2a7f https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/xarchiver-1_0.5.4.22-1build2.tar.gz
+xfce4-notifyd-0.9.4-1.tar.gz d4e1cb7369cb57e30adfb4c621caeff21a40c9eaa6a9c915e82f9271e5163ff3 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/xfce4-notifyd-0.9.4-1.tar.gz
+xfce4-screenshooter-1.10.5-1build1.tar.gz a2726f1ff4658034d023f7c825dd361c01404ede38fbc672131f5aae55cce54c https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/xfce4-screenshooter-1.10.5-1build1.tar.gz
+xfce4-taskmanager-1.5.7-1build1.tar.gz f0595ab8074f65804cb0fb2a147a310ce31dd5c7f33cdf9270eb05a87ab7d05e https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/xfce4-taskmanager-1.5.7-1build1.tar.gz
+libx11-data-2_1.8.7-1ubuntu0.1.tar.gz 507aeec53fda62eac6ad218cdf39c3068cb240d6ccffd8efa07d9b3f0c494b8d https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/libx11-data-2_1.8.7-1ubuntu0.1.tar.gz
+niri-configs-fdab48c.tar.gz 0016b11ea839aa13ee8d2affc9f409c87c96ab45eb2ee05d78a762c0a5d5ffa0 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/niri-configs-fdab48c.tar.gz

@@ -1,0 +1,36 @@
+#!/usr/bin/env sh
+# Prefer the Hyprland wallpaper and keep Copper's wallpaper as a fallback.
+set -u
+
+DEFAULT_WALL=/usr/share/copper/wallpapers/copper-default.png
+WALL=${COPPER_WALLPAPER:-/usr/share/copper/wallpapers/anime-girl.png}
+if [ ! -r "$WALL" ]; then
+    WALL=$DEFAULT_WALL
+fi
+[ -r "$WALL" ] || exit 0
+
+STATE=${XDG_RUNTIME_DIR:-/tmp}
+LOG="$STATE/copper-wallpaper.log"
+
+pkill -x hyprpaper >/dev/null 2>&1 || true
+pkill -x swaybg >/dev/null 2>&1 || true
+
+if command -v hyprpaper >/dev/null 2>&1; then
+    CONFIG=$(mktemp "$STATE/copper-hyprpaper.XXXXXX") || exit 1
+    {
+        printf 'splash = false\nwallpaper {\n    monitor =\n    path = %s\n}\n' "$WALL"
+    } > "$CONFIG"
+    hyprpaper --config "$CONFIG" >"$LOG" 2>&1 &
+    sleep 2
+    rm -f "$CONFIG"
+    if pgrep -x hyprpaper >/dev/null 2>&1; then
+        exit 0
+    fi
+    echo "copper-wallpaper: hyprpaper exited, trying swaybg" >>"$LOG"
+fi
+
+if command -v swaybg >/dev/null 2>&1; then
+    swaybg -i "$WALL" -m fill >>"$LOG" 2>&1 &
+fi
+
+exit 0

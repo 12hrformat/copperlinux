@@ -5,6 +5,9 @@ its own license and attribution.
 
 ## Desktop configurations
 
+- `anime-girl.png` is a user-supplied Hyprland wallpaper. Its artist and
+  redistribution terms have not been provided. Confirm those terms before
+  redistributing the image.
 - The optional Hyprland configuration package is based on
   [ML4W Dotfiles](https://github.com/mylinuxforwork/dotfiles), published under
   [GPL-3.0](https://github.com/mylinuxforwork/dotfiles/blob/main/LICENSE).
