@@ -288,7 +288,7 @@ fi
 missing=
 if [ -r "$APPS" ]; then
     while read -r cname cprobe corigin; do
-        case "$cname" in ''|\#*) continue ;;
+        case "$cname" in ''|'#'*) continue ;; esac
         esac
         [ -n "$cprobe" ] || continue
         [ -e "$cprobe" ] && continue
