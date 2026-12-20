@@ -60,7 +60,20 @@ Chb32BmiU/P9Khquv9XoDETCghWHA8hKlyFA9J9fw1KsDSR7CxSxv9ge31wYdPxm
 -----END PUBLIC KEY-----
 INGOT_PUBKEY_1
        ;;
-    2) return 1 ;; # reserved for the next rotation key
+    2) cat <<'INGOT_PUBKEY_2'
+-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA1w5YOd+5LoDIDgxsg6bD
+ts/o+12nTHqecOGpoKVE16s5zvb7McnZInzkD3k4VJXYgo3dh2kSaJ8545HO6nhv
+Fe5Qs/v1/ueeNyvPxX6H+d5SdNUKiTHT1aFuubyCdL9AvQ/9+1T2EVSNKdtuhqsM
+50U4IBZitcAJo4y9oBLe3bkIah8AtC+91FORKSrJ0EZ6vzS96d5YFP7z16ykRsYN
+51czbPqJ9ihohfzG1eGZYo0bUxKin7OrUU8cWZk9UYywQlTZAIfzLmw8h3hbe/P3
+mwZLYUM83PmAj2/F/byZLpaw8fp9iDqXJ37lLRpTQV+5pWtsUOVsqBar0aMI+WSw
+udUB73qGTGArFc5WP0WOzq/1YiJ37mRzbhZVxvthPLGBX5hMvsq9CSFmQTYVHlWA
+alQXjUX2tYtQcUAo+vHftJ7dWeCvcG9oai1sM/wldDqfc3/WpiRk5AxQbaSs4QZ0
+vvRlMhO+awXIdop08gQZALk5kf3LNwBAxBNwS2opgFCjAgMBAAE=
+-----END PUBLIC KEY-----
+INGOT_PUBKEY_2
+    ;;
     *) return 1 ;;
   esac
 }
