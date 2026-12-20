@@ -20,7 +20,7 @@ before you ask; No it's not based on Debian or Arch or any other pre-built Linux
 ## Take a look
 
 <p align="center">
-  <img src="screenshots/ss1.png" alt="Copper Linux desktop" width="90%" />
+  <img src="screenshots/copper.webp" alt="Copper Linux desktop" width="90%" />
 </p>
 <p align="center">
   <img src="screenshots/ss2.png" alt="Copper Linux desktop, second view" width="49%" />
