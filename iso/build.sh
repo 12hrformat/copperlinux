@@ -1002,6 +1002,25 @@ make_merged_usr_bridge() {   # make_merged_usr_bridge <staged-root>
   echo "  lib/systemd: merged-usr bridge back in place"
 }
 
+# Copy a staged tree into an existing tree without overwriting files it already
+# has. Plain `cp -a -n` still errors when the source has a directory where the
+# destination has a file or symlink (a newer linux-firmware ships real
+# nvidia/ad10x directories where a cached tree has links). Remove only those
+# blocking non-directories, never a real directory, then let cp merge the tree.
+copy_tree_new_only() {   # copy_tree_new_only <source> <target>
+  local src=$1 dst=$2 rel path
+  while IFS= read -r -d '' rel; do
+    rel=${rel#./}
+    [ -n "$rel" ] || continue
+    path="$dst/$rel"
+    if { [ -e "$path" ] || [ -L "$path" ]; } \
+       && { [ -L "$path" ] || [ ! -d "$path" ]; }; then
+      rm -f "$path"
+    fi
+  done < <(cd "$src" && find . -mindepth 1 -type d -print0)
+  cp -a -n "$src"/. "$dst"/
+}
+
 # Copy a staged package tree into the staged rootfs.
 #
 # The bridge has to come off for the copy (see above) and goes back on if
@@ -1010,7 +1029,7 @@ make_merged_usr_bridge() {   # make_merged_usr_bridge <staged-root>
 copy_stage_in() {        # copy_stage_in <stage> <target>
   local stage=$1 tgt=$2
   drop_merged_usr_bridge "$tgt"
-  cp -a -n "$stage"/. "$tgt"/
+  copy_tree_new_only "$stage" "$tgt"
   if [ "$(init_flavour "$tgt")" = systemd ]; then
     make_merged_usr_bridge "$tgt"
   fi

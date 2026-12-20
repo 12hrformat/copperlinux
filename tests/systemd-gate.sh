@@ -1083,6 +1083,91 @@ else
         "the guard no longer asks whether the tree still has the _seatd group"
 fi
 
+# ---------------- 9. copy_stage_in merges package dirs over cached non-dirs --
+# A cached tree can hold an old symlink or file where the newer package has a
+# directory (linux-firmware's nvidia/ad10x). Plain cp -a -n failed the GUI stage
+# on that layout; copy_stage_in must replace only the blocking non-directory,
+# keep existing files and real directories, and never follow a destination link.
+eval "$(extract copy_tree_new_only)"
+eval "$(extract merged_usr_bridge)"
+eval "$(extract drop_merged_usr_bridge)"
+eval "$(extract make_merged_usr_bridge)"
+eval "$(extract copy_stage_in)"
+
+CT="$TMP/copy-tree"; rm -rf "$CT"
+mkdir -p "$CT/stage/lib/firmware/nvidia/ad103/sub" \
+         "$CT/stage/lib/firmware/nvidia/ad104" \
+         "$CT/stage/lib/firmware/nvidia/ad106" \
+         "$CT/stage/lib/firmware/existing" \
+         "$CT/tgt/lib/firmware/nvidia" \
+         "$CT/tgt/lib/firmware/existing" \
+         "$CT/outside"
+printf 'new ad103 firmware\n' > "$CT/stage/lib/firmware/nvidia/ad103/sub/fw.bin"
+printf 'new ad104 firmware\n' > "$CT/stage/lib/firmware/nvidia/ad104/fw.bin"
+printf 'new ad106 firmware\n' > "$CT/stage/lib/firmware/nvidia/ad106/fw.bin"
+printf 'new existing entry\n' > "$CT/stage/lib/firmware/existing/new"
+printf 'old existing entry\n' > "$CT/tgt/lib/firmware/existing/keep"
+printf 'source keep\n' > "$CT/stage/keep.txt"
+printf 'tree keep\n' > "$CT/tgt/keep.txt"
+printf 'old file squatting on a directory name\n' \
+    > "$CT/tgt/lib/firmware/nvidia/ad103"
+ln -s /nonexistent "$CT/tgt/lib/firmware/nvidia/ad104"
+ln -s ../../../../outside "$CT/tgt/lib/firmware/nvidia/ad106"
+
+if copy_stage_in "$CT/stage" "$CT/tgt" 2>"$CT/copy.err"; then
+    ok "copy_stage_in merges over a cached non-directory without failing"
+else
+    bad "copy_stage_in merges over a cached non-directory without failing" \
+        "$(tr '\n' '|' < "$CT/copy.err")"
+fi
+if [ -d "$CT/tgt/lib/firmware/nvidia/ad103" ] \
+   && [ ! -L "$CT/tgt/lib/firmware/nvidia/ad103" ] \
+   && grep -q 'new ad103 firmware' \
+        "$CT/tgt/lib/firmware/nvidia/ad103/sub/fw.bin" 2>/dev/null; then
+    ok "a file squatting on a package directory is replaced by the directory"
+else
+    bad "a file squatting on a package directory is replaced by the directory" \
+        "$(ls -ld "$CT/tgt/lib/firmware/nvidia/ad103" 2>&1)"
+fi
+if [ -d "$CT/tgt/lib/firmware/nvidia/ad104" ] \
+   && [ ! -L "$CT/tgt/lib/firmware/nvidia/ad104" ] \
+   && grep -q 'new ad104 firmware' \
+        "$CT/tgt/lib/firmware/nvidia/ad104/fw.bin" 2>/dev/null; then
+    ok "a broken symlink squatting on a package directory is replaced"
+else
+    bad "a broken symlink squatting on a package directory is replaced" \
+        "$(ls -ld "$CT/tgt/lib/firmware/nvidia/ad104" 2>&1)"
+fi
+if [ -d "$CT/tgt/lib/firmware/nvidia/ad106" ] \
+   && [ ! -L "$CT/tgt/lib/firmware/nvidia/ad106" ] \
+   && grep -q 'new ad106 firmware' \
+        "$CT/tgt/lib/firmware/nvidia/ad106/fw.bin" 2>/dev/null; then
+    ok "a directory symlink is replaced rather than followed"
+else
+    bad "a directory symlink is replaced rather than followed" \
+        "$(ls -ld "$CT/tgt/lib/firmware/nvidia/ad106" 2>&1)"
+fi
+if [ -z "$(ls -A "$CT/outside")" ]; then
+    ok "the copy does not write through a replaced directory symlink"
+else
+    bad "the copy does not write through a replaced directory symlink" \
+        "$(ls -A "$CT/outside" | tr '\n' ' ')"
+fi
+if grep -q 'tree keep' "$CT/tgt/keep.txt" 2>/dev/null; then
+    ok "an existing file still wins over the package file"
+else
+    bad "an existing file still wins over the package file" \
+        "$(cat "$CT/tgt/keep.txt" 2>&1 | tr '\n' '|')"
+fi
+if [ -d "$CT/tgt/lib/firmware/existing" ] \
+   && grep -q 'old existing entry' "$CT/tgt/lib/firmware/existing/keep" 2>/dev/null \
+   && grep -q 'new existing entry' "$CT/tgt/lib/firmware/existing/new" 2>/dev/null; then
+    ok "a real destination directory is kept and merged into"
+else
+    bad "a real destination directory is kept and merged into" \
+        "$(ls -lA "$CT/tgt/lib/firmware/existing" 2>&1 | tr '\n' '|')"
+fi
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "systemd PID 1 gate: all checks passed"

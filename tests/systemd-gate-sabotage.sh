@@ -407,6 +407,14 @@ run_case "the dhcp helper stops asking for ARPHRD_ETHER" \
     'ether_type=2' \
     "FAIL.*discovers the interface from sysfs"
 
+# A cached tree can hold a non-directory where the newer package has a directory;
+# reverting the stage copy to plain cp -a -n reproduces the CI GUI hang/error.
+run_case "package copy keeps failing on a directory over a cached non-directory" \
+    "$B" \
+    '  copy_tree_new_only "$stage" "$tgt"' \
+    '  cp -a -n "$stage"/. "$tgt"/' \
+    "FAIL.*a file squatting on a package directory is replaced"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "sabotage suite: the gate catches every planted defect"
