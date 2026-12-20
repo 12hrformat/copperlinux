@@ -62,7 +62,11 @@ These findings shaped the implementation:
    cgroups/BPF (`CGROUPS`, `CGROUP_BPF`, `BPF`, `BPF_SYSCALL`), `SECURITY`,
    `SECURITY_LANDLOCK`, and `landlock` leading the active `CONFIG_LSM` list.
    Landlock compiled in is not enough; the exec helper refuses to run below
-   ABI 6 or if scopes are unavailable.
+   ABI 6 or if scopes are unavailable. With cgroup/BPF device enforcement
+   compiled in, packaged units that set `DevicePolicy=closed` are now actually
+   confined; iwd is one. The QEMU boot probe's test-only iwd drop-in therefore
+   allows `/dev/ttyS0` explicitly so its marker shell can report the start
+   result.
 5. **Existing Copper pieces are preserved.** Build wiring only adds the Veil
    artefacts, the GUI runtime packages (`python3`, `python3-gi`,
    `gir1.2-gtk-3.0`), and their build-time/CI assertions; tmpfiles adds the
@@ -735,8 +739,10 @@ providing more than this:
   session-menu, or installer integration. Live Niri and Hyprland sessions,
   polkit authentication prompts, and the GTK window under a real display
   server have not been exercised in this environment (see Testing).
-- **No boot validation.** The full ISO build, kernel build, chroot package
-  installation, QEMU boot, real hardware, and Wi-Fi behavior have not been
+- **Boot validation is limited to QEMU CI.** The `build` job builds the
+  kernel, stages the GUI packages, builds the ISO and passes the five QEMU boot
+  gates (default systemd/iwd/network, USB, SCSI, wizard and systemd-only).
+  Real hardware, Wi-Fi hardware, and interactive desktop sessions were not
   exercised in this environment (see Testing).
 
 ## 6. Testing and evidence
@@ -768,6 +774,19 @@ smoke section under `broadwayd`):
   `veil-ui-gate.sh` (157 checks) reported PASS. The single skip was
   `plymouth-gate.sh` (21 checks ran; 2 skipped because `plymouthd`/`strings`
   are absent on this host), and skips are not counted as passing.
+
+GitHub Actions CI (`.github/workflows/build-iso.yml`) on commit `bbdb25b`
+(run `50602110775`) completed the full `build` job: it compiled the kernel with
+the required Landlock, namespace and cgroup options, staged
+`python3`/`python3-gi`/`gir1.2-gtk-3.0` into the rootfs, created
+`iso/out/copper.iso`, and passed all five QEMU boot gates (`boot-gate.sh`
+default, `--usb`, `--scsi`, `--serial`, `--systemd`). The iwd boot-gate probe
+was first reproduced locally under WSL QEMU/KVM against the failed ISO: with
+cgroup device policy enforced, the probe's `ExecStartPost` shell could not
+open `/dev/ttyS0`; granting `DeviceAllow=/dev/ttyS0 rw` in the test drop-in
+fixed the probe. The CI `checks` job runs the full gate suite on Ubuntu 24.04,
+where the 11 GTK smoke checks are explicit skips because the runner lacks
+GTK 3 Python bindings and a display.
 
 Coverage of `tests/veil-gate.sh`:
 
@@ -851,12 +870,13 @@ skips are never passing.
 
 Limitations of the evidence:
 
-- Not run here: full ISO build, kernel build, chroot package installation of
-  `python3`/`python3-gi`/`gir1.2-gtk-3.0`, QEMU/ISO boot, real hardware and
-  Wi-Fi validation, a live Niri or Hyprland session, a real pkexec/polkit
-  authentication prompt, and manual human interaction with the GUI window.
-  The `build.sh` GUI/kernel/package wiring is statically checked and
-  `bash -n` clean, but was not executed through an actual image build.
+- Not run locally in the WSL workspace: full ISO build, kernel build, chroot
+  package installation of `python3`/`python3-gi`/`gir1.2-gtk-3.0`, and
+  QEMU/ISO boot. Those completed in the GitHub Actions CI `build` job (see
+  above). Still unexercised: real hardware and Wi-Fi validation, a live Niri
+  or Hyprland session, a real pkexec/polkit authentication prompt, manual
+  human interaction with the GUI window, and running the two Veil gates
+  inside the built image.
 - The GTK smoke tests run against a headless `broadwayd` display and drive
   the view through its real GTK widgets and callbacks, not through a visual or
   manual session.
@@ -871,11 +891,11 @@ Limitations of the evidence:
 
 ## 7. Next stages
 
-1. Build and boot the ISO in QEMU/on hardware; verify the kernel config
-   (`CONFIG_LSM="landlock,yama"`, namespaces, cgroup BPF, Landlock), verify
-   the chroot install of `python3`, `python3-gi` and `gir1.2-gtk-3.0`, and
-   run both `tests/veil-gate.sh` and `tests/veil-ui-gate.sh` inside the target
-   image.
+1. Run both `tests/veil-gate.sh` and `tests/veil-ui-gate.sh` inside the target
+   image (or a booted live session) and validate on real hardware. CI already
+   builds the kernel with `CONFIG_LSM="landlock,yama"`, namespaces, cgroups/BPF
+   and Landlock, installs `python3`, `python3-gi` and `gir1.2-gtk-3.0`, and
+   passes the five QEMU boot gates.
 2. Exercise the GUI in real Niri and Hyprland sessions: application menu,
    Niri `Mod+Alt+V`, Hyprland `SUPER + ALT + V` (fresh wrapper, pre-existing
    `HYPRLAND_CONFIG`, unsafe wrapper path), the pkexec/polkit
