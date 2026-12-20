@@ -11,7 +11,6 @@ BUILD="$REPO/iso/build.sh"
 # build.sh's ROOT is its own directory (iso/), and fetch_sha256 reads the
 # Hyprland runtime lock from there. The extracted functions run here too.
 ROOT="$REPO/iso"
-LOCK="$ROOT/hyprland-runtime.lock"
 [ -f "$BUILD" ] || { echo "FAIL missing $BUILD" >&2; exit 1; }
 
 pass=0; fail=0
@@ -101,52 +100,62 @@ else
     bad "an unknown archive name has no pin"
 fi
 
-# The Hyprland runtime lock is the pin table for the archives that Ingot and
-# build_iso stage; verify every row names one HTTPS archive matching its URL
-# basename and that fetch_sha256 returns exactly the reviewed digest.
-if [ -r "$LOCK" ]; then
+# The runtime and desktop app locks are the pin tables for the archives that
+# Ingot and build_iso stage. Verify every row of both names one HTTPS archive
+# matching its URL basename and that fetch_sha256 returns exactly the reviewed
+# digest.
+declare -A lock_seen=()
+lock_files="hyprland-runtime.lock desktop-apps.lock"
+for lock_name in $lock_files; do
+    lock="$ROOT/$lock_name"
+    if [ ! -r "$lock" ]; then
+        bad "$lock_name exists and is readable" "missing $lock"
+        continue
+    fi
     lock_ok=1
     lock_n=0
-    declare -A lock_seen=()
     while read -r l_archive l_digest l_url l_extra; do
         case "$l_archive" in ''|'#'*) continue ;; esac
         lock_n=$((lock_n + 1))
         if [ -n "${l_extra:-}" ] || [[ ! "$l_archive" =~ ^[A-Za-z0-9._+-]+$ ]] \
            || [[ ! "$l_digest" =~ ^[0-9a-f]{64}$ ]] \
            || [[ ! "$l_url" =~ ^https:// ]]; then
-            bad "Hyprland lock row $lock_n is a well-formed HTTPS archive pin" \
+            bad "$lock_name row $lock_n is a well-formed HTTPS archive pin" \
                 "row: '$l_archive $l_digest $l_url $l_extra'"
             lock_ok=0
             continue
         fi
         if [ "${l_url##*/}" != "$l_archive" ]; then
-            bad "Hyprland lock archive $l_archive matches its URL basename" "url: $l_url"
+            bad "$lock_name archive $l_archive matches its URL basename" "url: $l_url"
             lock_ok=0
         fi
         if [ -n "${lock_seen[$l_archive]:-}" ]; then
-            bad "Hyprland lock names $l_archive once" "duplicate row"
+            bad "$lock_name names $l_archive once across both lock files" \
+                "duplicate row (already in ${lock_seen[$l_archive]})"
             lock_ok=0
         fi
-        lock_seen[$l_archive]=1
+        lock_seen[$l_archive]=$lock_name
         got=$(fetch_sha256 "$l_archive") || got=
         if [ "$got" != "$l_digest" ]; then
-            bad "Hyprland lock pin for $l_archive matches the reviewed SHA-256" "got '$got'"
+            bad "$lock_name pin for $l_archive matches the reviewed SHA-256" "got '$got'"
             lock_ok=0
         fi
-    done < "$LOCK"
+    done < "$lock"
     if [ "$lock_ok" -eq 1 ] && [ "$lock_n" -gt 0 ]; then
-        ok "all $lock_n Hyprland runtime lock pins are HTTPS archives with matching SHA-256 values"
+        ok "all $lock_n $lock_name pins are HTTPS archives with matching SHA-256 values"
     else
-        bad "Hyprland runtime lock has verified archive pins" "rows=$lock_n ok=$lock_ok"
+        bad "$lock_name has verified archive pins" "rows=$lock_n ok=$lock_ok"
     fi
-else
-    bad "Hyprland runtime lock exists and is readable" "missing $LOCK"
-fi
-if ( ROOT="$TMP/no-such-root"; fetch_sha256 hyprland-0.57.2-1ppa3.tar.gz ) >/dev/null 2>&1; then
-    bad "an absent Hyprland lock cannot authorize a payload" "lookup succeeded"
-else
-    ok "an absent Hyprland lock cannot authorize a payload"
-fi
+done
+for absent_name in hyprland-runtime.lock desktop-apps.lock; do
+    probe=hyprland-0.57.2-1ppa3.tar.gz
+    [ "$absent_name" = desktop-apps.lock ] && probe=cmatrix-2.0-6.tar.gz
+    if ( ROOT="$TMP/no-such-root"; fetch_sha256 "$probe" ) >/dev/null 2>&1; then
+        bad "an absent $absent_name cannot authorize a payload" "lookup succeeded"
+    else
+        ok "an absent $absent_name cannot authorize a payload"
+    fi
+done
 
 # Every literal URL passed to fetch/build_gnu must resolve to a shipped pin.
 missing_pin=0

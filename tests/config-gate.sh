@@ -399,6 +399,27 @@ hasnt iso/build.sh 'apt-get "\$\{AOPT\[@\]\}" update -qq' \
     "no PPA stage trusts a bare apt-get update"
 
 echo
+echo "config: the private Noble apt indexes list one suite per line"
+# One-line sources.list entries take exactly one distribution. Writing
+# "noble noble-updates noble-security" made apt treat the latter two as
+# component names and skip them with only a warning, so the GUI stage resolved
+# release-pocket packages older than the systemd stage's updates.
+has iso/build.sh 'noble_apt_sources()' \
+    "the Noble apt source has one shared writer"
+has iso/build.sh 'noble_apt_sources "$GA/sources.list.d/noble.list"' \
+    "the GUI stage writes its Noble sources through the shared writer"
+has iso/build.sh 'noble_apt_sources "$HA/etc/apt/sources.list.d/noble.list"' \
+    "the Niri stage writes its Noble sources through the shared writer"
+has iso/build.sh 'deb http://archive.ubuntu.com/ubuntu noble main universe restricted multiverse' \
+    "the Noble sources include the release pocket"
+has iso/build.sh 'deb http://archive.ubuntu.com/ubuntu noble-updates main universe restricted multiverse' \
+    "the Noble sources include noble-updates on its own line"
+has iso/build.sh 'deb http://archive.ubuntu.com/ubuntu noble-security main universe restricted multiverse' \
+    "the Noble sources include noble-security on its own line"
+hasnt iso/build.sh 'noble noble-updates noble-security' \
+    "no one-line source packs several Noble suites into its distribution field"
+
+echo
 echo "config: CI builds and boots the systemd-only image"
 has .github/workflows/build-iso.yml 'sudo bash iso/build.sh unified' \
     "the workflow builds the unified tree"

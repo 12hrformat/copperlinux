@@ -224,6 +224,7 @@ eval "$(extract init_flavour)"
 eval "$(extract power_links)"
 eval "$(extract stamped_skip)"
 eval "$(extract stamp_set)"
+eval "$(extract drop_replaced_stage_files)"
 copper_identity() { :; }      # re-asserting /etc/os-release is not under test
 eval "$(extract build_systemd)"
 
@@ -241,6 +242,7 @@ RUN="$TMP/run-stage.sh"
     extract power_links
     extract stamped_skip
     extract stamp_set
+    extract drop_replaced_stage_files
     extract build_systemd
     echo 'copper_identity() { :; }'
     echo 'build_systemd'
@@ -1166,6 +1168,69 @@ if [ -d "$CT/tgt/lib/firmware/existing" ] \
 else
     bad "a real destination directory is kept and merged into" \
         "$(ls -lA "$CT/tgt/lib/firmware/existing" 2>&1 | tr '\n' '|')"
+fi
+
+# A rerun of a package stage over a cached tree must refresh files that the
+# previous copy of that stage put there, while base/overlay files still win and
+# destination parent symlinks are never followed.
+eval "$(extract drop_replaced_stage_files)"
+CT2="$TMP/copy-refresh"; rm -rf "$CT2"
+mkdir -p "$CT2/old/usr/bin" "$CT2/old/usr/lib" "$CT2/old/etc" \
+         "$CT2/old/usr/share" \
+         "$CT2/new/usr/bin" "$CT2/new/usr/lib" "$CT2/new/etc" \
+         "$CT2/tgt/usr/bin" "$CT2/tgt/usr/lib" "$CT2/tgt/etc" \
+         "$CT2/protected/etc" "$CT2/outside"
+printf 'old package binary\n' > "$CT2/old/usr/bin/tool"
+printf 'old package library\n' > "$CT2/old/usr/lib/libx.so.1"
+ln -s libx.so.1 "$CT2/old/usr/lib/libx.so"
+printf 'copper overlay\n' > "$CT2/old/etc/overlay.conf"
+printf 'old package value\n' > "$CT2/old/usr/bin/base-shadowed"
+printf 'sentinel\n' > "$CT2/old/usr/share/victim"
+printf 'new package binary\n' > "$CT2/new/usr/bin/tool"
+printf 'new package library\n' > "$CT2/new/usr/lib/libx.so.1"
+ln -s libx.so.1 "$CT2/new/usr/lib/libx.so"
+printf 'package would overwrite overlay\n' > "$CT2/new/etc/overlay.conf"
+printf 'new package value\n' > "$CT2/new/usr/bin/base-shadowed"
+printf 'old package binary\n' > "$CT2/tgt/usr/bin/tool"
+printf 'old package library\n' > "$CT2/tgt/usr/lib/libx.so.1"
+ln -s libx.so.1 "$CT2/tgt/usr/lib/libx.so"
+printf 'copper overlay\n' > "$CT2/tgt/etc/overlay.conf"
+printf 'protected overlay\n' > "$CT2/protected/etc/overlay.conf"
+printf 'base file wins\n' > "$CT2/tgt/usr/bin/base-shadowed"
+printf 'sentinel\n' > "$CT2/outside/victim"
+ln -s "$CT2/outside" "$CT2/tgt/usr/share"
+
+drop_replaced_stage_files "$CT2/old" "$CT2/tgt" "$CT2/protected"
+if [ ! -e "$CT2/tgt/usr/bin/tool" ] && [ ! -L "$CT2/tgt/usr/bin/tool" ] \
+   && [ ! -e "$CT2/tgt/usr/lib/libx.so" ] && [ ! -L "$CT2/tgt/usr/lib/libx.so" ]; then
+    ok "a refreshed package stage drops files the cached stage had copied"
+else
+    bad "a refreshed package stage drops files the cached stage had copied" \
+        "$(ls -l "$CT2/tgt/usr/bin/tool" "$CT2/tgt/usr/lib/libx.so" 2>&1 | tr '\n' '|')"
+fi
+if grep -q 'copper overlay' "$CT2/tgt/etc/overlay.conf" 2>/dev/null \
+   && grep -q 'base file wins' "$CT2/tgt/usr/bin/base-shadowed" 2>/dev/null; then
+    ok "a refreshed package stage keeps protected overlay and base files"
+else
+    bad "a refreshed package stage keeps protected overlay and base files" \
+        "$(cat "$CT2/tgt/etc/overlay.conf" "$CT2/tgt/usr/bin/base-shadowed" 2>&1 | tr '\n' '|')"
+fi
+if grep -q 'sentinel' "$CT2/outside/victim" 2>/dev/null; then
+    ok "a refreshed package stage does not follow a destination parent symlink"
+else
+    bad "a refreshed package stage does not follow a destination parent symlink" \
+        "$(ls -l "$CT2/outside/victim" 2>&1)"
+fi
+copy_stage_in "$CT2/new" "$CT2/tgt"
+if grep -q 'new package binary' "$CT2/tgt/usr/bin/tool" 2>/dev/null \
+   && grep -q 'new package library' "$CT2/tgt/usr/lib/libx.so.1" 2>/dev/null \
+   && [ "$(readlink "$CT2/tgt/usr/lib/libx.so" 2>/dev/null)" = "libx.so.1" ] \
+   && grep -q 'copper overlay' "$CT2/tgt/etc/overlay.conf" 2>/dev/null \
+   && grep -q 'base file wins' "$CT2/tgt/usr/bin/base-shadowed" 2>/dev/null; then
+    ok "a refreshed package stage installs the new package files"
+else
+    bad "a refreshed package stage installs the new package files" \
+        "$(cat "$CT2/tgt/usr/bin/tool" "$CT2/tgt/etc/overlay.conf" "$CT2/tgt/usr/bin/base-shadowed" 2>&1 | tr '\n' '|')"
 fi
 
 echo

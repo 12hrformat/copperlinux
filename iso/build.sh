@@ -198,8 +198,15 @@ fetch_sha256() { # fetch_sha256 <archive-basename> -> expected lowercase sha256
     firefox-153.9.0esr.tar.xz)
       echo 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99 ;;
     *)
-      awk -v name="$1" '$1 == name { print $2; found=1; exit }
-        END { if (!found) exit 1 }' "$ROOT/hyprland-runtime.lock" ;;
+      local lock
+      for lock in "$ROOT/hyprland-runtime.lock" "$ROOT/desktop-apps.lock"; do
+        [ -r "$lock" ] || continue
+        if awk -v name="$1" '$1 == name { print $2; found=1; exit }
+          END { exit !found }' "$lock"; then
+          return 0
+        fi
+      done
+      return 1 ;;
   esac
 }
 
@@ -336,6 +343,19 @@ apt_update_for() {
   echo "apt: $pkg never appeared in the indexes; apt said:" >&2
   tail -n 40 "$log" >&2 2>/dev/null || :
   return 1
+}
+
+# Ubuntu's archive indexes are per suite. The one-line sources.list grammar
+# accepts a single distribution; putting noble-updates or noble-security in
+# that slot makes apt read them as component names, warn, and silently skip
+# those indexes. Keep one suite per line so every stage resolves the same
+# updates and security packages.
+noble_apt_sources() { # noble_apt_sources <sources.list path>
+  printf '%s\n' \
+    'deb http://archive.ubuntu.com/ubuntu noble main universe restricted multiverse' \
+    'deb http://archive.ubuntu.com/ubuntu noble-updates main universe restricted multiverse' \
+    'deb http://archive.ubuntu.com/ubuntu noble-security main universe restricted multiverse' \
+    > "$1"
 }
 
 # ---------------------------------------------------------------
@@ -1021,6 +1041,52 @@ copy_tree_new_only() {   # copy_tree_new_only <source> <target>
   cp -a -n "$src"/. "$dst"/
 }
 
+# A cached stage from the previous run still describes the files that stage
+# copied. When a stage reruns (because build.sh or its inputs changed) those
+# files must be refreshed, not kept by copy_stage_in's existing-file rule. Drop
+# only files or symlinks whose destination still matches the cached stage
+# exactly, so a base/overlay file with its own content or a path protected by
+# the overlay is never replaced. Parent symlinks are not followed.
+drop_replaced_stage_files() {  # drop_replaced_stage_files <old-stage> <target> [protected-root]
+  local src=$1 dst=$2 protected=${3:-} rel s d part dir check
+  [ -d "$src" ] && [ -d "$dst" ] || return 0
+  while IFS= read -r -d '' rel; do
+    rel=${rel#./}
+    [ -n "$rel" ] || continue
+    if [ -n "$protected" ] \
+       && { [ -e "$protected/$rel" ] || [ -L "$protected/$rel" ]; }; then
+      continue
+    fi
+    s="$src/$rel"; d="$dst/$rel"
+    if [ -L "$s" ]; then
+      [ -L "$d" ] && [ "$(readlink "$s")" = "$(readlink "$d")" ] || continue
+    elif [ -f "$s" ]; then
+      [ -f "$d" ] && [ ! -L "$d" ] || continue
+      cmp -s "$s" "$d" || continue
+    else
+      continue
+    fi
+    dir=${rel%/*}
+    if [ "$dir" = "$rel" ]; then
+      rm -f "$d"
+      continue
+    fi
+    check="$dst"
+    while :; do
+      part=${dir%%/*}
+      check="$check/$part"
+      if [ -L "$check" ]; then
+        break
+      fi
+      if [ "$part" = "$dir" ]; then
+        rm -f "$d"
+        break
+      fi
+      dir=${dir#*/}
+    done
+  done < <(cd "$src" && find . \( -type f -o -type l \) -print0)
+}
+
 # Copy a staged package tree into the staged rootfs.
 #
 # The bridge has to come off for the copy (see above) and goes back on if
@@ -1642,8 +1708,7 @@ build_gui() {
   # another distribution. Mixing host packages can require a newer glibc.
   local GA="$WORK/gui-apt"
   mkdir -p "$GA/sources.list.d" "$GA/lists/partial"
-  printf '%s\n' 'deb http://archive.ubuntu.com/ubuntu noble noble-updates noble-security main universe restricted multiverse' \
-    > "$GA/sources.list.d/noble.list"
+  noble_apt_sources "$GA/sources.list.d/noble.list"
   local -a GOPT=(-o Dir::Etc::sourcelist=/dev/null
     -o Dir::Etc::sourceparts="$GA/sources.list.d"
     -o Dir::State::lists="$GA/lists" -o Acquire::Languages=none
@@ -1801,6 +1866,9 @@ build_gui() {
 # Unpack each .deb on its own before merging: base-files' merged-usr links would collide with Copper's
 # real /bin, /sbin and /lib. Drop those links so the real directories survive the package merge.
   local d="$WORK/gui-deb"
+  # If a cached stage from a previous run is present, let refreshed packages
+  # replace the files that stage copied instead of keeping stale versions.
+  drop_replaced_stage_files "$STAGE" "$TGT" "$ROOT/rootfs-overlay"
   rm -rf "$STAGE" "$d"; mkdir -p "$STAGE" "$d"
   for deb in "$DG"/*.deb; do
     rm -rf "$d"; mkdir -p "$d"
@@ -2210,9 +2278,8 @@ build_niri() {
 
 # Resolve against Noble and the Niri PPA only, regardless of the build host.
   mkdir -p "$HA/lists/partial"
-  echo "deb http://archive.ubuntu.com/ubuntu noble noble-updates noble-security main universe restricted multiverse" \
-    > "$HA/etc/apt/sources.list.d/noble.list"
-  echo "deb [signed-by=$KEYRING] $NIRI_PPA_URL noble main" \
+  noble_apt_sources "$HA/etc/apt/sources.list.d/noble.list"
+  printf '%s\n' "deb [signed-by=$KEYRING] $NIRI_PPA_URL noble main" \
     > "$HA/etc/apt/sources.list.d/praksharma-ubuntu-niri.list"
 
   # ---- the closure ------------------------------------------------------
@@ -2267,6 +2334,8 @@ build_niri() {
          tail -n 30 "$WORK/niri-apt.log" >&2 2>/dev/null || :
          exit 1; }
 
+  # Refresh files a cached copy of this stage previously put in the tree.
+  drop_replaced_stage_files "$STAGE" "$TGT" "$ROOT/rootfs-overlay"
   rm -rf "$STAGE"; mkdir -p "$STAGE"
   for deb in "$DH"/*.deb; do
     dpkg-deb -x "$deb" "$STAGE"
@@ -2814,6 +2883,8 @@ build_systemd() {
     -o APT::Sandbox::User=root \
     --download-only --no-install-recommends -y install systemd udev systemd-sysv util-linux
 
+  # Refresh files a cached copy of this stage previously put in the tree.
+  drop_replaced_stage_files "$STAGE" "$TGT" "$ROOT/rootfs-overlay"
   rm -rf "$STAGE"; mkdir -p "$STAGE"
   for deb in "$DS"/*.deb; do
     dpkg-deb -x "$deb" "$STAGE"
