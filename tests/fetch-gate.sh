@@ -235,14 +235,15 @@ else
 fi
 
 # ---- primary success, atomic naming, timeout arguments -------------------
+# A non-musl archive exercises the generic policy: 900s timeout, three attempts.
 new_dl dl-primary; reset_logs; WGET_DEFAULT=ok; export WGET_DEFAULT
 unset FETCH_TIMEOUT; eval "$TIMEOUT_LINE"
 rc=0
-( fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
-if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/out")" = "$DL/musl-1.2.5.tar.gz" ] \
-   && cmp -s "$DL/musl-1.2.5.tar.gz" "$FIXDIR/musl-1.2.5.tar.gz" \
+( fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/out")" = "$DL/busybox-1.36.1.tar.bz2" ] \
+   && cmp -s "$DL/busybox-1.36.1.tar.bz2" "$FIXDIR/busybox-1.36.1.tar.bz2" \
    && [ "$(count_lines "$WGET_URLS")" -eq 1 ] \
-   && [ "$(cat "$WGET_URLS")" = "https://downloads.example.invalid/musl-1.2.5.tar.gz" ] \
+   && [ "$(cat "$WGET_URLS")" = "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ] \
    && no_partials; then
     ok "a pinned primary archive downloads to a side name and publishes atomically"
 else
@@ -251,7 +252,7 @@ else
 fi
 part=$(sed -n '1p' "$WGET_OUTS")
 case "$part" in
-    "$DL/musl-1.2.5.tar.gz.part."*) ok "wget writes to a .part.$$ side file, never the cache name" ;;
+    "$DL/busybox-1.36.1.tar.bz2.part."*) ok "wget writes to a .part.$$ side file, never the cache name" ;;
     *) bad "wget writes to a .part.$$ side file, never the cache name" "got '$part'" ;;
 esac
 if grep -qFx -- 'kill=--kill-after=10 limit=900 cmd=wget' "$TIMEOUT_PARAMS"; then
@@ -266,11 +267,43 @@ else
     bad "successful attempts do not retry or sleep" "$(cat "$TIMEOUT_LOG")"
 fi
 
-# Custom FETCH_TIMEOUT is honored.
+# The pinned musl archive deliberately has a shorter 20s timeout and one
+# attempt per mirror, so an unreachable source cannot stall all fallbacks.
+new_dl dl-musl-primary; reset_logs; WGET_DEFAULT=ok; export WGET_DEFAULT
+unset FETCH_TIMEOUT; eval "$TIMEOUT_LINE"
+rc=0
+( fetch "https://musl.libc.org/releases/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/out")" = "$DL/musl-1.2.5.tar.gz" ] \
+   && cmp -s "$DL/musl-1.2.5.tar.gz" "$FIXDIR/musl-1.2.5.tar.gz" \
+   && [ "$(count_lines "$WGET_URLS")" -eq 1 ] \
+   && grep -qFx -- 'kill=--kill-after=10 limit=20 cmd=wget' "$TIMEOUT_PARAMS"; then
+    ok "musl uses the 20s bounded attempt timeout"
+else
+    bad "musl uses the 20s bounded attempt timeout" \
+        "rc=$rc out=$(cat "$TMP/out") err=$(cat "$TMP/err") params=$(cat "$TIMEOUT_PARAMS")"
+fi
+
+new_dl dl-musl-fail; reset_logs; WGET_DEFAULT=fail; export WGET_DEFAULT
+rc=0
+( fetch "https://musl.libc.org/releases/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -ne 0 ] && [ "$(count_lines "$WGET_URLS")" -eq 3 ] \
+   && [ "$(sed -n '1p' "$WGET_URLS")" = "https://musl.libc.org/releases/musl-1.2.5.tar.gz" ] \
+   && [ "$(sed -n '2p' "$WGET_URLS")" = "https://sources.voidlinux.org/musl-1.2.5/musl-1.2.5.tar.gz" ] \
+   && [ "$(sed -n '3p' "$WGET_URLS")" = "https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz" ] \
+   && [ "$(count_lines "$TIMEOUT_PARAMS")" -eq 3 ] \
+   && [ "$(grep -c '^kill=--kill-after=10 limit=20 cmd=wget$' "$TIMEOUT_PARAMS")" -eq 3 ] \
+   && [ "$(count_lines "$SLEEP_LOG")" -eq 0 ]; then
+    ok "musl tries each independent HTTPS source once with a 20s timeout and no retry sleeps"
+else
+    bad "musl tries each independent HTTPS source once with a 20s timeout and no retry sleeps" \
+        "rc=$rc urls=$(cat "$WGET_URLS" | tr '\n' ' ') params=$(cat "$TIMEOUT_PARAMS" | tr '\n' '|') sleeps=$(count_lines "$SLEEP_LOG")"
+fi
+
+# Custom FETCH_TIMEOUT is honored by generic archives; musl keeps its 20s cap.
 new_dl dl-timeout-arg; reset_logs; WGET_DEFAULT=ok; export WGET_DEFAULT
 FETCH_TIMEOUT=7; eval "$TIMEOUT_LINE"; export FETCH_TIMEOUT
 rc=0
-( fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+( fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
 if [ "$rc" -eq 0 ] && grep -qFx -- 'kill=--kill-after=10 limit=7 cmd=wget' "$TIMEOUT_PARAMS"; then
     ok "a custom FETCH_TIMEOUT is passed to timeout"
 else
@@ -280,10 +313,10 @@ unset FETCH_TIMEOUT; eval "$TIMEOUT_LINE"; export FETCH_TIMEOUT
 
 # ---- cache hit, cache corruption -----------------------------------------
 new_dl dl-cache; reset_logs; WGET_DEFAULT=fail; export WGET_DEFAULT
-cp "$FIXDIR/musl-1.2.5.tar.gz" "$DL/musl-1.2.5.tar.gz"
+cp "$FIXDIR/busybox-1.36.1.tar.bz2" "$DL/busybox-1.36.1.tar.bz2"
 rc=0
-( fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
-if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/out")" = "$DL/musl-1.2.5.tar.gz" ] \
+( fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/out")" = "$DL/busybox-1.36.1.tar.bz2" ] \
    && [ "$(count_lines "$WGET_URLS")" -eq 0 ] && [ "$(count_lines "$TIMEOUT_LOG")" -eq 0 ]; then
     ok "a cache hit with the pinned digest returns without downloading"
 else
@@ -291,12 +324,12 @@ else
 fi
 
 new_dl dl-cache-bad; reset_logs; WGET_DEFAULT=ok; export WGET_DEFAULT
-printf 'corrupted cache bytes\n' > "$DL/musl-1.2.5.tar.gz"
+printf 'corrupted cache bytes\n' > "$DL/busybox-1.36.1.tar.bz2"
 rc=0
-( fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
-if [ "$rc" -eq 0 ] && grep -q 'cached musl-1.2.5.tar.gz does not match the pinned SHA-256; discarding it' "$TMP/err" \
+( fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'cached busybox-1.36.1.tar.bz2 does not match the pinned SHA-256; discarding it' "$TMP/err" \
    && [ "$(count_lines "$WGET_URLS")" -eq 1 ] \
-   && cmp -s "$DL/musl-1.2.5.tar.gz" "$FIXDIR/musl-1.2.5.tar.gz" && no_partials; then
+   && cmp -s "$DL/busybox-1.36.1.tar.bz2" "$FIXDIR/busybox-1.36.1.tar.bz2" && no_partials; then
     ok "a cache file with the wrong digest is discarded and refetched"
 else
     bad "a cache file with the wrong digest is discarded and refetched" "rc=$rc $(cat "$TMP/err")"
@@ -305,17 +338,17 @@ fi
 # ---- mismatch: retries, no visible partial, diagnostic -------------------
 new_dl dl-mismatch; reset_logs; WGET_DEFAULT=mismatch; export WGET_DEFAULT
 rc=0
-( fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
-if [ "$rc" -ne 0 ] && [ ! -s "$TMP/out" ] && [ ! -e "$DL/musl-1.2.5.tar.gz" ] && no_partials \
+( fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -s "$TMP/out" ] && [ ! -e "$DL/busybox-1.36.1.tar.bz2" ] && no_partials \
    && [ "$(count_lines "$WGET_URLS")" -eq 3 ] && [ "$(count_lines "$SLEEP_LOG")" -eq 2 ] \
    && [ "$(grep -c 'do not match the pinned SHA-256' "$TMP/err")" -eq 3 ] \
-   && grep -q 'fetch failed: musl-1.2.5.tar.gz' "$TMP/err"; then
+   && grep -q 'fetch failed: busybox-1.36.1.tar.bz2' "$TMP/err"; then
     ok "mismatched bytes retry three times, leave no partial, and fail"
 else
     bad "mismatched bytes retry three times, leave no partial, and fail" \
         "rc=$rc attempts=$(count_lines "$WGET_URLS") err=$(cat "$TMP/err")"
 fi
-if grep -q "^$DL/musl-1.2.5.tar.gz$" "$WGET_OUTS"; then
+if grep -q "^$DL/busybox-1.36.1.tar.bz2$" "$WGET_OUTS"; then
     bad "a rejected download never writes the cache path directly"
 else
     ok "a rejected download never writes the cache path directly"
@@ -325,10 +358,10 @@ fi
 new_dl dl-timeout; reset_logs
 WGET_DEFAULT=partial; TIMEOUT_FORCE_RC=124; export WGET_DEFAULT TIMEOUT_FORCE_RC
 rc=0
-( fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
-if [ "$rc" -ne 0 ] && [ ! -s "$TMP/out" ] && [ ! -e "$DL/musl-1.2.5.tar.gz" ] && no_partials \
+( fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -s "$TMP/out" ] && [ ! -e "$DL/busybox-1.36.1.tar.bz2" ] && no_partials \
    && [ "$(count_lines "$TIMEOUT_LOG")" -eq 3 ] \
-   && [ "$(grep -c 'timed out after 900s: https://downloads.example.invalid/musl-1.2.5.tar.gz' "$TMP/err")" -eq 3 ]; then
+   && [ "$(grep -c 'timed out after 900s: https://downloads.example.invalid/busybox-1.36.1.tar.bz2' "$TMP/err")" -eq 3 ]; then
     ok "a timed-out attempt removes its partial and fails after retries"
 else
     bad "a timed-out attempt removes its partial and fails after retries" \
@@ -338,11 +371,11 @@ fi
 # ---- empty response and wget failure diagnostics -------------------------
 new_dl dl-empty; reset_logs; WGET_DEFAULT=empty; export WGET_DEFAULT
 rc=0
-( fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+( fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
 if [ "$rc" -ne 0 ] && [ "$(count_lines "$WGET_URLS")" -eq 3 ] \
    && [ "$(grep -c 'returned an empty response (wget exit 0)' "$TMP/err")" -eq 3 ] \
    && ! grep -q 'do not match the pinned SHA-256' "$TMP/err" \
-   && [ ! -e "$DL/musl-1.2.5.tar.gz" ] && no_partials; then
+   && [ ! -e "$DL/busybox-1.36.1.tar.bz2" ] && no_partials; then
     ok "an empty 200 response is rejected and reported"
 else
     bad "an empty 200 response is rejected and reported" "rc=$rc err=$(cat "$TMP/err")"
@@ -350,10 +383,10 @@ fi
 
 new_dl dl-wget-fail; reset_logs; WGET_DEFAULT=fail; export WGET_DEFAULT
 rc=0
-( fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+( fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
 if [ "$rc" -ne 0 ] && [ "$(count_lines "$WGET_URLS")" -eq 3 ] \
    && grep -q 'failed (wget exit 1)' "$TMP/err" \
-   && [ ! -e "$DL/musl-1.2.5.tar.gz" ] && no_partials; then
+   && [ ! -e "$DL/busybox-1.36.1.tar.bz2" ] && no_partials; then
     ok "a failing wget is retried three times and leaves no cache file"
 else
     bad "a failing wget is retried three times and leaves no cache file" "rc=$rc err=$(cat "$TMP/err")"
@@ -408,12 +441,12 @@ rc=0
 (
     PATH="$NT"; export PATH
     hash -r 2>/dev/null || :
-    fetch "https://downloads.example.invalid/musl-1.2.5.tar.gz"
+    fetch "https://downloads.example.invalid/busybox-1.36.1.tar.bz2"
 ) >"$TMP/out" 2>"$TMP/err" || rc=$?
-if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/out")" = "$DL/musl-1.2.5.tar.gz" ] \
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/out")" = "$DL/busybox-1.36.1.tar.bz2" ] \
    && grep -q 'timeout(1) is unavailable; wget per-read limit only' "$TMP/err" \
    && [ "$(count_lines "$TIMEOUT_LOG")" -eq 0 ] \
-   && cmp -s "$DL/musl-1.2.5.tar.gz" "$FIXDIR/musl-1.2.5.tar.gz"; then
+   && cmp -s "$DL/busybox-1.36.1.tar.bz2" "$FIXDIR/busybox-1.36.1.tar.bz2"; then
     ok "without timeout(1) fetch warns and still verifies the pinned digest"
 else
     bad "without timeout(1) fetch warns and still verifies the pinned digest" \

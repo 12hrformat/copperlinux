@@ -508,7 +508,7 @@ case "$first" in
     note_ok "the preferred release mirror is tried first" ;;
   *) note_bad "the preferred release mirror is not first: $first" ;;
 esac
-[ "$second" = "https://xsadwsd.kdns.fr/$REL" ] \
+[ "$second" = "https://ghfast.top/$REL" ] \
   && note_ok "the backup release mirror is tried second" \
   || note_bad "the backup release mirror is not second: $second"
 [ "$last" = "$REL" ] \
