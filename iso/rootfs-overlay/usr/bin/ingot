@@ -281,10 +281,10 @@ download_once() {
   if ! is_uint "$_d_limit" || [ "$_d_limit" -lt 1 ]; then _d_limit=$MAX_PAYLOAD_BYTES; fi
   _d_blocks=$(( (_d_limit + 511) / 512 ))
   [ "$_d_blocks" -ge 1 ] || _d_blocks=1
-  rm -f "$_d_file" "$_d_file.wget-error"
+  rm -f "$_d_file"
   (
     ulimit -f "$_d_blocks" 2>/dev/null || :
-    exec wget -q -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error"
+    exec wget -T 60 $WGET_REDIRECT_OPTS -O "$_d_file" "$_d_url" 2>"$_d_file.wget-error"
   ) &
   wpid=$!
   _d_over=0
@@ -338,7 +338,7 @@ download_once() {
     return 2
   fi
   if [ "$_d_timedout" = 1 ]; then
-    rm -f "$_d_file" "$_d_file.wget-error"
+    rm -f "$_d_file"
     echo "ingot: download from $_d_url timed out after ${DOWNLOAD_TIMEOUT}s; partial file removed" >&2
     return 1
   fi
@@ -406,6 +406,12 @@ dl_attempt() {
   while [ "$_a_tries" -gt 0 ]; do
     download_once "$_a_file" "$_a_url" "$_a_total" "$_a_limit"
     _a_rc=$?
+
+
+    if [ "$_a_rc" -ne 0 ] && [ -s "$_a_file.wget-error" ]; then
+    echo "ingot: download diagnostics for $_a_url:" >&2
+    tail -n 20 "$_a_file.wget-error" >&2
+    fi
     if [ "$_a_rc" -eq 0 ]; then
       rm -f "$_a_file.wget-error"
       if [ -z "$_a_want" ]; then
@@ -425,7 +431,6 @@ dl_attempt() {
     fi
     if grep -qiE 'bad address|unable to resolve|name resolution' \
          "$_a_file.wget-error" 2>/dev/null; then
-      cat "$_a_file.wget-error" >&2
       rm -f "$_a_file" "$_a_file.wget-error"
       echo "ingot: DNS lookup failed for this source; trying the next mirror" >&2
       return 1
