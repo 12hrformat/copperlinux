@@ -178,7 +178,10 @@ jobs:
         run: |
           set -euo pipefail
           cd iso/out
-          mkdir -p release
+          # The build steps run as root, so iso/out is root-owned; the runner
+          # needs its own writable release directory for sha256sum/split.
+          sudo mkdir -p release
+          sudo chown "$(id -u):$(id -g)" release
           sha256sum copper.iso > release/copper.iso.sha256
           if (( $(stat -c %s copper.iso) < 2147483648 )); then
             ln copper.iso release/copper.iso

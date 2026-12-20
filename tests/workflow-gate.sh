@@ -265,6 +265,16 @@ else
     bad "build-iso drops device nodes before saving its cache" \
         "cache save would include /dev/null and fail unprivileged restore"
 fi
+release_block=$(awk '/name: Prepare release files/,/name: Upload copper.iso/' "$BUILD")
+if printf '%s\n' "$release_block" | grep -qF 'sudo mkdir -p release' \
+   && printf '%s\n' "$release_block" | grep -qF 'sudo chown "$(id -u):$(id -g)" release' \
+   && printf '%s\n' "$release_block" \
+      | awk '/sudo chown .* release/{c=NR} /sha256sum copper\.iso > release\//{s=NR} END{exit !(c && s && c < s)}'; then
+    ok "build-iso prepares the release directory writable by the unprivileged runner"
+else
+    bad "build-iso prepares the release directory writable by the unprivileged runner" \
+        "iso/out is root-owned after sudo build.sh; release must be chowned before writing"
+fi
 
 echo
 if [ "$fail" -eq 0 ]; then
