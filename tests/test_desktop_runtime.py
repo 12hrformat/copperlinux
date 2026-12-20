@@ -21,6 +21,36 @@ class DesktopRuntimeTests(unittest.TestCase):
         self.assertEqual(logo["source"], "/usr/share/copper/fastfetch-logo.txt")
         self.assertTrue((OVERLAY / logo["source"].lstrip("/")).read_text().strip())
 
+    def test_hyprland_runtime_manifest_matches_lock(self):
+        archives = {}
+        lock = REPO / "iso/hyprland-runtime.lock"
+        for line in lock.read_text(encoding="utf-8").splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            archive, digest, url = line.split()
+            self.assertNotIn(archive, archives)
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+            self.assertTrue(url.startswith("https://"))
+            self.assertEqual(url.rsplit("/", 1)[-1], archive)
+            archives[archive] = digest
+        self.assertTrue(archives)
+        packages = {}
+        manifest = OVERLAY / "usr/share/copper/hyprland-runtime.packages"
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            package, probe = line.split()
+            self.assertNotIn(package, packages)
+            self.assertTrue(probe.startswith("/"))
+            self.assertTrue(any(a == package or a.startswith(package + "-") for a in archives),
+                            f"no locked payload for runtime package {package}")
+            packages[package] = probe
+        self.assertTrue(packages)
+        matched = {a for package in packages for a in archives
+                   if a == package or a.startswith(package + "-")}
+        self.assertEqual(set(archives) - matched,
+                         {"hyprland-0.57.2-1ppa3.tar.gz", "hyprland-def-config-1.5.tar.gz"})
+
     @unittest.skipUnless(shutil.which("cc") and shutil.which("readelf") and os.name == "posix",
                          "requires a Linux compiler and readelf")
     def test_indirect_dependencies_and_image_symlinks(self):

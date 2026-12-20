@@ -8,6 +8,10 @@ set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 BUILD="$REPO/iso/build.sh"
+# build.sh's ROOT is its own directory (iso/), and fetch_sha256 reads the
+# Hyprland runtime lock from there. The extracted functions run here too.
+ROOT="$REPO/iso"
+LOCK="$ROOT/hyprland-runtime.lock"
 [ -f "$BUILD" ] || { echo "FAIL missing $BUILD" >&2; exit 1; }
 
 pass=0; fail=0
@@ -74,11 +78,14 @@ diffutils-3.10.tar.xz 90e5e93cc724e4ebe12ede80df1634063c7a855692685919bfe60b556c
 tar-1.35.tar.xz 4d62ff37342ec7aed748535323930c7cf94acf71c3591882b26a7ea50f3edc16
 gzip-1.13.tar.xz 7454eb6935db17c6655576c2e1b0fabefd38b4d0936e0f87f48cd062ce91a057
 xz-5.4.6.tar.xz b92d4e3a438affcf13362a1305cd9d94ed47ddda22e456a42791e630a5644f5c
+firefox-153.9.0esr.tar.xz 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99
 '
 pins_ok=1
+pins_total=0
 while IFS=' ' read -r name want; do
     [ -n "$name" ] || continue
     name=${name%$'\r'}; want=${want%$'\r'}
+    pins_total=$((pins_total + 1))
     got=$(fetch_sha256 "$name") || got=
     if [ "$got" != "$want" ]; then
         bad "pin for $name matches the reviewed SHA-256" "got '$got'"
@@ -87,11 +94,58 @@ while IFS=' ' read -r name want; do
 done <<EOF
 $expected_pins
 EOF
-[ "$pins_ok" -eq 1 ] && ok "all 12 pinned archive SHA-256 values match the reviewed hashes"
+[ "$pins_ok" -eq 1 ] && ok "all $pins_total core pinned archive SHA-256 values match the reviewed hashes"
 if ! fetch_sha256 not-an-archive.tar.gz >/dev/null 2>&1; then
     ok "an unknown archive name has no pin"
 else
     bad "an unknown archive name has no pin"
+fi
+
+# The Hyprland runtime lock is the pin table for the archives that Ingot and
+# build_iso stage; verify every row names one HTTPS archive matching its URL
+# basename and that fetch_sha256 returns exactly the reviewed digest.
+if [ -r "$LOCK" ]; then
+    lock_ok=1
+    lock_n=0
+    declare -A lock_seen=()
+    while read -r l_archive l_digest l_url l_extra; do
+        case "$l_archive" in ''|'#'*) continue ;; esac
+        lock_n=$((lock_n + 1))
+        if [ -n "${l_extra:-}" ] || [[ ! "$l_archive" =~ ^[A-Za-z0-9._+-]+$ ]] \
+           || [[ ! "$l_digest" =~ ^[0-9a-f]{64}$ ]] \
+           || [[ ! "$l_url" =~ ^https:// ]]; then
+            bad "Hyprland lock row $lock_n is a well-formed HTTPS archive pin" \
+                "row: '$l_archive $l_digest $l_url $l_extra'"
+            lock_ok=0
+            continue
+        fi
+        if [ "${l_url##*/}" != "$l_archive" ]; then
+            bad "Hyprland lock archive $l_archive matches its URL basename" "url: $l_url"
+            lock_ok=0
+        fi
+        if [ -n "${lock_seen[$l_archive]:-}" ]; then
+            bad "Hyprland lock names $l_archive once" "duplicate row"
+            lock_ok=0
+        fi
+        lock_seen[$l_archive]=1
+        got=$(fetch_sha256 "$l_archive") || got=
+        if [ "$got" != "$l_digest" ]; then
+            bad "Hyprland lock pin for $l_archive matches the reviewed SHA-256" "got '$got'"
+            lock_ok=0
+        fi
+    done < "$LOCK"
+    if [ "$lock_ok" -eq 1 ] && [ "$lock_n" -gt 0 ]; then
+        ok "all $lock_n Hyprland runtime lock pins are HTTPS archives with matching SHA-256 values"
+    else
+        bad "Hyprland runtime lock has verified archive pins" "rows=$lock_n ok=$lock_ok"
+    fi
+else
+    bad "Hyprland runtime lock exists and is readable" "missing $LOCK"
+fi
+if ( ROOT="$TMP/no-such-root"; fetch_sha256 hyprland-0.57.2-1ppa3.tar.gz ) >/dev/null 2>&1; then
+    bad "an absent Hyprland lock cannot authorize a payload" "lookup succeeded"
+else
+    ok "an absent Hyprland lock cannot authorize a payload"
 fi
 
 # Every literal URL passed to fetch/build_gnu must resolve to a shipped pin.

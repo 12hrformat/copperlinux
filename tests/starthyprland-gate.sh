@@ -318,6 +318,109 @@ out=$(COPPER_HYPRLAND_APPS="$TMP/hyprland-apps-missing" run_launcher --yes 2>&1)
 eq "install failure still starts the session" 0 "$rc"
 has "install failure is reported, not swallowed" "could not install nmap" "$out"
 
+# Runtime packages are not app-manifest entries: a deleted library/binary must
+# be restored before the session starts, and an installed record alone is not
+# proof the file is there.
+mkdir -p "$TMP/runtime"
+RUNTIME_FIX="$TMP/runtime"; export RUNTIME_FIX
+RUNTIME_CALLS="$TMP/runtime-calls"; export RUNTIME_CALLS
+
+cat > "$TMP/ingot-runtime-install" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "${1:-}" "${2:-}" >> "$RUNTIME_CALLS"
+[ "${1:-}" = install ] || exit 1
+case "${2:-}" in
+    runtime-one) mkdir -p "$RUNTIME_FIX"; : > "$RUNTIME_FIX/one.so"; exit 0 ;;
+esac
+exit 1
+EOF
+cat > "$TMP/ingot-runtime-reinstall" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "${1:-}" "${2:-}" >> "$RUNTIME_CALLS"
+case "${1:-}" in
+    install) exit 0 ;;
+    reinstall) mkdir -p "$RUNTIME_FIX"; : > "$RUNTIME_FIX/two.so"; exit 0 ;;
+esac
+exit 1
+EOF
+cat > "$TMP/ingot-runtime-fail" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "${1:-}" "${2:-}" >> "$RUNTIME_CALLS"
+[ "${1:-}" = install ] && exit 0
+exit 1
+EOF
+cat > "$TMP/ingot-runtime-refuse" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "${1:-}" "${2:-}" >> "$RUNTIME_CALLS"
+exit 99
+EOF
+chmod +x "$TMP/ingot-runtime-install" "$TMP/ingot-runtime-reinstall" \
+         "$TMP/ingot-runtime-fail" "$TMP/ingot-runtime-refuse"
+
+rm -f "$TMP/runtime/one.so"
+: > "$RUNTIME_CALLS"
+printf '# package probe\nruntime-one %s/runtime/one.so\n' "$TMP" > "$TMP/runtime-packages"
+out=$(COPPER_HYPRLAND_RUNTIME_PACKAGES="$TMP/runtime-packages" \
+      COPPER_INGOT="$TMP/ingot-runtime-install" run_launcher --yes 2>&1); rc=$?
+eq "a missing runtime package is installed before the session starts" 0 "$rc"
+has "the missing runtime package is named in the install offer" \
+    "installing the missing components: runtime-one" "$out"
+if [ -e "$TMP/runtime/one.so" ] \
+   && [ "$(tr '\n' '|' < "$RUNTIME_CALLS")" = "install runtime-one|" ]; then
+    ok "the missing runtime package was installed once"
+else
+    bad "the missing runtime package was installed once" \
+        "calls=$(tr '\n' '|' < "$RUNTIME_CALLS") file=$([ -e "$TMP/runtime/one.so" ] && echo present || echo missing)"
+fi
+
+rm -f "$TMP/runtime/two.so"
+: > "$RUNTIME_CALLS"
+printf 'runtime-two %s/runtime/two.so\n' "$TMP" > "$TMP/runtime-packages"
+out=$(COPPER_HYPRLAND_RUNTIME_PACKAGES="$TMP/runtime-packages" \
+      COPPER_INGOT="$TMP/ingot-runtime-reinstall" run_launcher --yes 2>&1); rc=$?
+eq "a stale installed record is repaired before the session starts" 0 "$rc"
+hasnt "a repaired runtime package does not report a restore failure" \
+    "could not restore" "$out"
+if [ -e "$TMP/runtime/two.so" ] \
+   && [ "$(tr '\n' '|' < "$RUNTIME_CALLS")" = "install runtime-two|reinstall runtime-two|" ]; then
+    ok "install skipped the existing record and reinstall restored the file"
+else
+    bad "install skipped the existing record and reinstall restored the file" \
+        "calls=$(tr '\n' '|' < "$RUNTIME_CALLS") file=$([ -e "$TMP/runtime/two.so" ] && echo present || echo missing)"
+fi
+
+rm -f "$TMP/runtime/three.so"
+: > "$RUNTIME_CALLS"
+printf 'runtime-three %s/runtime/three.so\n' "$TMP" > "$TMP/runtime-packages"
+out=$(COPPER_HYPRLAND_RUNTIME_PACKAGES="$TMP/runtime-packages" \
+      COPPER_INGOT="$TMP/ingot-runtime-fail" run_launcher --yes 2>&1); rc=$?
+eq "a runtime package that stays missing still starts the session" 0 "$rc"
+has "a failed runtime reinstall names the file it could not restore" \
+    "could not restore $TMP/runtime/three.so from runtime-three" "$out"
+has "a failed runtime reinstall is reported before continuing" \
+    "some components could not be installed; starting the session anyway" "$out"
+if [ "$(tr '\n' '|' < "$RUNTIME_CALLS")" = "install runtime-three|reinstall runtime-three|" ]; then
+    ok "the failed reinstall was attempted once"
+else
+    bad "the failed reinstall was attempted once" \
+        "calls=$(tr '\n' '|' < "$RUNTIME_CALLS")"
+fi
+
+: > "$TMP/runtime/present.so"
+: > "$RUNTIME_CALLS"
+printf 'runtime-present %s/runtime/present.so\n' "$TMP" > "$TMP/runtime-packages"
+out=$(COPPER_HYPRLAND_RUNTIME_PACKAGES="$TMP/runtime-packages" \
+      COPPER_INGOT="$TMP/ingot-runtime-refuse" run_launcher 2>&1); rc=$?
+eq "a present runtime file starts without prompting" 0 "$rc"
+hasnt "a present runtime file is not offered for install" \
+    "installing the missing components" "$out"
+if [ ! -s "$RUNTIME_CALLS" ]; then
+    ok "a present runtime file does not call the installer"
+else
+    bad "a present runtime file does not call the installer" \
+        "calls=$(tr '\n' '|' < "$RUNTIME_CALLS")"
+fi
+
 # Nothing Hyprland-specific is baked into the ISO: the payload supplies compositor, config and launcher; only the repo copy is gated.
 # The compositor, Lua config tree and launcher all come from the ingot payload.
 # The launcher lives in this repo only so the payload can be built and this gate can test it.

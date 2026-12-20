@@ -1589,6 +1589,7 @@ build_gui() {
 # rootfs and can erase the group, so a stamp-only guard would skip the repair. Include them in "already staged".
   if [ -e "$TGT/usr/bin/Xorg" ] && [ -e "$TGT/usr/bin/startxfce4" ] \
      && [ -x "$TGT/usr/lib/firefox/firefox" ] \
+     && [ -x "$TGT/usr/bin/firefox" ] \
      && [ -r "$TGT/usr/share/themes/Blacklight/index.theme" ] \
      && [ -r "$TGT/usr/share/copper/wallpapers/backlight-final.png" ] \
      && [ -x "$TGT/usr/bin/zsh" ] \
@@ -1869,13 +1870,13 @@ EOF
     fi
   done
 
-  # When the host carries a real browser it has to actually land in the tree:
-  # a name that resolved but unpacked to nothing would ship a desktop with no
-  # browser and no complaint. ubuntu's firefox is the snap-transition stub and
-  # legitimately unpacks no binary, so only the real package is checked.
-  if [ "$browser" = firefox-esr ] &&
-     [ ! -x "$TGT/usr/lib/firefox-esr/firefox-esr" ]; then
-    echo "gui: firefox-esr resolved, but no browser landed in the tree" >&2
+  # Mozilla's native ESR is staged from its archive rather than a package, so
+  # there is no apt Candidate to check; verify the browser actually landed and
+  # its /usr/bin/firefox link resolves in the image. A failed copy must not
+  # ship a desktop with no browser.
+  if [ ! -x "$TGT/usr/lib/firefox/firefox" ] ||
+     [ ! -x "$TGT/usr/bin/firefox" ]; then
+    echo "gui: Firefox ESR did not land in the tree" >&2
     exit 1
   fi
 
