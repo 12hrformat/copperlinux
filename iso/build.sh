@@ -2010,6 +2010,11 @@ EOF
 # noble has no niri binary and upstream ships source only, so the PPA's noble/glibc-2.39 build is the
 # runnable source; its closure is staged like build_gui's. The config is vendored and copied, never
 # symlinked, so the image stays self-contained when iso/work is cached without the repo.
+check_niri_runtime() {
+  python3 "$ROOT/check-runtime-libs.py" --root "$TGT" \
+    --require libwayland-server.so.0 --require libwayland-client.so.0 /usr/bin/niri
+}
+
 build_niri() {
 # A cached tree can lose zero-byte skel files or the _seatd group while niri's stamp still matches;
 # include them in "already staged" so the stage re-runs and the compositor can take the DRM master.
@@ -2033,6 +2038,7 @@ build_niri() {
         "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
         "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
         "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/kitty/kitty.conf; then
+    check_niri_runtime
     echo "niri: already staged, skipping"; return
   fi
   echo "==> niri session"
@@ -2152,6 +2158,7 @@ build_niri() {
   rm -f "$TGT/usr/bin/niri" "$TGT/usr/bin/waybar" "$TGT/usr/bin/fuzzel" \
         "$TGT/usr/bin/swaybg" "$TGT/usr/bin/swaync" "$TGT/usr/bin/kitty"
   copy_stage_in "$STAGE" "$TGT"
+  check_niri_runtime
   # Niri loads Wayland libraries at runtime, so a successful --version or config
   # validation alone cannot establish that a Wayland session can start.
   for lib in libwayland-server.so.0 libwayland-client.so.0; do
@@ -3625,6 +3632,12 @@ security_fingerprint() {
 # 8. boot media (a pluggable provider turns the staged tree into an ISO)
 # ---------------------------------------------------------------
 build_iso() {
+  # Check the final tree too, including cached stages and any optional
+  # Hyprland installation. ELF dependencies can change between stages.
+  local desktops=(/usr/bin/niri /usr/bin/xfce4-session)
+  [ ! -e "$TGT/usr/bin/Hyprland" ] || desktops+=(/usr/bin/Hyprland)
+  python3 "$ROOT/check-runtime-libs.py" --root "$TGT" \
+    --require libwayland-server.so.0 --require libwayland-client.so.0 "${desktops[@]}"
   # Stamped on the whole staged tree, not on the menu alone: the ISO is a copy
   # of all of it, so a change to the overlay, the initrd or the kernel all have
   # to be able to invalidate it. The provider writes the menu first so it is

@@ -79,6 +79,9 @@ jobs:
       - name: Desktop recovery checks
         run: sh tests/desktop-resilience-gate.sh
 
+      - name: Desktop runtime and Fastfetch checks
+        run: python3 -m unittest discover -s tests -p test_desktop_runtime.py
+
   build:
     runs-on: ubuntu-24.04
     permissions:

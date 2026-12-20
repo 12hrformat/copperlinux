@@ -20,7 +20,7 @@ NOTE="$OVERLAY/usr/share/doc/copper-console-font/README"
 TTYSETUP="$REPO/iso/systemd/copper-tty-clear"
 TTYUNIT="$REPO/iso/systemd/copper-tty-clear.service"
 BUILD="$REPO/iso/build.sh"
-FFCONF="$OVERLAY/etc/fastfetch/config.jsonc"
+FFCONF="$OVERLAY/etc/xdg/fastfetch/config.jsonc"
 
 fail=0
 ok()  { echo "  ok    $1"; }
