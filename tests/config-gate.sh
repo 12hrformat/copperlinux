@@ -430,6 +430,20 @@ has iso/build.sh 'rm -rf "$DH"; mkdir -p "$DH/partial"' \
     "the Niri stage clears its cached apt archive directory before downloading"
 
 echo
+echo "config: build_iso strips privilege bits from desktop payload files"
+# Ingot normalises payload modes when it installs them. build_iso unpacks the
+# same pinned archives directly, and ml4w-extra-runtime ships a setgid-root
+# camel-lock-helper-1.2, so those bits must be cleared before copying to the
+# image; otherwise verify_rootfs_privileges rightly refuses to ship it.
+strip_line=$(grep -nF 'find "$stage" "$desktop_stage" -type f \( -perm /6000 \) -exec chmod a-s {} +' "$REPO/iso/build.sh" | head -n1 | cut -d: -f1)
+payload_copy_line=$(grep -nF 'cp -a -n "$stage"/. "$TGT"/' "$REPO/iso/build.sh" | head -n1 | cut -d: -f1)
+if [ -n "$strip_line" ] && [ -n "$payload_copy_line" ] && [ "$strip_line" -lt "$payload_copy_line" ]; then
+    ok "build_iso strips setuid/setgid from payload files before copying them"
+else
+    bad "build_iso strips setuid/setgid from payload files before copying them (strip '$strip_line', copy '$payload_copy_line')"
+fi
+
+echo
 echo "config: CI builds and boots the systemd-only image"
 has .github/workflows/build-iso.yml 'sudo bash iso/build.sh unified' \
     "the workflow builds the unified tree"

@@ -3872,6 +3872,13 @@ build_iso() {
     file=$(fetch "$url")
     tar -xzf "$file" -C "$desktop_stage"
   done < "$ROOT/desktop-apps.lock"
+  # Mirror Ingot's payload staging: Ingot normalises every extracted payload
+  # file to 0755 or 0644, so a setuid/setgid bit in an upstream archive never
+  # ships. The ISO unpacks the same payloads directly, and ml4w-extra-runtime
+  # carries camel-lock-helper-1.2 as setgid root. Strip those bits before any
+  # payload file reaches the image; verify_rootfs_privileges stays a strict
+  # allowlist for the base packages' own privilege-bearing binaries.
+  find "$stage" "$desktop_stage" -type f \( -perm /6000 \) -exec chmod a-s {} +
   cp -a -n "$desktop_stage"/. "$stage"/
   cp -a -n "$stage"/. "$TGT"/
   local overlay="$ROOT/rootfs-overlay/usr/share/copper/hyprland-overlay" rel
