@@ -1,0 +1,149 @@
+name: Ingot proxy integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Ingot package to install through each proxy (default: figlet)"
+        required: false
+        type: string
+        default: figlet
+  schedule:
+    - cron: "23 5 * * *"
+  push:
+    paths:
+      - "iso/rootfs-overlay/usr/bin/ingot"
+      - ".github/workflows/ingot-proxy-ci.yml"
+  pull_request:
+    paths:
+      - "iso/rootfs-overlay/usr/bin/ingot"
+      - ".github/workflows/ingot-proxy-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ingot-proxy-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  proxy-test:
+    name: "${{ matrix.name }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "gh-proxy.com"
+            mirrors: "https://gh-proxy.com"
+          - name: "ghfast.top"
+            mirrors: "https://ghfast.top"
+          - name: "ghfile.geekertao.top"
+            mirrors: "https://ghfile.geekertao.top"
+          - name: "gh.ddlc.top (candidate)"
+            mirrors: "https://gh.ddlc.top"
+          - name: "Direct GitHub baseline"
+            mirrors: "none"
+
+    env:
+      INGOT_MIRRORS: ${{ matrix.mirrors }}
+      INGOT_REPO: "https://12hrformat.github.io/copper-ingot-repo"
+      INGOT_DOWNLOAD_TIMEOUT: "120"
+      TEST_PACKAGE: ${{ github.event.inputs.package || 'figlet' }}
+      PROXY_NAME: ${{ matrix.name }}
+
+    steps:
+      - name: Check out Copper Linux
+        uses: actions/checkout@v4
+
+      - name: Install BusyBox and create Copper-like command environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox openssl ca-certificates
+
+          mkdir -p "$RUNNER_TEMP/copper-bin"
+          busybox_path="$(command -v busybox)"
+
+          # Prefer BusyBox applets for the utilities Ingot uses, matching
+          # Copper's ash/BusyBox userspace. Keep OpenSSL from the runner.
+          for applet in \
+            awk basename cat chmod cp cut date dirname find grep head id ln \
+            ls mkdir mktemp mv readlink rm rmdir sed sleep sort stat tail tar \
+            touch tr wc wget xargs sha256sum; do
+            if busybox --list | grep -qx "$applet"; then
+              ln -sf "$busybox_path" "$RUNNER_TEMP/copper-bin/$applet"
+            else
+              echo "Required BusyBox applet is missing: $applet" >&2
+              exit 1
+            fi
+          done
+
+          echo "BusyBox: $(busybox | head -n 1)"
+          echo "Copper-compatible applet path: $RUNNER_TEMP/copper-bin"
+
+      - name: Install a real package through this proxy using Ingot
+        id: test
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          export PATH="$RUNNER_TEMP/copper-bin:$PATH"
+          export INGOT_ROOT="$RUNNER_TEMP/copper-ingot-root"
+          export TMPDIR="$RUNNER_TEMP/ingot-tmp"
+          export HOME="$RUNNER_TEMP/ingot-home"
+
+          ingot="$GITHUB_WORKSPACE/iso/rootfs-overlay/usr/bin/ingot"
+          test -x "$ingot" || chmod +x "$ingot"
+          test -f "$ingot"
+
+          # Do not set INGOT_TEST_PUBKEY. Ingot must verify repository metadata
+          # using the production public key embedded in the checked-out script.
+          unset INGOT_TEST_PUBKEY || true
+
+          # Each matrix job gets a clean target root and a single configured
+          # source. This forces the download through exactly one mirror.
+          rm -rf "$INGOT_ROOT" "$TMPDIR"
+          mkdir -p "$INGOT_ROOT" "$TMPDIR" "$HOME"
+
+          echo "Testing: $PROXY_NAME"
+          echo "Package: $TEST_PACKAGE"
+          echo "Mirror override: $INGOT_MIRRORS"
+          echo "Ingot root: $INGOT_ROOT"
+
+          started="$(date +%s)"
+          if busybox ash "$ingot" install "$TEST_PACKAGE"; then
+            elapsed="$(( $(date +%s) - started ))"
+            manifest="$INGOT_ROOT/var/lib/ingot/$TEST_PACKAGE.installed"
+
+            if [ ! -s "$manifest" ]; then
+              echo "Ingot returned success but did not create its installed manifest." >&2
+              exit 1
+            fi
+
+            if [ "$TEST_PACKAGE" = "figlet" ]; then
+              test -x "$INGOT_ROOT/usr/bin/figlet"
+              "$INGOT_ROOT/usr/bin/figlet" "Copper CI proxy test" >/dev/null
+            fi
+
+            echo "PASS: $PROXY_NAME installed $TEST_PACKAGE in ${elapsed}s"
+            {
+              echo "## PASS: $PROXY_NAME"
+              echo "- Package: \`$TEST_PACKAGE\`"
+              echo "- Mirror: \`$INGOT_MIRRORS\`"
+              echo "- Elapsed: ${elapsed}s"
+              echo "- Verified install manifest: present"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            status=$?
+            echo "FAIL: $PROXY_NAME could not install $TEST_PACKAGE (exit $status)" >&2
+            {
+              echo "## FAIL: $PROXY_NAME"
+              echo "- Package: \`$TEST_PACKAGE\`"
+              echo "- Mirror: \`$INGOT_MIRRORS\`"
+              echo "- Ingot exit code: $status"
+              echo "- Inspect this job's log to distinguish metadata, transport, checksum, or extraction failure."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi
