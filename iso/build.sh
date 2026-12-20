@@ -2015,6 +2015,7 @@ build_niri() {
 # include them in "already staged" so the stage re-runs and the compositor can take the DRM master.
   if [ -x "$TGT/usr/bin/foot" ] \
      && [ -e "$TGT/usr/bin/niri" ] \
+     && [ -e "$TGT/usr/lib/x86_64-linux-gnu/libwayland-server.so.0" ] \
      && [ -e "$TGT/usr/share/copper/niri-skel/.config/niri/config.kdl" ] \
      && [ -e "$TGT/usr/share/copper/niri-skel/.config/waybar/config.jsonc" ] \
      && [ -e "$TGT/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh" ] \
@@ -2119,7 +2120,7 @@ build_niri() {
          xdg-user-dirs gvfs-backends udisks2 power-profiles-daemon \
          bibata-cursor-theme \
          libgl1-mesa-dri libegl-mesa0 libgbm1 libglx-mesa0 \
-         libxkbcommon0 libinput10 libgtk-layer-shell0
+         libxkbcommon0 libinput10 libgtk-layer-shell0 libwayland-server0
   # The pinned compositor's .deb comes from the same flapping PPA. A failed
   # fetch here used to end the stage even with good indexes; retry, and let
   # apt skip the debs it already downloaded on the second attempt.
@@ -2150,6 +2151,12 @@ build_niri() {
   rm -f "$TGT/usr/bin/niri" "$TGT/usr/bin/waybar" "$TGT/usr/bin/fuzzel" \
         "$TGT/usr/bin/swaybg" "$TGT/usr/bin/swaync" "$TGT/usr/bin/kitty"
   copy_stage_in "$STAGE" "$TGT"
+  # Niri loads this library at runtime, so a successful --version or config
+  # validation alone cannot establish that a Wayland session can start.
+  [ -e "$TGT/usr/lib/x86_64-linux-gnu/libwayland-server.so.0" ] || {
+    echo "niri: libwayland-server.so.0 is missing from the staged image" >&2
+    exit 1
+  }
 
 # Mirror polkitd's postinst: setuid helper and polkitd-owned state dirs. Without the bit the agent reads
 # no shadow database and every prompt answers "wrong password"; the iso stage re-asserts it after the
