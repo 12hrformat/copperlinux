@@ -1,17 +1,34 @@
 {
   "layer": "top",
   "position": "top",
-  "height": 30,
-  "spacing": 8,
+  "height": 32,
+  "spacing": 6,
 
+  // Left keeps the Niri workspace strip and focused window.  The centre
+  // carries the now-playing chip and the clock.  The right is the status
+  // cluster; every custom module speaks Waybar's JSON protocol through
+  // ~/.config/copper-desktop/bin/copper-waybar so a missing daemon shows a
+  // quiet tooltip instead of breaking the whole bar.
   "modules-left": ["custom/workspaces", "custom/window"],
-  "modules-center": ["clock"],
-  "modules-right": ["tray", "network", "battery"],
+  "modules-center": ["custom/media", "clock"],
+  "modules-right": [
+    "custom/notifications",
+    "custom/network",
+    "custom/bluetooth",
+    "custom/audio",
+    "custom/brightness",
+    "custom/battery",
+    "custom/power",
+    "custom/idle",
+    "custom/clipboard",
+    "custom/vitals",
+    "tray"
+  ],
 
   "custom/workspaces": {
     "exec": "~/.config/waybar/scripts/workspaces.sh",
     // no "interval" on purpose: the script prints one line per niri event,
-    // and waybar updates the module on every line it reads
+    // and waybar updates the module on every line it reads.
     // the script exits when niri's socket is missing -- the bar can start
     // before the compositor is ready, or the compositor can die -- and this
     // makes waybar run it again a second later instead of freezing the
@@ -30,31 +47,117 @@
     "max-length": 60
   },
 
+  "custom/audio": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar audio",
+    "interval": 2,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action audio-mute",
+    "on-click-right": "~/.config/copper-desktop/bin/copper-hub action panel audio",
+    "on-scroll-up": "~/.config/copper-desktop/bin/copper-hub action volume-up",
+    "on-scroll-down": "~/.config/copper-desktop/bin/copper-hub action volume-down"
+  },
+
+  "custom/notifications": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar notifications",
+    "interval": 3,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action notification-center",
+    "on-click-right": "~/.config/copper-desktop/bin/copper-hub action dnd-toggle"
+  },
+
+  "custom/media": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar media",
+    "interval": 5,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action media-toggle",
+    "on-click-right": "~/.config/copper-desktop/bin/copper-hub action panel dashboard",
+    "on-scroll-up": "~/.config/copper-desktop/bin/copper-hub action media-prev",
+    "on-scroll-down": "~/.config/copper-desktop/bin/copper-hub action media-next"
+  },
+
+  "custom/power": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar power",
+    "interval": 15,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action power-cycle",
+    "on-click-right": "~/.config/copper-desktop/bin/copper-hub action panel power"
+  },
+
+  "custom/idle": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar idle",
+    "interval": 10,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action idle-toggle",
+    "on-click-right": "~/.config/copper-desktop/bin/copper-hub action panel power"
+  },
+
+  "custom/clipboard": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar clipboard",
+    "interval": 10,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action panel settings"
+  },
+
+  "custom/vitals": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar vitals",
+    "interval": 10,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action panel about"
+  },
+
+  "custom/brightness": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar brightness",
+    "interval": 10,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action brightness-up",
+    "on-click-right": "~/.config/copper-desktop/bin/copper-hub action panel power",
+    "on-scroll-up": "~/.config/copper-desktop/bin/copper-hub action brightness-up",
+    "on-scroll-down": "~/.config/copper-desktop/bin/copper-hub action brightness-down"
+  },
+
+  "custom/battery": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar battery",
+    "interval": 30,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action panel power"
+  },
+
+  "custom/network": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar network",
+    "interval": 5,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action panel network",
+    "on-click-right": "~/.config/copper-desktop/bin/copper-hub action wifi-toggle"
+  },
+
+  "custom/bluetooth": {
+    "exec": "~/.config/copper-desktop/bin/copper-waybar bluetooth",
+    "interval": 15,
+    "restart-interval": 5,
+    "return-type": "json",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action bluetooth-toggle",
+    "on-click-right": "~/.config/copper-desktop/bin/copper-hub action panel bluetooth"
+  },
+
   "clock": {
     "format": "{:%H:%M}",
     "tooltip-format": "{calendar}",
-    "interval": 10
+    "interval": 10,
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action calendar"
   },
 
   "tray": {
     "icon-size": 18,
     "spacing": 6
-  },
-
-  "network": {
-    "format-wifi": "wifi {signalStrength}%",
-    "format-ethernet": "eth",
-    "format-disconnected": "offline",
-    "tooltip-format": "{ifname} via {gwaddr}",
-    "interval": 5
-  },
-
-  "battery": {
-    "format": "{capacity}%",
-    "states": {
-      "warning": 20,
-      "critical": 10
-    },
-    "interval": 30
   }
 }

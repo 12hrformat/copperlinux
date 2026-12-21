@@ -2220,26 +2220,41 @@ check_niri_runtime() {
 build_niri() {
 # A cached tree can lose zero-byte skel files or the _seatd group while niri's stamp still matches;
 # include them in "already staged" so the stage re-runs and the compositor can take the DRM master.
+  # One sorted list of every input this stage copies feeds both stamped_skip
+  # and stamp_set below.  Every file in the shipped skeleton counts, including
+  # themes, colours and the Copper Desktop suite, so editing one invalidates
+  # the cached niri stage instead of leaving the old copy on the ISO.
+  local -a niri_stamp_inputs=(
+    "$ROOT/rootfs-overlay/etc/copper/niri-apps"
+    "$ROOT/rootfs-overlay/usr/share/copper/wallpapers/copper-default.png"
+    "$ROOT/rootfs-overlay/usr/share/copper/niri-overlay/.config/niri/copper-tweaks.kdl"
+  )
+  local _niri_input _niri_rel _niri_missing=""
+  while IFS= read -r -d '' _niri_input; do
+    niri_stamp_inputs+=("$_niri_input")
+  done < <(find "$ROOT/rootfs-overlay/usr/share/copper/niri-skel/.config" \
+             -type f -print0 2>/dev/null | LC_ALL=C sort -z)
+  for _niri_rel in \
+      niri/config.kdl niri/copper-theme.kdl \
+      waybar/config.jsonc waybar/style.css waybar/colors.css \
+      waybar/scripts/workspaces.sh waybar/scripts/window.sh \
+      swaync/config.json swaync/style.css swaync/colors.css \
+      fuzzel/fuzzel.ini kitty/kitty.conf foot/foot.ini \
+      copper-desktop/bin/copper-hub copper-desktop/bin/copper-panel \
+      copper-desktop/bin/copper-waybar \
+      copper-desktop/lib/copper_desktop/core.py; do
+    [ -e "$TGT/usr/share/copper/niri-skel/.config/$_niri_rel" ] \
+      || _niri_missing="$_niri_missing $_niri_rel"
+  done
   if [ -x "$TGT/usr/bin/foot" ] \
      && [ -e "$TGT/usr/bin/niri" ] \
      && [ -e "$TGT/usr/lib/x86_64-linux-gnu/libwayland-server.so.0" ] \
      && [ -e "$TGT/usr/lib/x86_64-linux-gnu/libwayland-client.so.0" ] \
-     && [ -e "$TGT/usr/share/copper/niri-skel/.config/niri/config.kdl" ] \
-     && [ -e "$TGT/usr/share/copper/niri-skel/.config/waybar/config.jsonc" ] \
-     && [ -e "$TGT/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh" ] \
+     && [ -z "$_niri_missing" ] \
      && [ -e "$TGT/usr/share/copper/wallpapers/copper-default.png" ] \
      && [ -n "$(find "$TGT/usr" -name seatd -type f -print -quit 2>/dev/null)" ] \
      && grep -q '^_seatd:' "$TGT/etc/group" \
-     && stamped_skip "$WORK/niri.stamp" "$SELF" \
-        "$ROOT/rootfs-overlay/etc/copper/niri-apps" \
-        "$ROOT/rootfs-overlay/usr/share/copper/wallpapers/copper-default.png" \
-        "$ROOT/rootfs-overlay/usr/share/copper/niri-overlay/.config/niri/copper-tweaks.kdl" \
-        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/niri/config.kdl \
-        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/config.jsonc \
-        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/style.css \
-        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
-        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
-        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/kitty/kitty.conf; then
+     && stamped_skip "$WORK/niri.stamp" "$SELF" "${niri_stamp_inputs[@]}"; then
     check_niri_runtime
     echo "niri: already staged, skipping"; return
   fi
@@ -2560,19 +2575,42 @@ build_niri() {
            usr/share/copper/wallpapers/copper-default.png \
            etc/copper/niri-apps \
            usr/share/copper/niri-skel/.config/niri/config.kdl \
+           usr/share/copper/niri-skel/.config/niri/copper-theme.kdl \
            usr/share/copper/niri-skel/.config/waybar/config.jsonc \
-           usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh; do
+           usr/share/copper/niri-skel/.config/waybar/style.css \
+           usr/share/copper/niri-skel/.config/waybar/colors.css \
+           usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
+           usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
+           usr/share/copper/niri-skel/.config/swaync/config.json \
+           usr/share/copper/niri-skel/.config/swaync/style.css \
+           usr/share/copper/niri-skel/.config/swaync/colors.css \
+           usr/share/copper/niri-skel/.config/fuzzel/fuzzel.ini \
+           usr/share/copper/niri-skel/.config/kitty/kitty.conf \
+           usr/share/copper/niri-skel/.config/foot/foot.ini \
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-hub \
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-panel \
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-waybar \
+           usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/cli.py \
+           usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/core.py; do
     if [ ! -e "$TGT/$f" ]; then
       echo "niri: $f did not arrive from the packages" >&2
       exit 1
     fi
   done
+  if ! grep -qF 'include "copper-theme.kdl"' \
+       "$TGT/usr/share/copper/niri-skel/.config/niri/config.kdl"; then
+    echo "niri: the shipped config.kdl does not include copper-theme.kdl; theme overrides would be ignored" >&2
+    exit 1
+  fi
   # The config spawns these by absolute path. A file that exists but is not
   # executable is a session that silently skips it, which is how a portal's real
   # path went unnoticed on the desktop side until a boot. Check what runs.
   for f in usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1 \
            usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
-           usr/share/copper/niri-skel/.config/waybar/scripts/window.sh; do
+           usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-hub \
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-panel \
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-waybar; do
     if [ ! -x "$TGT/$f" ]; then
       echo "niri: $f is not executable; the session would silently skip it" >&2
       exit 1
@@ -2638,16 +2676,7 @@ build_niri() {
   power_links "$TGT"
 
   echo "  niri session staged ($(du -sh "$TGT" | cut -f1)) rootfs total"
-  stamp_set "$WORK/niri.stamp" "$SELF" \
-    "$ROOT/rootfs-overlay/etc/copper/niri-apps" \
-    "$ROOT/rootfs-overlay/usr/share/copper/wallpapers/copper-default.png" \
-    "$ROOT/rootfs-overlay/usr/share/copper/niri-overlay/.config/niri/copper-tweaks.kdl" \
-    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/niri/config.kdl \
-    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/config.jsonc \
-    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/style.css \
-    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
-    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
-    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/kitty/kitty.conf
+  stamp_set "$WORK/niri.stamp" "$SELF" "${niri_stamp_inputs[@]}"
 }
 
 
@@ -4441,16 +4470,29 @@ build_iso() {
   xorriso -osirrox on -indev "$OUT/copper.iso" \
       -extract /usr/share/copper/niri-skel/.config \
       "$ex/niri-config" >/dev/null 2>&1 || true
-  for f in niri/config.kdl waybar/config.jsonc waybar/style.css \
-           waybar/scripts/workspaces.sh waybar/scripts/window.sh; do
-    if [ ! -f "$ex/niri-config/$f" ]; then
+  for f in niri/config.kdl niri/copper-theme.kdl \
+           waybar/config.jsonc waybar/style.css waybar/colors.css \
+           waybar/scripts/workspaces.sh waybar/scripts/window.sh \
+           swaync/config.json swaync/style.css swaync/colors.css \
+           fuzzel/fuzzel.ini kitty/kitty.conf foot/foot.ini \
+           copper-desktop/bin/copper-hub copper-desktop/bin/copper-panel \
+           copper-desktop/bin/copper-waybar \
+           copper-desktop/README.md \
+           copper-desktop/lib/copper_desktop/cli.py \
+           copper-desktop/lib/copper_desktop/themes.py; do
+    if [ ! -s "$ex/niri-config/$f" ]; then
       echo "iso: the niri skeleton in the ISO has no $f" >&2
       echo "iso: the session config must be present on the ISO; do not defer it to Ingot" >&2
       exit 1
     fi
   done
-  if [ ! -s "$ex/niri-config/niri/config.kdl" ]; then
-    echo "iso: the niri skeleton's session config is empty" >&2
+  if ! grep -qF 'include "copper-theme.kdl"' "$ex/niri-config/niri/config.kdl"; then
+    echo "iso: the niri skeleton's config.kdl does not include copper-theme.kdl" >&2
+    echo "iso: without the include the active theme would never reach the compositor" >&2
+    exit 1
+  fi
+  if ! grep -qF '@define-color copper_accent' "$ex/niri-config/waybar/colors.css"; then
+    echo "iso: the niri skeleton's waybar colours are missing copper_accent" >&2
     exit 1
   fi
   echo "  iso: niri's session configuration is on the disc"

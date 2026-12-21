@@ -1,0 +1,231 @@
+@import url("colors.css");
+
+/* SwayNotificationCenter follows the Copper Desktop palette through
+ * colors.css, which copper-hub rewrites whenever a theme is applied. */
+* {
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+}
+
+.control-center {
+    background-color: alpha(@copper_bg, 0.96);
+    color: @copper_fg;
+    border: 1px solid @copper_border;
+    border-radius: 12px;
+    padding: 8px;
+}
+
+.control-center-list {
+    background: transparent;
+}
+
+.control-center-list-placeholder {
+    color: @copper_muted;
+    font-style: italic;
+    padding: 24px 12px;
+}
+
+.floating-notifications {
+    background: transparent;
+}
+
+.blank-window {
+    background: transparent;
+}
+
+/* Notification cards ------------------------------------------------------ */
+.notification-row {
+    background: transparent;
+    outline: none;
+    margin: 0 0 6px 0;
+}
+
+.notification-row:focus,
+.notification-row:hover {
+    background: alpha(@copper_surface, 0.55);
+    border-radius: 10px;
+}
+
+.notification {
+    background-color: @copper_surface;
+    color: @copper_fg;
+    border: 1px solid @copper_border;
+    border-radius: 10px;
+    margin: 0;
+    padding: 0;
+}
+
+.notification.critical {
+    border-color: @copper_danger;
+}
+
+.notification.low {
+    border-color: @copper_muted;
+}
+
+.notification-content {
+    padding: 10px 12px;
+    color: @copper_fg;
+}
+
+.notification-default-action {
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+}
+
+.notification-default-action:hover {
+    background: alpha(@copper_accent, 0.10);
+}
+
+.summary {
+    color: @copper_fg;
+    font-size: 14px;
+    font-weight: bold;
+}
+
+.body {
+    color: @copper_fg;
+    font-size: 13px;
+}
+
+.time {
+    color: @copper_muted;
+    font-size: 11px;
+}
+
+.app-name {
+    color: @copper_accent;
+    font-size: 11px;
+}
+
+.notification-icon {
+    border-radius: 6px;
+}
+
+.close-button {
+    background: transparent;
+    color: @copper_muted;
+    border: none;
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    margin: 6px;
+}
+
+.close-button:hover {
+    background: alpha(@copper_danger, 0.20);
+    color: @copper_danger;
+}
+
+.notification-action {
+    background: alpha(@copper_accent, 0.16);
+    color: @copper_accent;
+    border: 1px solid alpha(@copper_accent, 0.35);
+    border-radius: 6px;
+    padding: 4px 10px;
+    margin: 4px 6px 6px 6px;
+}
+
+.notification-action:hover {
+    background: @copper_accent;
+    color: @copper_bg;
+}
+
+/* Control-centre widgets ------------------------------------------------- */
+.widget-title {
+    margin: 4px 4px 8px 4px;
+    color: @copper_fg;
+}
+
+.widget-title > label {
+    font-size: 15px;
+    font-weight: bold;
+}
+
+.widget-title > button {
+    background: alpha(@copper_accent, 0.16);
+    color: @copper_accent;
+    border: 1px solid alpha(@copper_accent, 0.35);
+    border-radius: 6px;
+    padding: 4px 10px;
+    box-shadow: none;
+}
+
+.widget-title > button:hover {
+    background: @copper_accent;
+    color: @copper_bg;
+}
+
+.widget-dnd {
+    margin: 4px;
+    padding: 8px 10px;
+    background: alpha(@copper_surface, 0.85);
+    border: 1px solid @copper_border;
+    border-radius: 8px;
+    color: @copper_fg;
+}
+
+.widget-dnd > switch {
+    background: @copper_muted;
+    border-radius: 999px;
+}
+
+.widget-dnd > switch:checked {
+    background: @copper_accent;
+}
+
+.widget-dnd > switch slider {
+    background: @copper_fg;
+    border-radius: 999px;
+}
+
+.widget-label {
+    margin: 4px;
+    color: @copper_fg;
+}
+
+.widget-label > label {
+    color: @copper_muted;
+}
+
+.widget-mpris {
+    background: alpha(@copper_surface, 0.85);
+    border: 1px solid @copper_border;
+    border-radius: 8px;
+    margin: 4px;
+    padding: 8px;
+}
+
+.widget-mpris-player {
+    color: @copper_fg;
+}
+
+.widget-mpris-title {
+    font-weight: bold;
+    color: @copper_fg;
+}
+
+.widget-mpris-subtitle {
+    color: @copper_muted;
+}
+
+.widget-buttons-grid {
+    background: transparent;
+    padding: 4px;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button {
+    background: @copper_surface;
+    color: @copper_fg;
+    border: 1px solid @copper_border;
+    border-radius: 8px;
+    padding: 8px;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button:hover {
+    background: alpha(@copper_accent, 0.25);
+    color: @copper_accent;
+    border-color: @copper_accent;
+}

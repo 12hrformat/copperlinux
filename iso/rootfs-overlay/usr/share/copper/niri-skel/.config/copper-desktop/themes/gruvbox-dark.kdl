@@ -1,0 +1,42 @@
+// Copper Desktop theme: Gruvbox Dark
+// @id gruvbox-dark
+// @name Gruvbox Dark
+// @description Retro warm earth tones with an orange focus accent.
+// @variant dark
+// @order 30
+// @accent #fabd2f
+// @background #282828
+// @foreground #ebdbb2
+// @surface #3c3836
+// @muted #928374
+// @success #b8bb26
+// @warning #fe8019
+// @danger #fb4934
+
+layout {
+    background-color "#282828"
+    gaps 12
+
+    focus-ring {
+        width 3
+        active-color "#fabd2f"
+        inactive-color "#504945"
+        urgent-color "#fb4934"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#a89984"
+        inactive-color "#3c3836"
+        urgent-color "#fb4934"
+    }
+
+    shadow {
+        on
+        softness 22
+        spread 2
+        offset x=0 y=4
+        color "#00000073"
+    }
+}

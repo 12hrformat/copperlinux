@@ -1,0 +1,42 @@
+// Copper Desktop theme: Tokyo Night
+// @id tokyo-night
+// @name Tokyo Night
+// @description Cool indigo night with luminous blue focus rings.
+// @variant dark
+// @order 10
+// @accent #7aa2f7
+// @background #1a1b26
+// @foreground #c0caf5
+// @surface #24283b
+// @muted #6b76a8
+// @success #9ece6a
+// @warning #e0af68
+// @danger #f7768e
+
+layout {
+    background-color "#1a1b26"
+    gaps 12
+
+    focus-ring {
+        width 3
+        active-color "#7aa2f7"
+        inactive-color "#3b4261"
+        urgent-color "#f7768e"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#3d59a1"
+        inactive-color "#2f334d"
+        urgent-color "#f7768e"
+    }
+
+    shadow {
+        on
+        softness 24
+        spread 2
+        offset x=0 y=4
+        color "#00000066"
+    }
+}

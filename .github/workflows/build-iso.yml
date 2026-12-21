@@ -49,7 +49,8 @@ jobs:
                    tests/starthyprland-gate.sh tests/config-gate.sh \
                    tests/live-init-gate.sh tests/unit-hardening-gate.sh \
                    tests/workflow-gate.sh \
-                    tests/bootloader-gate.sh; do
+                    tests/bootloader-gate.sh \
+                    tests/niri-desktop-gate.sh; do
             if [ ! -e "$s" ]; then
               echo "::error::missing:$s -- the workflow runs it but it is not in the tree"
               bad=1
@@ -89,6 +90,12 @@ jobs:
 
       - name: Hyprland personalization checks
         run: sh tests/hyprland-personalization-gate.sh
+
+      - name: Copper Desktop Niri suite gate
+        run: sh tests/niri-desktop-gate.sh
+
+      - name: Copper Desktop Niri suite unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py
 
   build:
     runs-on: ubuntu-24.04

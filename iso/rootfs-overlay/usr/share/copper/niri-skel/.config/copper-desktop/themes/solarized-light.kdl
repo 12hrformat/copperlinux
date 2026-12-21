@@ -1,0 +1,42 @@
+// Copper Desktop theme: Solarized Light
+// @id solarized-light
+// @name Solarized Light
+// @description A bright, high-legibility daylight alternative.
+// @variant light
+// @order 90
+// @accent #268bd2
+// @background #fdf6e3
+// @foreground #073642
+// @surface #eee8d5
+// @muted #657b83
+// @success #859900
+// @warning #b58900
+// @danger #dc322f
+
+layout {
+    background-color "#fdf6e3"
+    gaps 12
+
+    focus-ring {
+        width 3
+        active-color "#268bd2"
+        inactive-color "#93a1a1"
+        urgent-color "#dc322f"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#2aa198"
+        inactive-color "#ddd6c1"
+        urgent-color "#dc322f"
+    }
+
+    shadow {
+        on
+        softness 20
+        spread 1
+        offset x=0 y=4
+        color "#002b3640"
+    }
+}

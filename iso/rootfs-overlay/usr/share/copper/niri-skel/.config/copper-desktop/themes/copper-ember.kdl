@@ -1,0 +1,42 @@
+// Copper Desktop theme: Copper Ember
+// @id copper-ember
+// @name Copper Ember
+// @description Copper Linux's warm forge palette: amber on smoked iron.
+// @variant dark
+// @order 100
+// @accent #e8a25b
+// @background #1b1714
+// @foreground #f3e6d3
+// @surface #2b231d
+// @muted #a08a76
+// @success #9fbf7f
+// @warning #f0b35e
+// @danger #e06c5b
+
+layout {
+    background-color "#1b1714"
+    gaps 12
+
+    focus-ring {
+        width 3
+        active-color "#e8a25b"
+        inactive-color "#4a382b"
+        urgent-color "#e06c5b"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#b87333"
+        inactive-color "#2b231d"
+        urgent-color "#e06c5b"
+    }
+
+    shadow {
+        on
+        softness 26
+        spread 3
+        offset x=0 y=5
+        color "#00000080"
+    }
+}

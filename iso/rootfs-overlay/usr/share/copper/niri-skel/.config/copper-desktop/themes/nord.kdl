@@ -1,0 +1,42 @@
+// Copper Desktop theme: Nord
+// @id nord
+// @name Nord
+// @description Arctic blue-grey clarity with restrained frost accents.
+// @variant dark
+// @order 40
+// @accent #88c0d0
+// @background #2e3440
+// @foreground #eceff4
+// @surface #3b4252
+// @muted #828ea6
+// @success #a3be8c
+// @warning #ebcb8b
+// @danger #bf616a
+
+layout {
+    background-color "#2e3440"
+    gaps 12
+
+    focus-ring {
+        width 3
+        active-color "#88c0d0"
+        inactive-color "#4c566a"
+        urgent-color "#bf616a"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#5e81ac"
+        inactive-color "#3b4252"
+        urgent-color "#bf616a"
+    }
+
+    shadow {
+        on
+        softness 25
+        spread 2
+        offset x=0 y=4
+        color "#00000066"
+    }
+}

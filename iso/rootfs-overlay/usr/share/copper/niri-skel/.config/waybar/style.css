@@ -1,57 +1,230 @@
+@import url("colors.css");
+
+/* Base bar ---------------------------------------------------------------- */
 * {
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
     font-size: 12px;
     min-height: 0;
+    border: none;
+    border-radius: 0;
 }
 
 window#waybar {
-    background: rgba(26, 27, 38, 0.94);
-    color: #c0caf5;
-    border-bottom: 2px solid #7aa2f7;
+    background-color: alpha(@copper_bg, 0.94);
+    color: @copper_fg;
+    border-bottom: 2px solid @copper_accent;
 }
 
+window#waybar.hidden {
+    opacity: 0.2;
+}
+
+tooltip {
+    background-color: @copper_bg;
+    border: 1px solid @copper_border;
+    border-radius: 6px;
+    padding: 4px 8px;
+}
+
+tooltip label {
+    color: @copper_fg;
+}
+
+button {
+    box-shadow: inset 0 -3px transparent;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+/* Workspaces and the focused window -------------------------------------- */
 #custom-workspaces,
-#custom-window,
-#clock,
-#tray,
-#network,
-#battery {
+#custom-window {
     padding: 0 8px;
 }
 
 #custom-workspaces {
     padding-left: 12px;
+    padding-right: 12px;
+    color: @copper_fg;
 }
 
 #custom-window {
-    color: #a9b1d6;
+    color: @copper_muted;
+}
+
+/* Clock and media --------------------------------------------------------- */
+#clock,
+#custom-media {
+    padding: 0 9px;
 }
 
 #clock {
-    color: #c0caf5;
+    color: @copper_fg;
     font-weight: bold;
 }
 
-#network {
-    color: #9ece6a;
+#clock:hover {
+    color: @copper_accent;
 }
 
-#network.disconnected {
-    color: #f7768e;
+#custom-media {
+    color: @copper_muted;
 }
 
-#battery {
-    color: #e0af68;
+#custom-media.playing {
+    color: @copper_success;
 }
 
-#battery.warning {
-    color: #ff9e64;
+#custom-media.paused {
+    color: @copper_warning;
 }
 
-#battery.critical {
-    color: #f7768e;
+#custom-media.unavailable,
+#custom-media.stopped {
+    color: @copper_muted;
+}
+
+/* Status cluster ---------------------------------------------------------- */
+#custom-notifications,
+#custom-network,
+#custom-bluetooth,
+#custom-audio,
+#custom-brightness,
+#custom-battery,
+#custom-power,
+#custom-idle,
+#custom-clipboard,
+#custom-vitals,
+#tray {
+    padding: 0 7px;
 }
 
 #tray {
     padding-right: 12px;
+}
+
+#tray > .passive {
+    -gtk-icon-effect: dim;
+}
+
+#tray > .needs-attention {
+    -gtk-icon-effect: highlight;
+}
+
+/* Every custom module's generic states.  Module-specific rules below pick
+ * the normal accent; state classes win because they come later. */
+#custom-notifications,
+#custom-network,
+#custom-audio,
+#custom-brightness,
+#custom-battery,
+#custom-power,
+#custom-idle,
+#custom-clipboard,
+#custom-vitals {
+    color: @copper_fg;
+}
+
+#custom-notifications {
+    color: @copper_accent;
+}
+
+#custom-network {
+    color: @copper_success;
+}
+
+#custom-bluetooth {
+    color: @copper_accent;
+}
+
+#custom-audio {
+    color: @copper_accent;
+}
+
+#custom-brightness {
+    color: @copper_warning;
+}
+
+#custom-battery {
+    color: @copper_warning;
+}
+
+#custom-power {
+    color: @copper_accent;
+}
+
+#custom-idle {
+    color: @copper_accent;
+}
+
+#custom-clipboard {
+    color: @copper_fg;
+}
+
+#custom-vitals {
+    color: @copper_fg;
+}
+
+/* Shared state colours. */
+.unavailable,
+.off,
+.stopped,
+.disconnected,
+.muted {
+    color: @copper_muted;
+}
+
+.warning,
+.low,
+.paused,
+.performance {
+    color: @copper_warning;
+}
+
+.critical,
+.danger,
+.urgent {
+    color: @copper_danger;
+}
+
+.connected,
+.charging,
+.full,
+.playing,
+.normal,
+.active,
+.power-saver {
+    color: @copper_success;
+}
+
+.dnd {
+    color: @copper_accent;
+}
+
+.inhibited {
+    color: @copper_warning;
+}
+
+/* Focused/hover feedback without hard-coded palette values. */
+#custom-notifications:hover,
+#custom-network:hover,
+#custom-bluetooth:hover,
+#custom-audio:hover,
+#custom-brightness:hover,
+#custom-battery:hover,
+#custom-power:hover,
+#custom-idle:hover,
+#custom-clipboard:hover,
+#custom-vitals:hover,
+#custom-media:hover {
+    background-color: alpha(@copper_accent, 0.16);
+    color: @copper_accent;
+}
+
+#custom-network.disconnected,
+#custom-notifications.dnd,
+#custom-battery.critical,
+#custom-brightness.critical {
+    /* State classes are intentionally last so they beat the base module
+     * colour on hover as well. */
+    font-weight: bold;
 }

@@ -248,10 +248,17 @@ if grep -qF 'tests/workflow-gate.sh' "$BUILD" \
    && grep -qF 'tests/fetch-gate.sh' "$BUILD" \
    && grep -qF 'tests/hotspot-gate.sh' "$BUILD" \
    && grep -qF 'tests/veil-gate.sh' "$BUILD" \
-   && grep -qF 'tests/veil-ui-gate.sh' "$BUILD"; then
+   && grep -qF 'tests/veil-ui-gate.sh' "$BUILD" \
+   && grep -qF 'tests/niri-desktop-gate.sh' "$BUILD"; then
     ok "build-iso checks every new security gate is present and executable"
 else
     bad "build-iso checks every new security gate is present and executable" "missing test entry"
+fi
+if grep -qF 'run: sh tests/niri-desktop-gate.sh' "$BUILD" \
+   && grep -qF 'PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py' "$BUILD"; then
+    ok "build-iso runs the Copper Desktop Niri gate and unit suite"
+else
+    bad "build-iso runs the Copper Desktop Niri gate and unit suite" "missing gate or unit-test step"
 fi
 if [ "$(grep -cF "'iso/veil/**'" "$BUILD")" -eq 2 ]; then
     ok "build-iso cache keys hash the Copper Veil sources"
