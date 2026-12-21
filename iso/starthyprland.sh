@@ -765,7 +765,11 @@ fi
 if [ "$soft" = 1 ]; then
     LIBGL_ALWAYS_SOFTWARE=1
     export LIBGL_ALWAYS_SOFTWARE
-    say "no render node; forcing software rendering"
+    if [ "${COPPER_HYPRLAND_SOFTWARE:-0}" = 1 ]; then
+        say "software rendering requested"
+    else
+        say "no render node; forcing software rendering"
+    fi
 fi
 
 # Hyprland's DRM backend opens /dev/dri/card0. With no udev, kernel-created
@@ -801,6 +805,19 @@ fi
 # Pass no --session: Hyprland rejects it with "Unknown option", and the
 # start-hyprland wrapper wants a systemd --user this image does not run.
 # Everything the wrapper arranged is set above, so exec the binary directly.
+# Ignore instance directories already present before this launch.
+old_instances=$(find "$XDG_RUNTIME_DIR/hypr" -mindepth 1 -maxdepth 1 -type d \
+    -print 2>"$NULLDEV" || :)
+is_old_instance() {
+    [ -n "$old_instances" ] && printf '%s\n' "$old_instances" | grep -Fx -- "$1" >"$NULLDEV"
+}
+show_crash_report() {
+    _report="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland/hyprlandCrashReport${hyprlandpid}.txt"
+    if [ -r "$_report" ]; then
+        say "Hyprland crash report: $_report"
+        cat "$_report"
+    fi
+}
 say "starting hyprland, log in $SESSIONLOG"
 
 # hyprland reads $XDG_CONFIG_HOME/hypr; point it at the user's home so a
@@ -814,6 +831,7 @@ else
     "$HYPRLAND" > "$SESSIONLOG" 2>&1 &
 fi
 hyprlandpid=$!
+retried_software=0
 
 # The instance dir under $XDG_RUNTIME_DIR/hypr is named by
 # HYPRLAND_INSTANCE_SIGNATURE (random hex, start time, pid); hyprctl is the
@@ -826,7 +844,7 @@ ipc_sig=
 while [ "$i" -lt "$WAIT_TRIES" ]; do
     ipc_dir=$(find "$XDG_RUNTIME_DIR/hypr" -mindepth 1 -maxdepth 1 -type d \
                   -printf '%T@ %p\n' 2>"$NULLDEV" | sort -rn | head -1 | cut -d' ' -f2-)
-    if [ -n "$ipc_dir" ]; then
+    if [ -n "$ipc_dir" ] && ! is_old_instance "$ipc_dir"; then
         ipc_sig=${ipc_dir##*/}
         if command -v hyprctl >"$NULLDEV" 2>&1 &&
            HYPRLAND_INSTANCE_SIGNATURE=$ipc_sig XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
@@ -837,8 +855,26 @@ while [ "$i" -lt "$WAIT_TRIES" ]; do
     fi
     if ! kill -0 "$hyprlandpid" 2>"$NULLDEV"; then
         wait "$hyprlandpid" 2>"$NULLDEV" || :
+        if [ "$soft" -eq 0 ] && [ "$retried_software" -eq 0 ] &&
+           grep -E 'eglInitialize failed|no renderer|EGL_NOT_INITIALIZED' "$SESSIONLOG" >"$NULLDEV"; then
+            say "EGL initialization failed; retrying once with software rendering"
+            show_crash_report
+            LIBGL_ALWAYS_SOFTWARE=1
+            export LIBGL_ALWAYS_SOFTWARE
+            soft=1
+            retried_software=1
+            if [ "$(id -u 2>"$NULLDEV")" = 0 ]; then
+                "$HYPRLAND" --i-am-really-stupid > "$SESSIONLOG" 2>&1 &
+            else
+                "$HYPRLAND" > "$SESSIONLOG" 2>&1 &
+            fi
+            hyprlandpid=$!
+            i=0
+            continue
+        fi
         say "hyprland exited while starting up. Its log says:"
         sed 's/^/  /' "$SESSIONLOG" 2>"$NULLDEV"
+        show_crash_report
         exit 23
     fi
     i=$((i + 1))

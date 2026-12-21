@@ -1851,6 +1851,7 @@ build_gui() {
          fonts-dejavu-core fonts-noto-core fonts-noto-mono \
          fonts-noto-color-emoji fonts-symbola fonts-powerline fonts-font-awesome \
          fonts-hack fonts-jetbrains-mono fonts-firacode fonts-liberation \
+         libgl1-mesa-dri libegl-mesa0 libgbm1 libglx-mesa0 libegl1 libglvnd0 \
          fontconfig libheif1 libjpeg-turbo8 libdbus-glib-1-2 \
          libgtk-3-0t64 libasound2t64 libx11-xcb1 libxtst6
   [ -n "$alsa" ] && set -- "$@" "$alsa"
@@ -1889,6 +1890,26 @@ build_gui() {
   echo "  $n packages unpacked ($(du -sh "$STAGE" | cut -f1))"
 
   copy_stage_in "$STAGE" "$TGT"
+
+  # Mesa drivers and GLVND vendor metadata must come from the same staged
+  # package set. A cached rootfs can otherwise retain older graphics files.
+  local mesa_file
+  for mesa_file in "$STAGE"/usr/lib/x86_64-linux-gnu/dri/* \
+                   "$STAGE"/usr/lib/x86_64-linux-gnu/lib{EGL,GL,GLX,GLdispatch,gbm}*.so* \
+                   "$STAGE"/usr/share/glvnd/egl_vendor.d/*.json; do
+    [ -e "$mesa_file" ] || [ -L "$mesa_file" ] || continue
+    local mesa_rel="${mesa_file#"$STAGE"/}"
+    mkdir -p "$TGT/$(dirname "$mesa_rel")"
+    cp -a -f "$mesa_file" "$TGT/$mesa_rel"
+  done
+  for mesa_file in usr/lib/x86_64-linux-gnu/dri/kms_swrast_dri.so \
+                   usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0 \
+                   usr/share/glvnd/egl_vendor.d/50_mesa.json; do
+    [ -e "$TGT/$mesa_file" ] || {
+      echo "gui: missing Mesa runtime file $mesa_file" >&2
+      exit 1
+    }
+  done
 
   # A warm tree may contain GLib from the build host. Replace the GLib
   # family together so Firefox and the desktop use the Noble runtime.
