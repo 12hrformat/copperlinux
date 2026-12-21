@@ -124,7 +124,7 @@ static struct field fields[F_COUNT] = {
           "What should Copper call you?", 0, 0, NULL),
     FIELD("Username",      "letters, digits, dash and underscore",
           "Pick a login name", "Letters, digits, dash and underscore only", 0, valid_user),
-    FIELD("Hostname",      "Enter alone to use \"copper\"",
+    FIELD("Hostname",      "Enter alone to use \"copperlinux\"",
           "Name this machine",
           "Letters, digits, dot and dash only", 0, ok_host),
     FIELD("Root password", 0,
@@ -1170,7 +1170,7 @@ static void collect(int idx) {
         }
         break;
     case F_HOST:
-        printf("Hostname [copper]: ");
+        printf("Hostname [copperlinux]: ");
         fflush(stdout);
         if (read_line(buf, sizeof buf) && buf[0] && !valid_host(buf))
             buf[0] = '\0';
@@ -2115,7 +2115,7 @@ int main(void) {
              fields[F_NAME].value[0] ? fields[F_NAME].value : "friend");
     snprintf(user, sizeof user, "%s", fields[F_USER].value);
     snprintf(host, sizeof host, "%s",
-             fields[F_HOST].value[0] ? fields[F_HOST].value : "copper");
+             fields[F_HOST].value[0] ? fields[F_HOST].value : "copperlinux");
     snprintf(tz, sizeof tz, "%s",
              fields[F_TZ].value[0] ? fields[F_TZ].value : "UTC");
     snprintf(rootpw, sizeof rootpw, "%s", fields[F_ROOTPW].value);

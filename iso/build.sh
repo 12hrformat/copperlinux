@@ -94,7 +94,6 @@ lint_scripts() {
            "$ROOT/rootfs-overlay/usr/bin/copper-audio" \
            "$ROOT/rootfs-overlay/usr/bin/mimetype" \
            "$ROOT/rootfs-overlay/usr/bin/edex-ui-launch" \
-           "$ROOT/rootfs-overlay/usr/bin/copper-desktop" \
            "$ROOT/startxfce.sh" "$ROOT/startniri.sh" "$ROOT/starthyprland.sh" \
            "$ROOT/bootloaders/grub/provider.sh"; do
     sh -n "$s" || { echo "build.sh: syntax error in $s"; exit 1; }
@@ -1171,7 +1170,6 @@ build_copper() {
 build_rootfs() {
   echo "==> rootfs config"
   cp -a "$ROOT/rootfs-overlay/." "$TGT/"
-  install -m 0755 "$ROOT/rootfs-overlay/usr/bin/copper-desktop" "$TGT/usr/bin/copper-desktop"
   [ -r "$TGT/usr/share/copper/hyprland-overlay/.config/hypr/custom.lua" ] || {
     echo "rootfs: Copper Hyprland defaults are missing" >&2
     exit 1

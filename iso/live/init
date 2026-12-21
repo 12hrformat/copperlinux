@@ -70,7 +70,9 @@ rescue() {
     notice "$1"
     /bin/busybox --install -s /bin 2>/dev/null || :
     notice "BusyBox tools: ls cat dmesg blkid mount df free ip ps find"
-    notice "run 'busybox --list' to list all installed commands"
+    notice "Examples: ls /dev, cat /proc/mounts, df -h, free -m, ps"
+    notice "Use 'busybox --list' to list all available commands"
+    notice "Use 'reboot -f' to restart the machine"
     notice "dropping to a shell on /dev/console; inspect /proc, /sys and /dev"
     exec /bin/busybox sh < /dev/console > /dev/console 2>&1
 }
