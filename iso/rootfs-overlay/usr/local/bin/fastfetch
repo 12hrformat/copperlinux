@@ -1,0 +1,3 @@
+#!/bin/sh
+# Use Copper’s bundled Fastfetch configuration.
+exec /usr/bin/fastfetch --config /etc/xdg/fastfetch/config.jsonc "$@"
