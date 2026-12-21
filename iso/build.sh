@@ -189,7 +189,7 @@ fetch_sha256() { # fetch_sha256 <archive-basename> -> expected lowercase sha256
       echo 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99 ;;
     *)
       awk -v name="$1" '$1 == name { print $2; found=1; exit }
-        END { if (!found) exit 1 }' "$ROOT/hyprland-runtime.lock" ;;
+        END { if (!found) exit 1 }' "$ROOT/hyprland-runtime.lock" "$ROOT/desktop-apps.lock" "$ROOT/optional-apps.lock" ;;
   esac
 }
 
@@ -3786,6 +3786,45 @@ build_iso() {
   done < "$ROOT/desktop-apps.lock"
   cp -a -n "$desktop_stage"/. "$stage"/
   cp -a -n "$stage"/. "$TGT"/
+  # Optional applications may be absent when their download or archive fails.
+  # Stage each archive separately so a partial extraction never reaches the image.
+  local optional_stage="$WORK/optional-apps-stage" report="$WORK/optional-apps-report.txt"
+  local pkg deps dep pkg_stage reason
+  local -A skipped=()
+  rm -rf "$optional_stage"; mkdir -p "$optional_stage"
+  : > "$report"
+  while read -r archive digest url pkg deps; do
+    case "$archive" in ''|'#'*) continue ;; esac
+    reason=""
+    for dep in ${deps//,/ }; do
+      if [[ -n "${skipped[$dep]:-}" ]]; then
+        reason="dependency $dep was skipped"
+        break
+      fi
+    done
+    if [ -z "$reason" ]; then
+      if ! file=$(FETCH_TIMEOUT=180 fetch "$url"); then
+        reason="download or checksum failed"
+      else
+        pkg_stage=$(mktemp -d "$WORK/optional-pkg.XXXXXX")
+        if tar -xzf "$file" -C "$pkg_stage"; then
+          cp -a -n "$pkg_stage"/. "$optional_stage"/
+        else
+          reason="archive extraction failed"
+        fi
+        rm -rf "$pkg_stage"
+      fi
+    fi
+    if [ -n "$reason" ]; then
+      skipped[$pkg]=1
+      echo "optional apps: skipped $pkg: $reason" >&2
+      echo "skipped $pkg: $reason" >> "$report"
+    else
+      echo "included $pkg" >> "$report"
+    fi
+  done < "$ROOT/optional-apps.lock"
+  cp -a -n "$optional_stage"/. "$TGT"/
+  install -D -m 0644 "$report" "$TGT/usr/share/copper/optional-apps-report.txt"
   local overlay="$ROOT/rootfs-overlay/usr/share/copper/hyprland-overlay" rel
   local skel="$TGT/usr/share/copper/hyprland-skel"
   for rel in .config/hypr/custom.lua .config/hypr/hyprpaper.conf .config/kitty/custom.conf \

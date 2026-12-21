@@ -114,7 +114,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**','iso/hyprland-runtime.lock','iso/desktop-apps.lock','iso/startxfce.sh','iso/startniri.sh','iso/starthyprland.sh') }}
+          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**','iso/hyprland-runtime.lock','iso/desktop-apps.lock','iso/optional-apps.lock','iso/startxfce.sh','iso/startniri.sh','iso/starthyprland.sh') }}
           restore-keys: |
             copper-work-${{ github.ref_name }}-
 
@@ -160,7 +160,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: iso/work
-          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**','iso/hyprland-runtime.lock','iso/desktop-apps.lock','iso/startxfce.sh','iso/startniri.sh','iso/starthyprland.sh') }}
+          key: copper-work-${{ github.ref_name }}-${{ hashFiles('iso/build.sh','iso/live/init','iso/boot/entries','iso/bootloaders/**','iso/rootfs-overlay/**','iso/firstboot/**','iso/plymouth/**','src/**','iso/sudo/**','iso/veil/**','iso/hyprland-runtime.lock','iso/desktop-apps.lock','iso/optional-apps.lock','iso/startxfce.sh','iso/startniri.sh','iso/starthyprland.sh') }}
 
       - name: Verify the systemd-only image tree
         run: sudo bash iso/build.sh unified
