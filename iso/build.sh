@@ -188,17 +188,27 @@ fetch_sha256() { # fetch_sha256 <archive-basename> -> expected lowercase sha256
       echo 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99 ;;
     *)
 <<<<<<< HEAD
-      awk -v name="$1" '$1 == name { print $2; found=1; exit }
-        END { if (!found) exit 1 }' "$ROOT/hyprland-runtime.lock" "$ROOT/desktop-apps.lock" "$ROOT/optional-apps.lock" ;;
-=======
+    *)
       local lock
-      for lock in "$ROOT/hyprland-runtime.lock" "$ROOT/desktop-apps.lock"; do
+      for lock in \
+        "$ROOT/hyprland-runtime.lock" \
+        "$ROOT/desktop-apps.lock" \
+        "$ROOT/optional-apps.lock"; do
+
         [ -r "$lock" ] || continue
-        if awk -v name="$1" '$1 == name { print $2; found=1; exit }
-          END { exit !found }' "$lock"; then
+
+        if awk -v name="$1" '
+          $1 == name {
+            print $2
+            found=1
+            exit
+          }
+          END { exit !found }
+        ' "$lock"; then
           return 0
         fi
       done
+
       return 1 ;;
 >>>>>>> 6b715de3e9aa3218330dca93d722b23413c4e04f
   esac
