@@ -1,6 +1,6 @@
 # Copper Linux boot splash -- Plymouth's script plugin.
 #
-# The owner's animation is 300 frames of 3840x2160 PNG. Plymouth runs this file
+# The animation is 300 frames of 3840x2160 PNG. Plymouth runs this file
 # through a small interpreter and calls refresh_callback once per tick; whatever
 # sprites exist are composited right after. So the whole theme is one sprite and
 # a frame counter.
@@ -47,10 +47,7 @@ current_frame = 1;
 
 fun refresh_callback ()
   {
-    # Hold the last frame instead of looping. The animation reads as an intro,
-    # and snapping back to frame 1 would be a visible jolt on a boot slow enough
-    # to outlast it. The systemd splash unit quits before the login prompt, so
-    # the held frame is only ever on screen for a moment.
+    # Hold the last frame instead of looping again and again
     if (current_frame > frame_count)
       return;
 

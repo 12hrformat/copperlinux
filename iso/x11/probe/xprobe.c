@@ -400,12 +400,9 @@ int main(int argc, char **argv) {
         return XP_UNKNOWN;
     }
     {
-        /* The setup reply is vendor string, then pixmap formats, then the
-           screens. Reading all of it into a fixed buffer to find one record
-           is what made this probe refuse healthy servers: XWayland announces
-           more than fits. Instead the parts before the screen are consumed
-           in order and the rest is drained, so only one SCREEN record is
-           ever held. */
+        /* 
+        i should have stuck to abcd
+        */
         unsigned char vendorbuf[512];
         unsigned char screenbuf[40];
         uint32_t extra = (uint32_t)rd16((unsigned char *)&rep.length) * 4u;

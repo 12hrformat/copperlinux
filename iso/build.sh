@@ -17,7 +17,7 @@
 # Stages: kernel | base | tools | copper | rootfs | gui | niri |
 #         plymouth | sudo | systemd | unified | initramfs | iso
 #
-# systemd is Copper's only init and is included in every bootable image.
+# systemd is Copper's only init (fuck copper-init) and is included in every bootable image.
 #
 # Stages share iso/work/, so CI can run them one step at a time and each
 # step skips straight past whatever is already built.
@@ -44,17 +44,11 @@ export MAKEFLAGS="-j$JOBS"
 # pass its documented bypass (cross checks have no runtime step anyway).
 export FORCE_UNSAFE_CONFIGURE=1
 
-# Kernel version to build. Pinned LTS on purpose â€” distro builds should be
+# Kernel version to build. Pinned LTS on purpose a distro build should be
 # reproducible, not "latest at build time". Bump this when we want a newer
 # LTS; override with KREL=6.6.x if you need a different series.
 KREL=${KREL:-6.12.10}
 KPATH="v${KREL%%.*}.x"
-
-# The niri session's configuration tree is vendored in this repository under
-# iso/rootfs-overlay/usr/share/copper/niri-skel; build_niri copies it into the
-# image. It was originally fetched from 12hrformat/copper-niriconfig, and these
-# two constants record the commit and tarball hash it was vendored from, so the
-# provenance of the shipped bytes is not lost.
 NIRI_CFG_SHA=31f547783a964bad3be73fafa0f7215a035aea9c
 NIRI_CFG_SHA256=5834dc358e8f0df9691b2c33dd3b2808d172aac771c07a249e5549bd6f0e76ce
 
@@ -62,11 +56,7 @@ NIRI_CFG_SHA256=5834dc358e8f0df9691b2c33dd3b2808d172aac771c07a249e5549bd6f0e76ce
 NIRI_PPA_URL="https://ppa.launchpadcontent.net/praksharma/ubuntu-niri/ubuntu"
 NIRI_PPA_FPR="B2AA0C43F73505B5A65A53D26EE0350540BB4F59"
 
-# Boot media is pluggable. build.sh asks the selected provider to render the
-# shared iso/boot/entries list and to package the staged tree; GRUB is the
-# provider that ships, but setting COPPER_BOOTLOADER=<name> selects any
-# directory under iso/bootloaders/ that exports the two hooks documented in
-# iso/bootloaders/README.md.
+# Boot media is pluggable.
 BOOTLOADER=${COPPER_BOOTLOADER:-grub}
 BOOTLOADER_DIR="$ROOT/bootloaders/$BOOTLOADER"
 if [ ! -f "$BOOTLOADER_DIR/provider.sh" ]; then

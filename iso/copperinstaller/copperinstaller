@@ -1,7 +1,8 @@
 #!/bin/sh
 # copperinstaller — Copper's interactive user/package setup utility.
 #
-# Inspired by the shape of archinstall: a staged table of choices with a final
+# Inspired by the shape of archinstall (i use-d arch btw, i used arch btw) 
+# a staged table of choices with a final
 # confirmation before anything is applied. It is not a port of archinstall.
 # Copper has no Python, no chroot installer and no Arch package manager. This
 # tool stages users, a keyboard layout and Ingot packages in a small settings

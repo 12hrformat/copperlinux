@@ -1,21 +1,7 @@
 #!/bin/sh
-# startxfce -- start the X server, then XFCE on it.
-#
-# The desktop (Xorg, XFCE) is baked in; apps on top (firefox, mousepad,
-# ristretto, xfce4-taskmanager, xarchiver) are ingot packages from
-# /etc/copper/xfce-apps. A genuine absence gets a named exit code and
-# sentence, not a bare "not found" that could mean a broken PATH or library.
-#
-# POSIX sh: the image runs busybox ash and build.sh checks these as /bin/sh;
-# a bashism works on the build host and fails on the machine.
-#
-# Exit codes (a contract): 0 ok, 20 no X, 21 no XFCE, 22 no display socket,
-# 23 X died starting, 24 usage, 25 no way to ask about components.
-# Xorg's log is $COPPER_XLOG or a private mktemp file: with no screen it is the
-# only evidence when startup fails.
-# Known limits: only DISPLAY_NUM is checked; a slow probe stretches the
-# bounded wait; the timeout is 10s with fractional sleep, 100s without.
-
+# startxfce -- start the server and then xfce
+# /etc/copper/xfce-apps <-- this file joins exit codes to names
+# so instead of getting 'this not found' or 'failed' you now get a detailed error/exit code
 set -u
 
 # Electron/AppImage runtimes unpack native modules into TMPDIR and mmap them
@@ -30,8 +16,6 @@ fi
 
 XORG=${COPPER_XORG:-/usr/bin/Xorg}
 STARTXFCE4=${COPPER_STARTXFCE4:-/usr/bin/startxfce4}
-# Private mktemp files: fixed /tmp names are symlink targets for any other
-# local user. The gates pass their own private paths, so they see what boots.
 XLOG=${COPPER_XLOG:-$(mktemp "${TMPDIR:-/tmp}/copper-xorg-log.XXXXXX")} || exit 1
 SESSIONLOG=${COPPER_SESSIONLOG:-$(mktemp "${TMPDIR:-/tmp}/copper-session-log.XXXXXX")} || exit 1
 XSOCKDIR=${XSOCKDIR:-/tmp/.X11-unix}
@@ -44,11 +28,10 @@ XCURSOR_THEME=${XCURSOR_THEME:-DMZ-White}
 XCURSOR_SIZE=${XCURSOR_SIZE:-24}
 export XCURSOR_THEME XCURSOR_SIZE
 
-# Components come from the manifest, not hardcoded here.
+# remove the hardcoded components
 APPS=${COPPER_XFCE_APPS:-/etc/copper/xfce-apps}
 INGOT=${COPPER_INGOT:-ingot}
 SUDO=${COPPER_SUDO-sudo}
-# "-" not ":-": an empty COPPER_SUDO must disable sudo, not revive the default.
 if [ "$(id -u)" = 0 ]; then SUDO=; fi
 
 say() { printf 'startxfce: %s\n' "$1"; }
@@ -127,7 +110,7 @@ choose_xfce_theme() {
 
 usage() {
     cat <<'EOF'
-startxfce -- start the X server, then XFCE on it
+startxfce -- start xfce, command speaks for itself
 
   startxfce            start Xorg if it is not already running, then XFCE
   startxfce --check    report what is installed and exit, starting nothing
@@ -163,7 +146,7 @@ Exit codes: 0 ok, 20 no X server, 21 no XFCE, 22 X gave no display,
 EOF
 }
 
-# One source of truth so --check and the launch path agree.
+# one source of truth so --check and the launch path agree.
 have_xorg=0
 have_xfce=0
 [ -x "$XORG" ] && have_xorg=1
@@ -199,29 +182,14 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-# Quit a live splash before starting X: it holds the console (VT switch
-# fails) and would hide any prompt below. Ping first, so a splashless build
-# stays silent; --check exits above and never reaches here. systemd's splash
-# unit normally quits the splash at hand-off, so this is only a safety net for
-# hand-started or scripted sessions.
+# safety net
 if command -v plymouth >/dev/null 2>&1 &&
    plymouth --ping >/dev/null 2>&1; then
     say "quitting the boot splash before starting the desktop"
     plymouth quit >/dev/null 2>&1 || :
 fi
 
-# Reuse a live display: two servers on one display either refuse the socket
-# or replace each other, and the client ends up with whichever won.
-# A socket file is not proof -- X leaves stale ones behind -- so ask the
-# display with xprobe or xdpyinfo, both of which do a real X11 handshake
-# with only libc; xdpyinfo costs another package to build and stage.
-# COPPER_XPROBE overrides the search; the first executable found wins.
-# With no probe, /proc/net/unix lists a socket only while its process lives;
-# if even that is unreadable the answer is unknown, never live.
-# xprobe's exit codes decide what is safe next (also in xprobe.c):
-#   0 live -- reuse; 1 dead -- stale socket may be cleared;
-#   2 usage -- never here; 3 unknown -- timeout, auth or malformed reply:
-#   NOT proof of staleness, so nothing is removed on that answer.
+# code to reuse a live display, what i mean is if there is a display already running on another tty then reuse it
 XPROBE=${COPPER_XPROBE:-}
 if [ -z "$XPROBE" ]; then
     for cand in /usr/bin/xprobe /usr/bin/xdpyinfo; do
@@ -234,7 +202,7 @@ XPROBE_TIMEOUT=${XPROBE_TIMEOUT:-5}
 socket_bound() {
     [ -r /proc/net/unix ] || return 2
     _sock_want=$1
-# The path is the eighth column of /proc/net/unix; an unbound line or the
+# the path is the eighth column of /proc/net/unix; an unbound line or the
 # header leaves it empty and matches nothing, which is right.
     while read -r _f1 _f2 _f3 _f4 _f5 _f6 _f7 _f8; do
         [ "$_f8" = "$_sock_want" ] && return 0
@@ -242,7 +210,7 @@ socket_bound() {
     return 1
 }
 
-# One liveness decision for the reuse check and the wait loop, printing
+# one liveness decision for the reuse check and the wait loop, printing
 # exactly one word (live/dead/unknown) so no diagnostic leaks into it.
 display_state() {
     _ds_sock="$XSOCKDIR/X$DISPLAY_NUM"
@@ -445,40 +413,9 @@ else
     # Prefer the PS/2-named device, then the first plain mouse; first match wins.
     # Sorting in sysfs is not a reliable tie-breaker, so names decide.
     pt=${pt_ps2:-$pt}
-    # Always write a config, even empty: it pins AutoAddDevices off and makes
-    # "found nothing" a file rather than a missing file that looks like a bug.
-    # /etc/X11 is root-owned while the login that starts a desktop is not, so
-    # try the requested path, fall back to $COPPER_XORGCONF_FALLBACK (/tmp by
-    # default), say which won, and pass it explicitly with -config.
-    # Probe writability in a SUBSHELL. `: > file` runs the `:` special builtin,
-    # and POSIX makes a non-interactive shell exit when its redirection fails;
-    # a plain `{ : > "$cand"; }` killed the launcher at the first unwritable
-    # candidate (bug 42/44, seen as "can't create /etc/X11/xorg.conf"), so the
-    # fallback was never reached. Hang `2>/dev/null` on the subshell: the
-    # builtin's `>` is set up first and fails before its own stderr redirect.
-    # The probe that decides writability is a SUBSHELL, and that is not
-    # decoration. `: > file` runs the `:` special builtin, and POSIX says a
-    # non-interactive shell shall exit when a special builtin's redirection
-    # fails -- dash and busybox ash both do. So the obvious test
-    #
-    #     { : > "$cand" 2>/dev/null; }        # WRONG: aborts the launcher
-    #
-    # killed the whole script on the first unwritable candidate, and the
-    # fallback below it was never reached. `sudo startxfce` (bug 42's drop)
-    # runs this as the session user, where /etc/X11 is root's, so every
-    # non-root launch died there -- seen on a real boot as
-    #
-    #     /usr/bin/startxfce: line 487: can't create /etc/X11/xorg.conf: Permission denied
-    #
-    # with no desktop and no further output (bug 44). The subshell confines
-    # the exit to the probe, so a failed candidate costs a status and the
-    # loop moves on. `2>/dev/null` hangs on the subshell, not the builtin,
-    # because the builtin's own redirects are set up in order -- `>` first,
-    # and it fails before `2>/dev/null` is ever applied, which is why the
-    # error was leaking to the console too.
-    # A private mktemp file is safe to hand to Xorg: a fixed /tmp/xorg.conf
-    # could be a symlink planted by another user. When an explicit fallback is
-    # supplied (the gates do), honour it exactly as before.
+
+# god i dont know how any of this works, but it does so dont play with it
+
     fallback_made=
     if [ -n "${COPPER_XORGCONF_FALLBACK:-}" ]; then
         xorgconf2=$COPPER_XORGCONF_FALLBACK

@@ -311,6 +311,7 @@ _part_gpt_label() { # partition -> UTF-8 partition name, trailing spaces trimmed
     _gl_rest=$(_hex_take "$(_hex_drop "$_gl_entry" 112)" 144)
     _gl_out=
     _gl_count=0
+    # i dont understand any oof this but hey it works ;) dont touch btw
     while [ -n "$_gl_rest" ] && [ "$_gl_count" -lt 36 ]; do
         _gl_lo=${_gl_rest%"${_gl_rest#??}"}
         _gl_rest=${_gl_rest#??}

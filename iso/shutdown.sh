@@ -1,5 +1,5 @@
 #!/bin/sh
-# shutdown -- Copper Linux's `shutdown` wrapper for systemd.
+# shutdown -- Copper Linux's `shutdown` wrapper for systemd. (to be replaced)
 #
 #     shutdown                    power off now (the default)
 #     shutdown now                power off now

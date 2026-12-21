@@ -2,6 +2,8 @@
  * copper-firstboot — first-boot personalization, in the spirit of the OOBE
  * on real distros / Windows. systemd runs this once (until the marker
  * /etc/copper-firstboot.done exists).
+ * 
+ * Now i realized something, why is everything named copper_name i mean bruh ok bro we get it T-T
  *
  * Draws the boot animation, then a centred table of every question, then
  * applies the answers.

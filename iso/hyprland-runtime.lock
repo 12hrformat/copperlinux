@@ -1,4 +1,5 @@
 # archive sha256 url
+# what do down load when running hyprland
 hyprland-0.57.2-1ppa3.tar.gz 0b39b4b85eaee15e90360d2989711abc83ea91a26b6d6d69894ca93a10abc252 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/hyprland-0.57.2-1ppa3.tar.gz
 libxcb-icccm4-0.4.1-1.tar.gz 558132c241eb87ee6688cbf2824a1f0f8805dc856d6a0912d147aa77b9d84790 https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/libxcb-icccm4-0.4.1-1.tar.gz
 libxcb-composite0-1.15-1.tar.gz e9dd9f80823075dcde8c942e7612cad1982865e8034a0f7579b2393a07f774cb https://github.com/12hrformat/copper-ingot-repo/releases/download/payloads-v1/libxcb-composite0-1.15-1.tar.gz
