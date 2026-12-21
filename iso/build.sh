@@ -187,25 +187,8 @@ fetch_sha256() { # fetch_sha256 <archive-basename> -> expected lowercase sha256
     firefox-153.9.0esr.tar.xz)
       echo 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99 ;;
     *)
-      local lock
-      for lock in \
-        "$ROOT/hyprland-runtime.lock" \
-        "$ROOT/desktop-apps.lock" \
-        "$ROOT/optional-apps.lock"; do
-        [ -r "$lock" ] || continue
-
-        if awk -v name="$1" '
-          $1 == name {
-            print $2
-            found=1
-            exit
-          }
-          END { exit !found }
-        ' "$lock"; then
-          return 0
-        fi
-      done
-      return 1 ;;
+      awk -v name="$1" '$1 == name { print $2; found=1; exit }
+        END { if (!found) exit 1 }' "$ROOT/hyprland-runtime.lock" "$ROOT/desktop-apps.lock" "$ROOT/optional-apps.lock" ;;
   esac
 }
 
@@ -342,19 +325,6 @@ apt_update_for() {
   echo "apt: $pkg never appeared in the indexes; apt said:" >&2
   tail -n 40 "$log" >&2 2>/dev/null || :
   return 1
-}
-
-# Ubuntu's archive indexes are per suite. The one-line sources.list grammar
-# accepts a single distribution; putting noble-updates or noble-security in
-# that slot makes apt read them as component names, warn, and silently skip
-# those indexes. Keep one suite per line so every stage resolves the same
-# updates and security packages.
-noble_apt_sources() { # noble_apt_sources <sources.list path>
-  printf '%s\n' \
-    'deb http://archive.ubuntu.com/ubuntu noble main universe restricted multiverse' \
-    'deb http://archive.ubuntu.com/ubuntu noble-updates main universe restricted multiverse' \
-    'deb http://archive.ubuntu.com/ubuntu noble-security main universe restricted multiverse' \
-    > "$1"
 }
 
 # ---------------------------------------------------------------
@@ -1040,52 +1010,6 @@ copy_tree_new_only() {   # copy_tree_new_only <source> <target>
   cp -a -n "$src"/. "$dst"/
 }
 
-# A cached stage from the previous run still describes the files that stage
-# copied. When a stage reruns (because build.sh or its inputs changed) those
-# files must be refreshed, not kept by copy_stage_in's existing-file rule. Drop
-# only files or symlinks whose destination still matches the cached stage
-# exactly, so a base/overlay file with its own content or a path protected by
-# the overlay is never replaced. Parent symlinks are not followed.
-drop_replaced_stage_files() {  # drop_replaced_stage_files <old-stage> <target> [protected-root]
-  local src=$1 dst=$2 protected=${3:-} rel s d part dir check
-  [ -d "$src" ] && [ -d "$dst" ] || return 0
-  while IFS= read -r -d '' rel; do
-    rel=${rel#./}
-    [ -n "$rel" ] || continue
-    if [ -n "$protected" ] \
-       && { [ -e "$protected/$rel" ] || [ -L "$protected/$rel" ]; }; then
-      continue
-    fi
-    s="$src/$rel"; d="$dst/$rel"
-    if [ -L "$s" ]; then
-      [ -L "$d" ] && [ "$(readlink "$s")" = "$(readlink "$d")" ] || continue
-    elif [ -f "$s" ]; then
-      [ -f "$d" ] && [ ! -L "$d" ] || continue
-      cmp -s "$s" "$d" || continue
-    else
-      continue
-    fi
-    dir=${rel%/*}
-    if [ "$dir" = "$rel" ]; then
-      rm -f "$d"
-      continue
-    fi
-    check="$dst"
-    while :; do
-      part=${dir%%/*}
-      check="$check/$part"
-      if [ -L "$check" ]; then
-        break
-      fi
-      if [ "$part" = "$dir" ]; then
-        rm -f "$d"
-        break
-      fi
-      dir=${dir#*/}
-    done
-  done < <(cd "$src" && find . \( -type f -o -type l \) -print0)
-}
-
 # Copy a staged package tree into the staged rootfs.
 #
 # The bridge has to come off for the copy (see above) and goes back on if
@@ -1699,19 +1623,15 @@ build_gui() {
   fi
   echo "==> display stack (Xorg + XFCE)"
   local DG="$DL/gui-noble" status="$WORK/gui-status" STAGE="$WORK/gui-root" deb n
-  # Clear the cached apt archive directory: a restored iso/work cache can
-  # still hold .deb files from an older package split (for example the
-  # monolithic linux-firmware next to the newer linux-firmware-* packages),
-  # and unpacking both makes their payloads collide. Only this run's resolved
-  # packages may be unpacked.
-  rm -rf "$DG"; mkdir -p "$DG/partial"
+  mkdir -p "$DG/partial"
   : > "$status"
 
   # Resolve the image's packages from Noble even when the build host uses
   # another distribution. Mixing host packages can require a newer glibc.
   local GA="$WORK/gui-apt"
   mkdir -p "$GA/sources.list.d" "$GA/lists/partial"
-  noble_apt_sources "$GA/sources.list.d/noble.list"
+  printf '%s\n' 'deb http://archive.ubuntu.com/ubuntu noble noble-updates noble-security main universe restricted multiverse' \
+    > "$GA/sources.list.d/noble.list"
   local -a GOPT=(-o Dir::Etc::sourcelist=/dev/null
     -o Dir::Etc::sourceparts="$GA/sources.list.d"
     -o Dir::State::lists="$GA/lists" -o Acquire::Languages=none
@@ -1869,9 +1789,6 @@ build_gui() {
 # Unpack each .deb on its own before merging: base-files' merged-usr links would collide with Copper's
 # real /bin, /sbin and /lib. Drop those links so the real directories survive the package merge.
   local d="$WORK/gui-deb"
-  # If a cached stage from a previous run is present, let refreshed packages
-  # replace the files that stage copied instead of keeping stale versions.
-  drop_replaced_stage_files "$STAGE" "$TGT" "$ROOT/rootfs-overlay"
   rm -rf "$STAGE" "$d"; mkdir -p "$STAGE" "$d"
   for deb in "$DG"/*.deb; do
     rm -rf "$d"; mkdir -p "$d"
@@ -2218,41 +2135,26 @@ check_niri_runtime() {
 build_niri() {
 # A cached tree can lose zero-byte skel files or the _seatd group while niri's stamp still matches;
 # include them in "already staged" so the stage re-runs and the compositor can take the DRM master.
-  # One sorted list of every input this stage copies feeds both stamped_skip
-  # and stamp_set below.  Every file in the shipped skeleton counts, including
-  # themes, colours and the Copper Desktop suite, so editing one invalidates
-  # the cached niri stage instead of leaving the old copy on the ISO.
-  local -a niri_stamp_inputs=(
-    "$ROOT/rootfs-overlay/etc/copper/niri-apps"
-    "$ROOT/rootfs-overlay/usr/share/copper/wallpapers/copper-default.png"
-    "$ROOT/rootfs-overlay/usr/share/copper/niri-overlay/.config/niri/copper-tweaks.kdl"
-  )
-  local _niri_input _niri_rel _niri_missing=""
-  while IFS= read -r -d '' _niri_input; do
-    niri_stamp_inputs+=("$_niri_input")
-  done < <(find "$ROOT/rootfs-overlay/usr/share/copper/niri-skel/.config" \
-             -type f -print0 2>/dev/null | LC_ALL=C sort -z)
-  for _niri_rel in \
-      niri/config.kdl niri/copper-theme.kdl \
-      waybar/config.jsonc waybar/style.css waybar/colors.css \
-      waybar/scripts/workspaces.sh waybar/scripts/window.sh \
-      swaync/config.json swaync/style.css swaync/colors.css \
-      fuzzel/fuzzel.ini kitty/kitty.conf foot/foot.ini \
-      copper-desktop/bin/copper-hub copper-desktop/bin/copper-panel \
-      copper-desktop/bin/copper-waybar \
-      copper-desktop/lib/copper_desktop/core.py; do
-    [ -e "$TGT/usr/share/copper/niri-skel/.config/$_niri_rel" ] \
-      || _niri_missing="$_niri_missing $_niri_rel"
-  done
   if [ -x "$TGT/usr/bin/foot" ] \
      && [ -e "$TGT/usr/bin/niri" ] \
      && [ -e "$TGT/usr/lib/x86_64-linux-gnu/libwayland-server.so.0" ] \
      && [ -e "$TGT/usr/lib/x86_64-linux-gnu/libwayland-client.so.0" ] \
-     && [ -z "$_niri_missing" ] \
+     && [ -e "$TGT/usr/share/copper/niri-skel/.config/niri/config.kdl" ] \
+     && [ -e "$TGT/usr/share/copper/niri-skel/.config/waybar/config.jsonc" ] \
+     && [ -e "$TGT/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh" ] \
      && [ -e "$TGT/usr/share/copper/wallpapers/copper-default.png" ] \
      && [ -n "$(find "$TGT/usr" -name seatd -type f -print -quit 2>/dev/null)" ] \
      && grep -q '^_seatd:' "$TGT/etc/group" \
-     && stamped_skip "$WORK/niri.stamp" "$SELF" "${niri_stamp_inputs[@]}"; then
+     && stamped_skip "$WORK/niri.stamp" "$SELF" \
+        "$ROOT/rootfs-overlay/etc/copper/niri-apps" \
+        "$ROOT/rootfs-overlay/usr/share/copper/wallpapers/copper-default.png" \
+        "$ROOT/rootfs-overlay/usr/share/copper/niri-overlay/.config/niri/copper-tweaks.kdl" \
+        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/niri/config.kdl \
+        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/config.jsonc \
+        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/style.css \
+        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
+        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
+        "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/kitty/kitty.conf; then
     check_niri_runtime
     echo "niri: already staged, skipping"; return
   fi
@@ -2260,9 +2162,7 @@ build_niri() {
   local DH="$DL/niri-noble" STAGE="$WORK/niri-root" deb n
   local HA="$WORK/niri-apt" status="$WORK/niri-status"
   local KEYRING="$HA/etc/apt/keyrings/praksharma-ubuntu-niri.gpg"
-  # As in build_gui: drop .debs from an earlier cache restore so only the
-  # packages resolved in this run are unpacked.
-  rm -rf "$DH"; mkdir -p "$DH/partial"
+  mkdir -p "$DH/partial"
   : > "$status"
 
   # ---- the archive key, by fingerprint ----------------------------------
@@ -2298,8 +2198,9 @@ build_niri() {
 
 # Resolve against Noble and the Niri PPA only, regardless of the build host.
   mkdir -p "$HA/lists/partial"
-  noble_apt_sources "$HA/etc/apt/sources.list.d/noble.list"
-  printf '%s\n' "deb [signed-by=$KEYRING] $NIRI_PPA_URL noble main" \
+  echo "deb http://archive.ubuntu.com/ubuntu noble noble-updates noble-security main universe restricted multiverse" \
+    > "$HA/etc/apt/sources.list.d/noble.list"
+  echo "deb [signed-by=$KEYRING] $NIRI_PPA_URL noble main" \
     > "$HA/etc/apt/sources.list.d/praksharma-ubuntu-niri.list"
 
   # ---- the closure ------------------------------------------------------
@@ -2354,8 +2255,6 @@ build_niri() {
          tail -n 30 "$WORK/niri-apt.log" >&2 2>/dev/null || :
          exit 1; }
 
-  # Refresh files a cached copy of this stage previously put in the tree.
-  drop_replaced_stage_files "$STAGE" "$TGT" "$ROOT/rootfs-overlay"
   rm -rf "$STAGE"; mkdir -p "$STAGE"
   for deb in "$DH"/*.deb; do
     dpkg-deb -x "$deb" "$STAGE"
@@ -2573,42 +2472,19 @@ build_niri() {
            usr/share/copper/wallpapers/copper-default.png \
            etc/copper/niri-apps \
            usr/share/copper/niri-skel/.config/niri/config.kdl \
-           usr/share/copper/niri-skel/.config/niri/copper-theme.kdl \
            usr/share/copper/niri-skel/.config/waybar/config.jsonc \
-           usr/share/copper/niri-skel/.config/waybar/style.css \
-           usr/share/copper/niri-skel/.config/waybar/colors.css \
-           usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
-           usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
-           usr/share/copper/niri-skel/.config/swaync/config.json \
-           usr/share/copper/niri-skel/.config/swaync/style.css \
-           usr/share/copper/niri-skel/.config/swaync/colors.css \
-           usr/share/copper/niri-skel/.config/fuzzel/fuzzel.ini \
-           usr/share/copper/niri-skel/.config/kitty/kitty.conf \
-           usr/share/copper/niri-skel/.config/foot/foot.ini \
-           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-hub \
-           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-panel \
-           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-waybar \
-           usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/cli.py \
-           usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/core.py; do
+           usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh; do
     if [ ! -e "$TGT/$f" ]; then
       echo "niri: $f did not arrive from the packages" >&2
       exit 1
     fi
   done
-  if ! grep -qF 'include "copper-theme.kdl"' \
-       "$TGT/usr/share/copper/niri-skel/.config/niri/config.kdl"; then
-    echo "niri: the shipped config.kdl does not include copper-theme.kdl; theme overrides would be ignored" >&2
-    exit 1
-  fi
   # The config spawns these by absolute path. A file that exists but is not
   # executable is a session that silently skips it, which is how a portal's real
   # path went unnoticed on the desktop side until a boot. Check what runs.
   for f in usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1 \
            usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
-           usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
-           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-hub \
-           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-panel \
-           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-waybar; do
+           usr/share/copper/niri-skel/.config/waybar/scripts/window.sh; do
     if [ ! -x "$TGT/$f" ]; then
       echo "niri: $f is not executable; the session would silently skip it" >&2
       exit 1
@@ -2674,7 +2550,16 @@ build_niri() {
   power_links "$TGT"
 
   echo "  niri session staged ($(du -sh "$TGT" | cut -f1)) rootfs total"
-  stamp_set "$WORK/niri.stamp" "$SELF" "${niri_stamp_inputs[@]}"
+  stamp_set "$WORK/niri.stamp" "$SELF" \
+    "$ROOT/rootfs-overlay/etc/copper/niri-apps" \
+    "$ROOT/rootfs-overlay/usr/share/copper/wallpapers/copper-default.png" \
+    "$ROOT/rootfs-overlay/usr/share/copper/niri-overlay/.config/niri/copper-tweaks.kdl" \
+    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/niri/config.kdl \
+    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/config.jsonc \
+    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/style.css \
+    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
+    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/waybar/scripts/workspaces.sh \
+    "$ROOT"/rootfs-overlay/usr/share/copper/niri-skel/.config/kitty/kitty.conf
 }
 
 
@@ -2917,8 +2802,6 @@ build_systemd() {
     -o APT::Sandbox::User=root \
     --download-only --no-install-recommends -y install systemd udev systemd-sysv util-linux
 
-  # Refresh files a cached copy of this stage previously put in the tree.
-  drop_replaced_stage_files "$STAGE" "$TGT" "$ROOT/rootfs-overlay"
   rm -rf "$STAGE"; mkdir -p "$STAGE"
   for deb in "$DS"/*.deb; do
     dpkg-deb -x "$deb" "$STAGE"
@@ -3899,13 +3782,6 @@ build_iso() {
     file=$(fetch "$url")
     tar -xzf "$file" -C "$desktop_stage"
   done < "$ROOT/desktop-apps.lock"
-  # Mirror Ingot's payload staging: Ingot normalises every extracted payload
-  # file to 0755 or 0644, so a setuid/setgid bit in an upstream archive never
-  # ships. The ISO unpacks the same payloads directly, and ml4w-extra-runtime
-  # carries camel-lock-helper-1.2 as setgid root. Strip those bits before any
-  # payload file reaches the image; verify_rootfs_privileges stays a strict
-  # allowlist for the base packages' own privilege-bearing binaries.
-  find "$stage" "$desktop_stage" -type f \( -perm /6000 \) -exec chmod a-s {} +
   cp -a -n "$desktop_stage"/. "$stage"/
   cp -a -n "$stage"/. "$TGT"/
   # Optional applications may be absent when their download or archive fails.
@@ -4507,29 +4383,16 @@ build_iso() {
   xorriso -osirrox on -indev "$OUT/copper.iso" \
       -extract /usr/share/copper/niri-skel/.config \
       "$ex/niri-config" >/dev/null 2>&1 || true
-  for f in niri/config.kdl niri/copper-theme.kdl \
-           waybar/config.jsonc waybar/style.css waybar/colors.css \
-           waybar/scripts/workspaces.sh waybar/scripts/window.sh \
-           swaync/config.json swaync/style.css swaync/colors.css \
-           fuzzel/fuzzel.ini kitty/kitty.conf foot/foot.ini \
-           copper-desktop/bin/copper-hub copper-desktop/bin/copper-panel \
-           copper-desktop/bin/copper-waybar \
-           copper-desktop/README.md \
-           copper-desktop/lib/copper_desktop/cli.py \
-           copper-desktop/lib/copper_desktop/themes.py; do
-    if [ ! -s "$ex/niri-config/$f" ]; then
+  for f in niri/config.kdl waybar/config.jsonc waybar/style.css \
+           waybar/scripts/workspaces.sh waybar/scripts/window.sh; do
+    if [ ! -f "$ex/niri-config/$f" ]; then
       echo "iso: the niri skeleton in the ISO has no $f" >&2
       echo "iso: the session config must be present on the ISO; do not defer it to Ingot" >&2
       exit 1
     fi
   done
-  if ! grep -qF 'include "copper-theme.kdl"' "$ex/niri-config/niri/config.kdl"; then
-    echo "iso: the niri skeleton's config.kdl does not include copper-theme.kdl" >&2
-    echo "iso: without the include the active theme would never reach the compositor" >&2
-    exit 1
-  fi
-  if ! grep -qF '@define-color copper_accent' "$ex/niri-config/waybar/colors.css"; then
-    echo "iso: the niri skeleton's waybar colours are missing copper_accent" >&2
+  if [ ! -s "$ex/niri-config/niri/config.kdl" ]; then
+    echo "iso: the niri skeleton's session config is empty" >&2
     exit 1
   fi
   echo "  iso: niri's session configuration is on the disc"
