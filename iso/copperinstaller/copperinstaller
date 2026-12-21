@@ -1080,7 +1080,57 @@ interactive_packages() {
         echo "No Ingot packages found." >&2
         return 1
     fi
-    ip_saved=$(stty -g < /dev/tty) || return 1
+    if [ ! -t 0 ]; then
+        # No terminal on stdin (piped input, tests, non-interactive runs):
+        # keep the line-based picker instead of opening /dev/tty and blocking.
+        ip_pages=$(( (ip_total + 9) / 10 ))
+        ip_page=0
+        while :; do
+            ip_start=$(( ip_page * 10 + 1 ))
+            ip_end=$(( ip_start + 9 ))
+            printf '\nIngot packages (page %s/%s)\n' "$((ip_page + 1))" "$ip_pages"
+            sed -n "${ip_start},${ip_end}p" "$INDEX_TMP" \
+              | while IFS='|' read -r ip_name ip_cat; do
+                    ip_no=$(awk -F'|' -v want="$ip_name" \
+                        '$1 == want { print NR; exit }' "$INDEX_TMP")
+                    if has_package "$ip_name"; then ip_mark='[X]'; else ip_mark='[ ]'; fi
+                    printf '  %3s) %-4s %-22s %s\n' "$ip_no" "$ip_mark" "$ip_name" "$ip_cat"
+                done
+            printf 'n) next  p) previous  a) select page  c) clear  d) done\n'
+            printf 'Choice: '
+            IFS= read -r ip_choice || break
+            case "$ip_choice" in
+                d|D|'') break ;;
+                n|N) ip_page=$((ip_page + 1)); [ "$ip_page" -ge "$ip_pages" ] && ip_page=0 ;;
+                p|P) ip_page=$((ip_page - 1)); [ "$ip_page" -lt 0 ] && ip_page=$((ip_pages - 1)) ;;
+                c|C) clear_package_settings; printf 'Cleared the package selection.\n' ;;
+                a|A)
+                    sed -n "${ip_start},${ip_end}p" "$INDEX_TMP" \
+                      | while IFS='|' read -r ipa_name ipa_cat; do
+                            has_package "$ipa_name" || printf 'package|%s\n' "$ipa_name" >> "$WORK_SETTINGS"
+                        done
+                    persist_settings
+                    printf 'Selected this page.\n'
+                    ;;
+                *)
+                    case "$ip_choice" in
+                        ''|*[!0-9]*) printf 'Enter a number, n, p, a, c or d.\n' ;;
+                        *)
+                            ip_pick=$(awk -v n="$ip_choice" -F'|' 'NR == n { print $1; exit }' "$INDEX_TMP")
+                            if [ -n "$ip_pick" ]; then
+                                toggle_package_setting "$ip_pick"
+                            else
+                                printf 'No package numbered %s.\n' "$ip_choice"
+                            fi
+                            ;;
+                    esac
+                    ;;
+            esac
+        done
+        rm -f "$INDEX_TMP"; INDEX_TMP=
+        return 0
+    fi
+    ip_saved=$(stty -g < /dev/tty) || { rm -f "$INDEX_TMP"; INDEX_TMP=; return 1; }
     # Restore the terminal even if the picker is interrupted.
     (
         trap 'stty "$ip_saved" < /dev/tty; printf "\033[?25h\033[?1049l" > /dev/tty' EXIT
