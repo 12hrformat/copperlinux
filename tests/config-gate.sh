@@ -399,6 +399,51 @@ hasnt iso/build.sh 'apt-get "\$\{AOPT\[@\]\}" update -qq' \
     "no PPA stage trusts a bare apt-get update"
 
 echo
+echo "config: the private Noble apt indexes list one suite per line"
+# One-line sources.list entries take exactly one distribution. Writing
+# "noble noble-updates noble-security" made apt treat the latter two as
+# component names and skip them with only a warning, so the GUI stage resolved
+# release-pocket packages older than the systemd stage's updates.
+has iso/build.sh 'noble_apt_sources()' \
+    "the Noble apt source has one shared writer"
+has iso/build.sh 'noble_apt_sources "$GA/sources.list.d/noble.list"' \
+    "the GUI stage writes its Noble sources through the shared writer"
+has iso/build.sh 'noble_apt_sources "$HA/etc/apt/sources.list.d/noble.list"' \
+    "the Niri stage writes its Noble sources through the shared writer"
+has iso/build.sh 'deb http://archive.ubuntu.com/ubuntu noble main universe restricted multiverse' \
+    "the Noble sources include the release pocket"
+has iso/build.sh 'deb http://archive.ubuntu.com/ubuntu noble-updates main universe restricted multiverse' \
+    "the Noble sources include noble-updates on its own line"
+has iso/build.sh 'deb http://archive.ubuntu.com/ubuntu noble-security main universe restricted multiverse' \
+    "the Noble sources include noble-security on its own line"
+hasnt iso/build.sh 'noble noble-updates noble-security' \
+    "no one-line source packs several Noble suites into its distribution field"
+
+echo
+echo "config: package stages discard stale cached .debs before downloading"
+# A restored iso/work cache keeps apt archive directories from earlier runs.
+# When a package splits (linux-firmware -> linux-firmware-*), unpacking the
+# old .deb next to the newly resolved ones makes their payloads collide.
+has iso/build.sh 'rm -rf "$DG"; mkdir -p "$DG/partial"' \
+    "the GUI stage clears its cached apt archive directory before downloading"
+has iso/build.sh 'rm -rf "$DH"; mkdir -p "$DH/partial"' \
+    "the Niri stage clears its cached apt archive directory before downloading"
+
+echo
+echo "config: build_iso strips privilege bits from desktop payload files"
+# Ingot normalises payload modes when it installs them. build_iso unpacks the
+# same pinned archives directly, and ml4w-extra-runtime ships a setgid-root
+# camel-lock-helper-1.2, so those bits must be cleared before copying to the
+# image; otherwise verify_rootfs_privileges rightly refuses to ship it.
+strip_line=$(grep -nF 'find "$stage" "$desktop_stage" -type f \( -perm /6000 \) -exec chmod a-s {} +' "$REPO/iso/build.sh" | head -n1 | cut -d: -f1)
+payload_copy_line=$(grep -nF 'cp -a -n "$stage"/. "$TGT"/' "$REPO/iso/build.sh" | head -n1 | cut -d: -f1)
+if [ -n "$strip_line" ] && [ -n "$payload_copy_line" ] && [ "$strip_line" -lt "$payload_copy_line" ]; then
+    ok "build_iso strips setuid/setgid from payload files before copying them"
+else
+    bad "build_iso strips setuid/setgid from payload files before copying them (strip '$strip_line', copy '$payload_copy_line')"
+fi
+
+echo
 echo "config: CI builds and boots the systemd-only image"
 has .github/workflows/build-iso.yml 'sudo bash iso/build.sh unified' \
     "the workflow builds the unified tree"

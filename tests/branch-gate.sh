@@ -592,6 +592,23 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/niri-desktop-gate.sh: Copper Desktop Niri suite surface ---"
+if out=$(sh tests/niri-desktop-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    ns=$(printf '%s\n' "$out" | grep -c '^  skip' || true)
+    if [ "$ns" -gt 0 ]; then
+        record niri-desktop-gate.sh skipped "$n checks ran; $ns skipped (not counted as passing)"
+        printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
+    else
+        record niri-desktop-gate.sh ok "$n checks"
+    fi
+else
+    record niri-desktop-gate.sh bad "a Copper Desktop Niri suite check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "=== summary ==="
 echo "  passed    $pass"
 echo "  skipped   $skip"

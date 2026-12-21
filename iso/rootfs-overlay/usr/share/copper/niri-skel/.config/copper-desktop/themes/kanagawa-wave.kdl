@@ -1,0 +1,42 @@
+// Copper Desktop theme: Kanagawa Wave
+// @id kanagawa-wave
+// @name Kanagawa Wave
+// @description Ink-wash indigo with a crystal blue primary accent.
+// @variant dark
+// @order 60
+// @accent #7e9cd8
+// @background #1f1f28
+// @foreground #dcd7ba
+// @surface #2a2a37
+// @muted #77766d
+// @success #98bb6c
+// @warning #e6c384
+// @danger #e46876
+
+layout {
+    background-color "#1f1f28"
+    gaps 12
+
+    focus-ring {
+        width 3
+        active-color "#7e9cd8"
+        inactive-color "#363646"
+        urgent-color "#e46876"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#957fb8"
+        inactive-color "#2a2a37"
+        urgent-color "#e46876"
+    }
+
+    shadow {
+        on
+        softness 24
+        spread 2
+        offset x=0 y=4
+        color "#00000066"
+    }
+}

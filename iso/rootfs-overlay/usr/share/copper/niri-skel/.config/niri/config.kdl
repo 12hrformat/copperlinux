@@ -49,6 +49,12 @@ layout {
     }
 }
 
+// Theme layer for Copper Desktop.  Includes are positional, so this comes
+// after the base layout on purpose: copper-hub theme apply rewrites
+// copper-theme.kdl with the active palette and the compositor merges those
+// rules over the defaults above.  Remove the include to keep the shipped look.
+include "copper-theme.kdl"
+
 // Let clients drop client-side decorations where they can, so the focus ring
 // is drawn around the window rather than behind a rounded corner.
 prefer-no-csd
@@ -231,6 +237,18 @@ binds {
 
     XF86MonBrightnessUp   allow-when-locked=true { spawn "brightnessctl" "--class=backlight" "set" "+10%"; }
     XF86MonBrightnessDown allow-when-locked=true { spawn "brightnessctl" "--class=backlight" "set" "10%-"; }
+
+    // Copper Desktop controls.  Each bind calls the suite with an argv-safe
+    // action name; rename or remove any line here to get the key back.
+    Mod+Shift+D { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action panel"; }
+    Mod+Shift+T { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action theme-next"; }
+    Mod+Shift+W { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action wallpaper-next"; }
+    Mod+Shift+N { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action notification-center"; }
+    Mod+Alt+L   { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action lock"; }
+    Mod+Alt+I   { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action idle-toggle"; }
+    Mod+Alt+C   { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action calc"; }
+    Mod+Alt+K   { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action hotkeys"; }
+    Mod+Alt+A   { spawn-sh "exec \"$HOME/.config/copper-desktop/bin/copper-hub\" action calendar"; }
 
     Mod+Shift+P { power-off-monitors; }
 }

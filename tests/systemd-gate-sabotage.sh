@@ -415,6 +415,31 @@ run_case "package copy keeps failing on a directory over a cached non-directory"
     '  cp -a -n "$stage"/. "$tgt"/' \
     "FAIL.*a file squatting on a package directory is replaced"
 
+# A cached stage's files must be refreshed when that stage reruns; without
+# dropping the matching old copies, copy_stage_in keeps the stale package files.
+run_case "a refreshed package stage keeps stale cached package files" \
+    "$B" \
+    'drop_replaced_stage_files() {  # drop_replaced_stage_files <old-stage> <target> [protected-root]
+  local src=$1 dst=$2 protected=${3:-} rel s d part dir check' \
+    'drop_replaced_stage_files() {  # drop_replaced_stage_files <old-stage> <target> [protected-root]
+  return 0
+  local src=$1 dst=$2 protected=${3:-} rel s d part dir check' \
+    "FAIL.*a refreshed package stage drops files the cached stage had copied"
+
+# Stale .debs from a restored cache must not be unpacked beside a new package
+# split; removing the archive-directory cleanup brings the payload collision back.
+run_case "the GUI stage keeps stale cached .debs" \
+    "$B" \
+    '  rm -rf "$DG"; mkdir -p "$DG/partial"' \
+    '  mkdir -p "$DG/partial"' \
+    "build_gui clears its cached apt archive directory before downloading"
+
+run_case "the Niri stage keeps stale cached .debs" \
+    "$B" \
+    '  rm -rf "$DH"; mkdir -p "$DH/partial"' \
+    '  mkdir -p "$DH/partial"' \
+    "build_niri clears its cached apt archive directory before downloading"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "sabotage suite: the gate catches every planted defect"

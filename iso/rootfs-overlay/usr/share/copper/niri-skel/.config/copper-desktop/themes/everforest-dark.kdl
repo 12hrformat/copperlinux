@@ -1,0 +1,42 @@
+// Copper Desktop theme: Everforest Dark
+// @id everforest-dark
+// @name Everforest Dark
+// @description Restful forest greens with soft moss highlights.
+// @variant dark
+// @order 70
+// @accent #a7c080
+// @background #2d353b
+// @foreground #d3c6aa
+// @surface #343f44
+// @muted #859289
+// @success #a7c080
+// @warning #dbbc7f
+// @danger #e67e80
+
+layout {
+    background-color "#2d353b"
+    gaps 14
+
+    focus-ring {
+        width 3
+        active-color "#a7c080"
+        inactive-color "#475258"
+        urgent-color "#e67e80"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#83c092"
+        inactive-color "#343f44"
+        urgent-color "#e67e80"
+    }
+
+    shadow {
+        on
+        softness 24
+        spread 2
+        offset x=0 y=4
+        color "#00000061"
+    }
+}

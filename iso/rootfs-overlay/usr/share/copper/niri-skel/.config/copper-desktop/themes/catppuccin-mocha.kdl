@@ -1,0 +1,42 @@
+// Copper Desktop theme: Catppuccin Mocha
+// @id catppuccin-mocha
+// @name Catppuccin Mocha
+// @description Soft pastel contrast on a warm midnight base.
+// @variant dark
+// @order 20
+// @accent #89b4fa
+// @background #1e1e2e
+// @foreground #cdd6f4
+// @surface #313244
+// @muted #7f849c
+// @success #a6e3a1
+// @warning #f9e2af
+// @danger #f38ba8
+
+layout {
+    background-color "#1e1e2e"
+    gaps 14
+
+    focus-ring {
+        width 3
+        active-color "#89b4fa"
+        inactive-color "#45475a"
+        urgent-color "#f38ba8"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#74c7ec"
+        inactive-color "#313244"
+        urgent-color "#f38ba8"
+    }
+
+    shadow {
+        on
+        softness 26
+        spread 2
+        offset x=0 y=5
+        color "#00000066"
+    }
+}

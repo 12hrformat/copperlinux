@@ -19,6 +19,13 @@ PUBLISH="$WF/publish-latest-iso.yml"
 pass=0; fail=0
 ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL  $1${2:+ -- $2}"; fail=$((fail + 1)); }
+job_block() { # job_block <workflow> <job-id>
+    awk -v job="$2" '
+        $0 ~ "^  " job ":$" { f=1; next }
+        f && /^  [A-Za-z0-9_-]+:/ { exit }
+        f
+    ' "$1"
+}
 
 for f in "$BUILD" "$DOCKER" "$PUBLISH"; do
     [ -f "$f" ] || { echo "FAIL missing $f" >&2; exit 1; }
@@ -35,9 +42,20 @@ declare -A pin=(
     [docker/login-action]=c94ce9fb468520275223c153574b00df6fe4bcc9
 )
 uses_count=0
+local_uses=0
 pin_bad=0
 for f in "$BUILD" "$DOCKER" "$PUBLISH"; do
     while IFS= read -r line; do
+        if [[ "$line" =~ uses:[[:space:]]+(\./\.github/workflows/[A-Za-z0-9._/-]+\.ya?ml)[[:space:]]*$ ]]; then
+            local_uses=$((local_uses + 1))
+            local_path=${BASH_REMATCH[1]#./}
+            if [ ! -f "$REPO/$local_path" ]; then
+                bad "local reusable workflow calls resolve to a workflow in this repository" \
+                    "$(basename "$f"): ${BASH_REMATCH[1]}"
+                pin_bad=1
+            fi
+            continue
+        fi
         uses_count=$((uses_count + 1))
         if [[ ! "$line" =~ uses:[[:space:]]+([^@[:space:]]+)@([0-9a-f]{40})[[:space:]]+#[[:space:]]+v[0-9] ]]; then
             bad "every action is pinned to a 40-char SHA with a version comment" \
@@ -58,7 +76,8 @@ for f in "$BUILD" "$DOCKER" "$PUBLISH"; do
     done < <(grep -E '^[[:space:]]*(- )?uses:' "$f")
 done
 [ "$uses_count" -ge 11 ] || { bad "all workflow actions were scanned" "only $uses_count uses lines"; pin_bad=1; }
-[ "$pin_bad" -eq 0 ] && ok "all $uses_count action uses are SHA-pinned to reviewed commits"
+[ "$local_uses" -ge 1 ] || { bad "publish workflow calls its reusable build workflow" "no local workflow_call job found"; pin_bad=1; }
+[ "$pin_bad" -eq 0 ] && ok "all $uses_count action uses are SHA-pinned and $local_uses local reusable workflow calls resolve"
 
 # ---- checkout credentials -------------------------------------------------
 for f in "$BUILD" "$DOCKER"; do
@@ -92,25 +111,38 @@ if grep -A2 '^permissions:' "$DOCKER" | grep -q 'contents: read' \
 else
     bad "copper-to-docker grants only contents: read" "permissions too broad"
 fi
-if grep -qE '^permissions: \{\}$' "$PUBLISH" \
-   && grep -qF 'actions: read' "$PUBLISH" \
-   && grep -qF 'contents: write' "$PUBLISH" \
+publish_top_perm=$(awk '/^permissions:/{f=1;next} f&&/^[^ ]/{exit} f' "$PUBLISH")
+publish_build_job=$(job_block "$PUBLISH" build)
+publish_job=$(job_block "$PUBLISH" publish)
+if printf '%s\n' "$publish_top_perm" | grep -qE '^  contents: read$' \
+   && ! printf '%s\n' "$publish_top_perm" | grep -qE 'write|read-all' \
+   && printf '%s\n' "$publish_build_job" | grep -qE '^    permissions:' \
+   && printf '%s\n' "$publish_build_job" | grep -qE '^      contents: read$' \
+   && ! printf '%s\n' "$publish_build_job" | grep -qE '^      [a-z-]+: write$' \
+   && printf '%s\n' "$publish_job" | grep -qE '^    permissions:' \
+   && printf '%s\n' "$publish_job" | grep -qE '^      contents: write$' \
+   && [ "$(grep -cE '^[[:space:]]+[a-z-]+:[[:space:]]+write$' "$PUBLISH")" -eq 1 ] \
    && ! grep -qE 'write-all|read-all' "$PUBLISH"; then
-    ok "publish-latest-iso scopes actions:read/contents:write to its only job"
+    ok "publish-latest-iso gives contents:write only to its publish job"
 else
-    bad "publish-latest-iso scopes actions:read/contents:write to its only job" \
-        "top-level permissions must be empty and job tokens explicit"
+    bad "publish-latest-iso gives contents:write only to its publish job" \
+        "top-level and build permissions must stay read-only; publish only gets contents:write"
 fi
 if grep -qE '^[[:space:]]*(pull_request_target|workflow_run):' "$WF"/*.yml; then
     bad "no workflow uses pull_request_target or workflow_run" "found privileged trigger"
 else
     ok "no workflow uses pull_request_target or workflow_run"
 fi
-if [ "$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$DOCKER" | grep -cE '^  (push|pull_request|pull_request_target):')" -eq 0 ] \
-   && [ "$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$PUBLISH" | grep -cE '^  (push|pull_request|pull_request_target):')" -eq 0 ]; then
-    ok "publish workflows are workflow_dispatch-only"
+docker_on=$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$DOCKER")
+publish_on=$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$PUBLISH")
+if ! printf '%s\n' "$docker_on" | grep -qE '^  (push|pull_request|pull_request_target|workflow_run):' \
+   && ! printf '%s\n' "$publish_on" | grep -qE '^  (pull_request|pull_request_target|workflow_run|schedule|release|workflow_call):' \
+   && { ! printf '%s\n' "$publish_on" | grep -qE '^  push:' \
+        || printf '%s\n' "$publish_on" | grep -qE '^    branches: \[main\]$'; }; then
+    ok "publish workflows trigger only from workflow_dispatch or pushes to main"
 else
-    bad "publish workflows are workflow_dispatch-only" "found an automatic trigger"
+    bad "publish workflows trigger only from workflow_dispatch or pushes to main" \
+        "found an automatic trigger other than a main-only push"
 fi
 
 # ---- cache scoping and save conditions -----------------------------------
@@ -157,12 +189,14 @@ if grep -A8 'uses: actions/upload-artifact@' "$BUILD" | grep -qF 'if-no-files-fo
 else
     bad "build-iso upload-artifact fails when copper.iso is missing" "missing if-no-files-found: error"
 fi
-if grep -A8 'uses: actions/download-artifact@' "$PUBLISH" | grep -qF 'run-id: ${{ steps.source.outputs.run_id }}' \
-   && grep -A8 'uses: actions/download-artifact@' "$PUBLISH" | grep -qF 'github-token: ${{ github.token }}'; then
-    ok "publish-latest-iso downloads only the artifact from the selected main run"
+if printf '%s\n' "$publish_build_job" | grep -qF 'uses: ./.github/workflows/build-iso.yml' \
+   && printf '%s\n' "$publish_job" | grep -qE '^    needs: build$' \
+   && printf '%s\n' "$publish_job" | grep -A8 'uses: actions/download-artifact@' \
+        | grep -qE '^[[:space:]]+name: copper-iso$'; then
+    ok "publish-latest-iso publishes the artifact from its own tested build"
 else
-    bad "publish-latest-iso downloads only the artifact from the selected main run" \
-        "missing run-id or token wiring"
+    bad "publish-latest-iso publishes the artifact from its own tested build" \
+        "expected reusable build-iso call, needs: build, and copper-iso artifact download"
 fi
 
 # ---- bounded jobs, runner pin, build dependencies ------------------------
@@ -172,21 +206,22 @@ job_timeout_check() {
         /^jobs:/ { injobs=1; next }
         injobs && /^[^ ]/ { injobs=0 }
         injobs && /^  [A-Za-z0-9_-]+:/ {
-            if (job != "" && !has_timeout) { print "MISSING:" job; bad=1 }
-            job=$1; sub(/:$/, "", job); has_timeout=0; next
+            if (job != "" && !has_timeout && !reusable) { print "MISSING:" job; bad=1 }
+            job=$1; sub(/:$/, "", job); has_timeout=0; reusable=0; next
         }
+        injobs && job != "" && /^    uses:/ { reusable=1 }
         injobs && job != "" && /^    timeout-minutes:/ { has_timeout=1 }
         END {
-            if (job != "" && !has_timeout) { print "MISSING:" job; bad=1 }
+            if (job != "" && !has_timeout && !reusable) { print "MISSING:" job; bad=1 }
             exit bad
         }
     ' "$f"
 }
 for f in "$BUILD" "$DOCKER" "$PUBLISH"; do
     if msg=$(job_timeout_check "$f"); then
-        ok "$(basename "$f") sets timeout-minutes on every job"
+        ok "$(basename "$f") sets timeout-minutes on every non-reusable job"
     else
-        bad "$(basename "$f") sets timeout-minutes on every job" "$msg"
+        bad "$(basename "$f") sets timeout-minutes on every non-reusable job" "$msg"
     fi
 done
 for f in "$BUILD" "$DOCKER" "$PUBLISH"; do
@@ -213,15 +248,39 @@ if grep -qF 'tests/workflow-gate.sh' "$BUILD" \
    && grep -qF 'tests/fetch-gate.sh' "$BUILD" \
    && grep -qF 'tests/hotspot-gate.sh' "$BUILD" \
    && grep -qF 'tests/veil-gate.sh' "$BUILD" \
-   && grep -qF 'tests/veil-ui-gate.sh' "$BUILD"; then
+   && grep -qF 'tests/veil-ui-gate.sh' "$BUILD" \
+   && grep -qF 'tests/niri-desktop-gate.sh' "$BUILD"; then
     ok "build-iso checks every new security gate is present and executable"
 else
     bad "build-iso checks every new security gate is present and executable" "missing test entry"
+fi
+if grep -qF 'run: sh tests/niri-desktop-gate.sh' "$BUILD" \
+   && grep -qF 'PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py' "$BUILD"; then
+    ok "build-iso runs the Copper Desktop Niri gate and unit suite"
+else
+    bad "build-iso runs the Copper Desktop Niri gate and unit suite" "missing gate or unit-test step"
 fi
 if [ "$(grep -cF "'iso/veil/**'" "$BUILD")" -eq 2 ]; then
     ok "build-iso cache keys hash the Copper Veil sources"
 else
     bad "build-iso cache keys hash the Copper Veil sources" "missing 'iso/veil/**' in a cache key"
+fi
+if awk '/name: Make the build tree readable by the cache/,/name: save the cache tree build/' "$BUILD" \
+   | grep -qF 'find iso/work -xdev \( ! -type f ! -type l ! -type d \) -delete'; then
+    ok "build-iso drops device nodes before saving its cache"
+else
+    bad "build-iso drops device nodes before saving its cache" \
+        "cache save would include /dev/null and fail unprivileged restore"
+fi
+release_block=$(awk '/name: Prepare release files/,/name: Upload copper.iso/' "$BUILD")
+if printf '%s\n' "$release_block" | grep -qF 'sudo mkdir -p release' \
+   && printf '%s\n' "$release_block" | grep -qF 'sudo chown "$(id -u):$(id -g)" release' \
+   && printf '%s\n' "$release_block" \
+      | awk '/sudo chown .* release/{c=NR} /sha256sum copper\.iso > release\//{s=NR} END{exit !(c && s && c < s)}'; then
+    ok "build-iso prepares the release directory writable by the unprivileged runner"
+else
+    bad "build-iso prepares the release directory writable by the unprivileged runner" \
+        "iso/out is root-owned after sudo build.sh; release must be chowned before writing"
 fi
 
 echo

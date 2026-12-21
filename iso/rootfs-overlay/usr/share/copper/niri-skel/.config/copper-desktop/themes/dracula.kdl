@@ -1,0 +1,42 @@
+// Copper Desktop theme: Dracula
+// @id dracula
+// @name Dracula
+// @description High-contrast charcoal with vivid violet and pink.
+// @variant dark
+// @order 80
+// @accent #bd93f9
+// @background #282a36
+// @foreground #f8f8f2
+// @surface #44475a
+// @muted #9096b1
+// @success #50fa7b
+// @warning #f1fa8c
+// @danger #ff5555
+
+layout {
+    background-color "#282a36"
+    gaps 12
+
+    focus-ring {
+        width 3
+        active-color "#bd93f9"
+        inactive-color "#44475a"
+        urgent-color "#ff5555"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#ff79c6"
+        inactive-color "#343746"
+        urgent-color "#ff5555"
+    }
+
+    shadow {
+        on
+        softness 26
+        spread 2
+        offset x=0 y=5
+        color "#00000080"
+    }
+}

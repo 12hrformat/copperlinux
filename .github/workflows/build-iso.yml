@@ -49,7 +49,8 @@ jobs:
                    tests/starthyprland-gate.sh tests/config-gate.sh \
                    tests/live-init-gate.sh tests/unit-hardening-gate.sh \
                    tests/workflow-gate.sh \
-                    tests/bootloader-gate.sh; do
+                    tests/bootloader-gate.sh \
+                    tests/niri-desktop-gate.sh; do
             if [ ! -e "$s" ]; then
               echo "::error::missing:$s -- the workflow runs it but it is not in the tree"
               bad=1
@@ -89,6 +90,12 @@ jobs:
 
       - name: Hyprland personalization checks
         run: sh tests/hyprland-personalization-gate.sh
+
+      - name: Copper Desktop Niri suite gate
+        run: sh tests/niri-desktop-gate.sh
+
+      - name: Copper Desktop Niri suite unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py
 
   build:
     runs-on: ubuntu-24.04
@@ -152,6 +159,11 @@ jobs:
         if: success()
         run: |
           if [ -e iso/work ]; then
+            # Cache extraction runs as the unprivileged runner and cannot
+            # recreate device nodes, so a cached /dev/null made every restore
+            # fail with "Cannot mknod". Drop special files before saving;
+            # build_rootfs recreates the nodes needed by later stages.
+            sudo find iso/work -xdev \( ! -type f ! -type l ! -type d \) -delete
             sudo chown -R "$(id -u):$(id -g)" iso/work
           fi
 
@@ -173,7 +185,10 @@ jobs:
         run: |
           set -euo pipefail
           cd iso/out
-          mkdir -p release
+          # The build steps run as root, so iso/out is root-owned; the runner
+          # needs its own writable release directory for sha256sum/split.
+          sudo mkdir -p release
+          sudo chown "$(id -u):$(id -g)" release
           sha256sum copper.iso > release/copper.iso.sha256
           if (( $(stat -c %s copper.iso) < 2147483648 )); then
             ln copper.iso release/copper.iso

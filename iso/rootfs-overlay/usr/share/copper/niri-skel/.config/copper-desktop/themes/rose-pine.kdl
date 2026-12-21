@@ -1,0 +1,42 @@
+// Copper Desktop theme: Rose Pine
+// @id rose-pine
+// @name Rose Pine
+// @description Muted rose and iris on a dusky violet canvas.
+// @variant dark
+// @order 50
+// @accent #c4a7e7
+// @background #191724
+// @foreground #e0def4
+// @surface #26233a
+// @muted #908caa
+// @success #9ccfd8
+// @warning #f6c177
+// @danger #eb6f92
+
+layout {
+    background-color "#191724"
+    gaps 14
+
+    focus-ring {
+        width 3
+        active-color "#c4a7e7"
+        inactive-color "#403d52"
+        urgent-color "#eb6f92"
+    }
+
+    border {
+        on
+        width 2
+        active-color "#ebbcba"
+        inactive-color "#26233a"
+        urgent-color "#eb6f92"
+    }
+
+    shadow {
+        on
+        softness 28
+        spread 3
+        offset x=0 y=5
+        color "#00000073"
+    }
+}

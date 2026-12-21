@@ -224,6 +224,7 @@ eval "$(extract init_flavour)"
 eval "$(extract power_links)"
 eval "$(extract stamped_skip)"
 eval "$(extract stamp_set)"
+eval "$(extract drop_replaced_stage_files)"
 copper_identity() { :; }      # re-asserting /etc/os-release is not under test
 eval "$(extract build_systemd)"
 
@@ -241,6 +242,7 @@ RUN="$TMP/run-stage.sh"
     extract power_links
     extract stamped_skip
     extract stamp_set
+    extract drop_replaced_stage_files
     extract build_systemd
     echo 'copper_identity() { :; }'
     echo 'build_systemd'
@@ -1083,6 +1085,26 @@ else
         "the guard no longer asks whether the tree still has the _seatd group"
 fi
 
+# ---------------- 8b. stages clear stale cached .debs before resolving ------
+# A restored iso/work cache keeps .debs from an earlier package split next to
+# the packages a new run resolves; unpacking both made linux-firmware's payloads
+# collide in build_gui. Clearing must happen before apt-get resolves this run.
+for spec in build_gui:DG build_niri:DH; do
+    fn=${spec%%:*}; var=${spec#*:}
+    fn_lines=$(extract "$fn")
+    clean_line=$(printf '%s\n' "$fn_lines" \
+        | grep -nF "rm -rf \"\$$var\"; mkdir -p \"\$$var/partial\"" \
+        | head -n1 | cut -d: -f1)
+    dl_line=$(printf '%s\n' "$fn_lines" \
+        | grep -nF -- '--download-only' | head -n1 | cut -d: -f1)
+    if [ -n "$clean_line" ] && [ -n "$dl_line" ] && [ "$clean_line" -lt "$dl_line" ]; then
+        ok "$fn clears its cached apt archive directory before downloading"
+    else
+        bad "$fn clears its cached apt archive directory before downloading" \
+            "clean line '$clean_line', download line '$dl_line'"
+    fi
+done
+
 # ---------------- 9. copy_stage_in merges package dirs over cached non-dirs --
 # A cached tree can hold an old symlink or file where the newer package has a
 # directory (linux-firmware's nvidia/ad10x). Plain cp -a -n failed the GUI stage
@@ -1166,6 +1188,69 @@ if [ -d "$CT/tgt/lib/firmware/existing" ] \
 else
     bad "a real destination directory is kept and merged into" \
         "$(ls -lA "$CT/tgt/lib/firmware/existing" 2>&1 | tr '\n' '|')"
+fi
+
+# A rerun of a package stage over a cached tree must refresh files that the
+# previous copy of that stage put there, while base/overlay files still win and
+# destination parent symlinks are never followed.
+eval "$(extract drop_replaced_stage_files)"
+CT2="$TMP/copy-refresh"; rm -rf "$CT2"
+mkdir -p "$CT2/old/usr/bin" "$CT2/old/usr/lib" "$CT2/old/etc" \
+         "$CT2/old/usr/share" \
+         "$CT2/new/usr/bin" "$CT2/new/usr/lib" "$CT2/new/etc" \
+         "$CT2/tgt/usr/bin" "$CT2/tgt/usr/lib" "$CT2/tgt/etc" \
+         "$CT2/protected/etc" "$CT2/outside"
+printf 'old package binary\n' > "$CT2/old/usr/bin/tool"
+printf 'old package library\n' > "$CT2/old/usr/lib/libx.so.1"
+ln -s libx.so.1 "$CT2/old/usr/lib/libx.so"
+printf 'copper overlay\n' > "$CT2/old/etc/overlay.conf"
+printf 'old package value\n' > "$CT2/old/usr/bin/base-shadowed"
+printf 'sentinel\n' > "$CT2/old/usr/share/victim"
+printf 'new package binary\n' > "$CT2/new/usr/bin/tool"
+printf 'new package library\n' > "$CT2/new/usr/lib/libx.so.1"
+ln -s libx.so.1 "$CT2/new/usr/lib/libx.so"
+printf 'package would overwrite overlay\n' > "$CT2/new/etc/overlay.conf"
+printf 'new package value\n' > "$CT2/new/usr/bin/base-shadowed"
+printf 'old package binary\n' > "$CT2/tgt/usr/bin/tool"
+printf 'old package library\n' > "$CT2/tgt/usr/lib/libx.so.1"
+ln -s libx.so.1 "$CT2/tgt/usr/lib/libx.so"
+printf 'copper overlay\n' > "$CT2/tgt/etc/overlay.conf"
+printf 'protected overlay\n' > "$CT2/protected/etc/overlay.conf"
+printf 'base file wins\n' > "$CT2/tgt/usr/bin/base-shadowed"
+printf 'sentinel\n' > "$CT2/outside/victim"
+ln -s "$CT2/outside" "$CT2/tgt/usr/share"
+
+drop_replaced_stage_files "$CT2/old" "$CT2/tgt" "$CT2/protected"
+if [ ! -e "$CT2/tgt/usr/bin/tool" ] && [ ! -L "$CT2/tgt/usr/bin/tool" ] \
+   && [ ! -e "$CT2/tgt/usr/lib/libx.so" ] && [ ! -L "$CT2/tgt/usr/lib/libx.so" ]; then
+    ok "a refreshed package stage drops files the cached stage had copied"
+else
+    bad "a refreshed package stage drops files the cached stage had copied" \
+        "$(ls -l "$CT2/tgt/usr/bin/tool" "$CT2/tgt/usr/lib/libx.so" 2>&1 | tr '\n' '|')"
+fi
+if grep -q 'copper overlay' "$CT2/tgt/etc/overlay.conf" 2>/dev/null \
+   && grep -q 'base file wins' "$CT2/tgt/usr/bin/base-shadowed" 2>/dev/null; then
+    ok "a refreshed package stage keeps protected overlay and base files"
+else
+    bad "a refreshed package stage keeps protected overlay and base files" \
+        "$(cat "$CT2/tgt/etc/overlay.conf" "$CT2/tgt/usr/bin/base-shadowed" 2>&1 | tr '\n' '|')"
+fi
+if grep -q 'sentinel' "$CT2/outside/victim" 2>/dev/null; then
+    ok "a refreshed package stage does not follow a destination parent symlink"
+else
+    bad "a refreshed package stage does not follow a destination parent symlink" \
+        "$(ls -l "$CT2/outside/victim" 2>&1)"
+fi
+copy_stage_in "$CT2/new" "$CT2/tgt"
+if grep -q 'new package binary' "$CT2/tgt/usr/bin/tool" 2>/dev/null \
+   && grep -q 'new package library' "$CT2/tgt/usr/lib/libx.so.1" 2>/dev/null \
+   && [ "$(readlink "$CT2/tgt/usr/lib/libx.so" 2>/dev/null)" = "libx.so.1" ] \
+   && grep -q 'copper overlay' "$CT2/tgt/etc/overlay.conf" 2>/dev/null \
+   && grep -q 'base file wins' "$CT2/tgt/usr/bin/base-shadowed" 2>/dev/null; then
+    ok "a refreshed package stage installs the new package files"
+else
+    bad "a refreshed package stage installs the new package files" \
+        "$(cat "$CT2/tgt/usr/bin/tool" "$CT2/tgt/etc/overlay.conf" "$CT2/tgt/usr/bin/base-shadowed" 2>&1 | tr '\n' '|')"
 fi
 
 echo
