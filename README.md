@@ -1,10 +1,3 @@
-![Repository Size](https://img.shields.io/github/repo-size/12hrformat/copperlinux?style=flat-square&logo=github&color=C59BFF)
-![Files](https://img.shields.io/github/directory-file-count/12hrformat/copperlinux?type=file&style=flat-square&color=A66CCD)
-![Code Size](https://img.shields.io/github/languages/code-size/12hrformat/copperlinux?style=flat-square&color=C59BFF)
-![Stars](https://img.shields.io/github/stars/12hrformat/copperlinux?style=flat-square&color=A66CCD)
-![Forks](https://img.shields.io/github/forks/12hrformat/copperlinux?style=flat-square&color=C59BFF)
-![Latest Release](https://img.shields.io/github/v/release/12hrformat/copperlinux?style=flat-square&color=A66CCD)
-![Last Commit](https://img.shields.io/github/last-commit/12hrformat/copperlinux?style=flat-square&color=C59BFF)<div align="center">
 
 # Copper Linux
 
@@ -14,7 +7,10 @@
 
 ### The next big Linux distro - Copper 
 
-
+![Repository Size](https://img.shields.io/github/repo-size/12hrformat/copperlinux?style=flat-square&logo=github&color=C59BFF)
+![Files](https://img.shields.io/github/directory-file-count/12hrformat/copperlinux?type=file&style=flat-square&color=A66CCD)
+![Code Size](https://img.shields.io/github/languages/code-size/12hrformat/copperlinux?style=flat-square&color=C59BFF)
+![Latest Release](https://img.shields.io/github/v/release/12hrformat/copperlinux?style=flat-square&color=A66CCD)
 
 An independent Linux distribution built from source. Copper comes with systemd as PID 1, Bash and Zsh, and its own package manager, Ingot. Choose a desktop, install what you need, and help shape what comes next.
 
