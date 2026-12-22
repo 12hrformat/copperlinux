@@ -63,3 +63,20 @@ window-rule {
     match is-active=false
     opacity 0.94
 }
+
+// ---------------------------------------------------------------------------
+// Quick-settings flyout
+// ---------------------------------------------------------------------------
+// The Waybar network chip opens a GTK quick-settings panel anchored just
+// below the right end of the bar. It opens floating at the CSS size so the
+// 3x2 tile grid never stretches, and stays fully opaque while unfocused so
+// the panel remains readable unlike ordinary inactive windows.
+
+window-rule {
+    match app-id=r#"^copper-quick-settings$"#
+    open-floating true
+    default-column-width { fixed 392; }
+    default-window-height { fixed 548; }
+    default-floating-position x=-12 y=8 relative-to="top-right"
+    opacity 1.0
+}

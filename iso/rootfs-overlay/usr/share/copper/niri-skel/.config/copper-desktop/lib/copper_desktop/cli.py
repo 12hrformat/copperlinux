@@ -1911,6 +1911,26 @@ def _cmd_panel(args: argparse.Namespace, settings: Settings, color: bool, as_jso
 
 
 # ---------------------------------------------------------------------------
+# quick-settings
+# ---------------------------------------------------------------------------
+
+
+def _cmd_quick_settings(args: argparse.Namespace, settings: Settings, color: bool, as_json: bool) -> int:
+    from .quick_settings import collect_snapshot, format_snapshot
+
+    if args.snapshot or as_json or args.scan:
+        snapshot = collect_snapshot(settings, scan=bool(args.scan))
+        if as_json:
+            _json_dump(snapshot.as_dict())
+        else:
+            sys.stdout.write(format_snapshot(snapshot) + "\n")
+        return 0
+    from .quick_settings_gtk import launch
+
+    return launch([])
+
+
+# ---------------------------------------------------------------------------
 # action
 # ---------------------------------------------------------------------------
 
@@ -2297,7 +2317,9 @@ def _build_parser() -> argparse.ArgumentParser:
     t.set_defaults(func=_cmd_session_actions)
     t = ses.add_parser("action", help="run a validated Niri msg action")
     t.add_argument("name")
-    t.add_argument("arguments", nargs="*")
+    # REMAINDER so validated flags such as `close-window --id 42` reach
+    # session.niri_action() instead of being rejected by argparse.
+    t.add_argument("arguments", nargs=argparse.REMAINDER)
     t.set_defaults(func=_cmd_session_action)
     t = ses.add_parser("display", help="show monitor/output information")
     t.set_defaults(func=_cmd_session_display)
@@ -2406,6 +2428,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--width", type=int, default=100)
     p.add_argument("--no-detail", action="store_true")
     p.set_defaults(func=_cmd_panel)
+
+    # quick-settings -------------------------------------------------------
+    p = sub.add_parser("quick-settings", help="open the Copper quick-settings panel or print its snapshot")
+    p.add_argument("--snapshot", action="store_true", help="print state instead of opening the GTK panel")
+    p.add_argument(
+        "--scan",
+        action="store_true",
+        help="print a snapshot that includes a live Wi-Fi scan",
+    )
+    p.set_defaults(func=_cmd_quick_settings, snapshot=False, scan=False)
 
     # action ---------------------------------------------------------------
     p = sub.add_parser("action", help="run a named desktop action (used by Waybar and Niri)")

@@ -362,22 +362,36 @@ def network_summary(interface: str | None = None) -> dict[str, Any]:
     state = network_state(interface)
     if not state.available:
         return {"text": "net off", "tooltip": state.detail or "NetworkManager unavailable", "class": "unavailable"}
+    click_hint = "Click for quick settings · right-click toggles Wi-Fi"
     if not state.connected:
-        css = "disconnected"
-        text = "offline"
         if state.wifi_enabled is False:
-            css = "disabled"
-            text = "wifi off"
-        return {"text": text, "tooltip": format_network_state(state), "class": css}
+            return {
+                "text": "wifi off",
+                "tooltip": f"{format_network_state(state)}\n{click_hint}",
+                "class": "disabled",
+            }
+        wifi_present = any(device.kind == "wifi" for device in state.devices)
+        return {
+            "text": "wifi ›" if wifi_present else "offline",
+            "tooltip": f"{format_network_state(state)}\n{click_hint}",
+            "class": "disconnected",
+        }
+    tooltip = f"{format_network_state(state)}\n{click_hint}"
     if state.kind == "wifi":
         return {
-            "text": network_safe(state.connection or "wifi")[:24],
-            "tooltip": f"{format_network_state(state)}\nRight-click the network module for details",
+            "text": f"wifi {network_safe(state.connection or 'wifi')[:24]} ›",
+            "tooltip": tooltip,
             "class": "wifi",
         }
+    if state.kind == "ethernet":
+        return {
+            "text": "eth ›",
+            "tooltip": tooltip,
+            "class": "ethernet",
+        }
     return {
-        "text": network_safe(state.kind or "wired"),
-        "tooltip": format_network_state(state),
+        "text": f"{network_safe(state.kind or 'wired')[:16]} ›",
+        "tooltip": tooltip,
         "class": "ethernet",
     }
 

@@ -45,6 +45,12 @@ def _action_panel(settings: Settings) -> dict[str, Any]:
     return open_panel()
 
 
+def _action_quick_settings(settings: Settings) -> dict[str, Any]:
+    from .session import toggle_quick_settings
+
+    return toggle_quick_settings()
+
+
 def _action_theme_next(settings: Settings) -> dict[str, Any]:
     from .themes import cycle_theme
 
@@ -241,6 +247,7 @@ def _action_notifications_reload(settings: Settings) -> dict[str, Any]:
 
 ACTION_LIST: tuple[ActionSpec, ...] = (
     ActionSpec("panel", "Open the Copper control centre", "desktop", _action_panel),
+    ActionSpec("quick-settings", "Toggle the Copper quick-settings panel", "desktop", _action_quick_settings),
     ActionSpec("theme-next", "Apply the next theme", "appearance", _action_theme_next),
     ActionSpec("theme-prev", "Apply the previous theme", "appearance", _action_theme_prev),
     ActionSpec("wallpaper-next", "Switch to the next wallpaper", "appearance", _action_wallpaper_next),
