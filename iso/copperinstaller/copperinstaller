@@ -1206,9 +1206,87 @@ ensure_iwd() {
     return 0
 }
 
+# Classify candidate WLANs before handing one to iwctl or NetworkManager.
+# Simulated mac80211_hwsim/virt_wifi devices (and stacked upper netdevs such
+# as virt_wifi, whose device link can inherit a real lower device) must never
+# win selection over a physically backed adapter.  Missing sysfs is treated
+# as unknown and used only as a fallback for restricted mounts and test stubs.
+# COPPER_SYSFS_NET lets the regression gates point this at a fixture tree.
+SYSFS_NET=${COPPER_SYSFS_NET:-/sys/class/net}
+
+wifi_device_kind() { # wifi_device_kind <interface>
+    wdk_dev=$1
+    case "$wdk_dev" in
+        ''|.|..|.*|*[!A-Za-z0-9_.:-]*) return 1 ;;
+    esac
+    wdk_sys="$SYSFS_NET/$wdk_dev"
+    if [ ! -e "$wdk_sys" ] && [ ! -L "$wdk_sys" ]; then
+        printf 'unknown\n'
+        return 0
+    fi
+    if [ ! -e "$wdk_sys/device" ] && [ ! -L "$wdk_sys/device" ]; then
+        printf 'virtual\n'
+        return 0
+    fi
+    wdk_real=$(readlink -f "$wdk_sys/device" 2>/dev/null || true)
+    if [ -z "$wdk_real" ] || [ ! -e "$wdk_real" ]; then
+        printf 'virtual\n'
+        return 0
+    fi
+    case "$wdk_real" in
+        /sys/devices/virtual|/sys/devices/virtual/*|*/devices/virtual|*/devices/virtual/*)
+            printf 'virtual\n'
+            return 0 ;;
+    esac
+    for wdk_link in "$wdk_sys"/lower_*; do
+        if [ -e "$wdk_link" ] || [ -L "$wdk_link" ]; then
+            printf 'virtual\n'
+            return 0
+        fi
+    done
+    if [ -e "$wdk_sys/device/driver" ] || [ -L "$wdk_sys/device/driver" ]; then
+        wdk_drv=$(readlink -f "$wdk_sys/device/driver" 2>/dev/null || true)
+        wdk_drv=${wdk_drv##*/}
+        case "$wdk_drv" in
+            mac80211_hwsim|virt_wifi)
+                printf 'virtual\n'
+                return 0 ;;
+        esac
+    fi
+    printf 'physical\n'
+}
+
+wifi_select_device() { # stdin: candidate interfaces, one per line; stdout: chosen
+    wfs_fallback=
+    while IFS= read -r wfs_line; do
+        wfs_dev=$(printf '%s' "$wfs_line" | tr -d '[:space:]')
+        [ -n "$wfs_dev" ] || continue
+        wfs_kind=$(wifi_device_kind "$wfs_dev" 2>/dev/null) || continue
+        case "$wfs_kind" in
+            physical)
+                printf '%s\n' "$wfs_dev"
+                return 0 ;;
+            unknown)
+                [ -n "$wfs_fallback" ] || wfs_fallback=$wfs_dev ;;
+        esac
+    done
+    if [ -n "$wfs_fallback" ]; then
+        printf '%s\n' "$wfs_fallback"
+        return 0
+    fi
+    return 1
+}
+
 wifi_device() {
     "$IWCTL_BIN" device list 2>/dev/null \
-        | awk '$1 ~ /^(wlan|wlp|wi)/ { print $1; exit }'
+        | awk '$1 ~ /^(wlan|wlp|wi)/ { print $1 }' \
+        | wifi_select_device
+}
+
+nmcli_wifi_device() {
+    "$NMCLI_BIN" -t -f DEVICE,TYPE device status 2>/dev/null \
+        | awk -F: '$2 == "wifi" { print $1 }' \
+        | wifi_select_device
 }
 
 valid_hotspot_ssid() { # printable, 1..32 bytes, safe as an iwd profile filename
@@ -1637,8 +1715,7 @@ nmcli_hotspot() {
         echo "nmcli is not installed in this image." >&2
         return 1
     fi
-    nh_dev=$("$NMCLI_BIN" -t -f DEVICE,TYPE device status 2>/dev/null \
-        | awk -F: '$2 == "wifi" { print $1; exit }')
+    nh_dev=$(nmcli_wifi_device)
     [ -n "$nh_dev" ] || { echo "No Wi-Fi adapter was reported by NetworkManager." >&2; return 1; }
     printf 'Hotspot name (SSID): '
     IFS= read -r nh_ssid || return 1
@@ -1800,8 +1877,7 @@ apply_network_settings() {
             echo "copperinstaller: nmcli is unavailable to restart hotspot $an_hotspot" >&2
             an_all_ok=0
         else
-            an_dev=$("$NMCLI_BIN" -t -f DEVICE,TYPE device status 2>/dev/null \
-                | awk -F: '$2 == "wifi" { print $1; exit }')
+            an_dev=$(nmcli_wifi_device)
             if [ -z "$an_dev" ]; then
                 echo "copperinstaller: no Wi-Fi adapter for hotspot $an_hotspot." >&2
                 an_all_ok=0

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .core import CopperError, first_available, have, run, sanitize_multiline
@@ -16,6 +17,8 @@ from .core import CopperError, first_available, have, run, sanitize_multiline
 _SSID_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 _IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,32}$")
+_SYSFS_NET = Path("/sys/class/net")
+_VIRTUAL_WIFI_DRIVERS = frozenset({"mac80211_hwsim", "virt_wifi"})
 
 
 def _split_terse(line: str) -> list[str]:
@@ -124,7 +127,54 @@ def _radio_enabled() -> bool | None:
     return None
 
 
-def _devices() -> list[NetworkDevice]:
+def _interface_backing(name: str) -> str:
+    """Classify an interface as physical, virtual, or unknown (no sysfs entry).
+
+    Simulated WLANs must not be selected over real hardware.  mac80211_hwsim
+    exposes a virtual device path and driver; virt_wifi can inherit the lower
+    physical device link and driver, so stacked netdev adjacency (`lower_*`)
+    and the virtual driver name are checked separately.  A missing sysfs entry
+    is kept as an unknown fallback for restricted mounts and test stubs.
+    """
+
+    if (
+        not name
+        or name in (".", "..")
+        or name.startswith(".")
+        or not _IFACE_RE.match(name)
+    ):
+        return "virtual"
+    sysfs = _SYSFS_NET / name
+    if not sysfs.exists() and not sysfs.is_symlink():
+        return "unknown"
+    device_link = sysfs / "device"
+    if not device_link.exists():
+        return "virtual"
+    try:
+        real = device_link.resolve(strict=True)
+    except OSError:
+        return "virtual"
+    parts = real.parts
+    for index in range(len(parts) - 1):
+        if parts[index] == "devices" and parts[index + 1] == "virtual":
+            return "virtual"
+    try:
+        if any(sysfs.glob("lower_*")):
+            return "virtual"
+    except OSError:
+        return "virtual"
+    driver_link = device_link / "driver"
+    if driver_link.exists() or driver_link.is_symlink():
+        try:
+            driver_name = driver_link.resolve(strict=True).name
+        except OSError:
+            driver_name = ""
+        if driver_name in _VIRTUAL_WIFI_DRIVERS:
+            return "virtual"
+    return "physical"
+
+
+def _all_devices() -> list[NetworkDevice]:
     result = run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"], timeout=3.0)
     if not result.ok:
         return []
@@ -133,18 +183,62 @@ def _devices() -> list[NetworkDevice]:
         fields = _split_terse(line)
         if len(fields) < 4:
             continue
-        device, kind, state, connection = (part.strip() for part in fields[:4])
-        if not device:
+        raw_device, kind, state, connection = (part.strip() for part in fields[:4])
+        if (
+            not raw_device
+            or raw_device in (".", "..")
+            or raw_device.startswith(".")
+            or not _IFACE_RE.match(raw_device)
+        ):
             continue
         devices.append(
             NetworkDevice(
-                device=network_safe(device),
+                device=network_safe(raw_device),
                 kind=network_safe(kind),
                 state=network_safe(state),
                 connection=sanitize_multiline(connection, limit=80),
             )
         )
     return devices
+
+
+def _devices() -> list[NetworkDevice]:
+    """Return NetworkManager devices without simulated Wi-Fi interfaces."""
+
+    return [
+        device
+        for device in _all_devices()
+        if not (device.kind == "wifi" and _interface_backing(device.device) == "virtual")
+    ]
+
+
+def _resolve_wifi_interface(interface: str | None) -> str | None:
+    """Return the requested interface or the best physically backed Wi-Fi one."""
+
+    iface = _valid_interface(interface)
+    if iface is not None:
+        if _interface_backing(iface) == "virtual":
+            raise CopperError(
+                f"network interface {iface!r} is virtual or simulated",
+                code="virtual-interface",
+            )
+        return iface
+    wifi = [device for device in _all_devices() if device.kind == "wifi"]
+    fallback: str | None = None
+    for device in wifi:
+        backing = _interface_backing(device.device)
+        if backing == "physical":
+            return device.device
+        if backing == "unknown" and fallback is None:
+            fallback = device.device
+    if fallback is not None:
+        return fallback
+    if wifi:
+        raise CopperError(
+            "no physically backed Wi-Fi adapter is available",
+            code="no-wifi-adapter",
+        )
+    return None
 
 
 def network_safe(value: str) -> str:
@@ -197,6 +291,7 @@ def scan_wifi(*, rescan: bool = True, interface: str | None = None) -> list[Wifi
         raise CopperError("nmcli is not installed", code="missing-nmcli")
     if _radio_enabled() is False:
         raise CopperError("Wi-Fi radio is disabled", code="wifi-disabled")
+    iface = _resolve_wifi_interface(interface)
     argv = [
         "nmcli",
         "-t",
@@ -208,7 +303,6 @@ def scan_wifi(*, rescan: bool = True, interface: str | None = None) -> list[Wifi
         "--rescan",
         "yes" if rescan else "no",
     ]
-    iface = _valid_interface(interface)
     if iface:
         argv += ["ifname", iface]
     result = run(argv, timeout=20.0 if rescan else 8.0)
@@ -288,7 +382,7 @@ def connect_wifi(
         raise CopperError("nmcli is not installed", code="missing-nmcli")
     clean_ssid = _validate_ssid(ssid)
     secret = _validate_password(password)
-    iface = _valid_interface(interface)
+    iface = _resolve_wifi_interface(interface)
     argv = ["nmcli"]
     input_text: str | None = None
     if secret is not None:

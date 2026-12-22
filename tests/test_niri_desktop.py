@@ -1327,6 +1327,185 @@ class NetworkTests(IsolatedEnvTestCase):
                     self.assertEqual(caught.exception.code, code)
                     runner.assert_not_called()
 
+    def _sysfs_fixture(self) -> Path:
+        sysfs = self.tmp / "sysfs"
+        net = sysfs / "class" / "net"
+        net.mkdir(parents=True)
+        devices = sysfs / "devices"
+        drivers = sysfs / "drivers"
+        for path in (
+            net / "wlan0",
+            net / "wlan1",
+            net / "wvlan0",
+            net / "vwdrv0",
+            net / "plain0",
+            net / "dangling",
+            devices / "pci0000:00" / "0000:00:14.3" / "net" / "wlan0",
+            devices / "pci0000:00" / "0000:00:15.0" / "net" / "wvlan0",
+            devices / "pci0000:00" / "0000:00:16.0" / "net" / "vwdrv0",
+            devices / "virtual" / "net" / "wlan1",
+            drivers / "mt7921e",
+            drivers / "virt_wifi",
+        ):
+            path.mkdir(parents=True)
+        self.symlink_or_skip(
+            devices / "pci0000:00" / "0000:00:14.3" / "net" / "wlan0", net / "wlan0" / "device"
+        )
+        self.symlink_or_skip(drivers / "mt7921e", net / "wlan0" / "device" / "driver")
+        self.symlink_or_skip(devices / "virtual" / "net" / "wlan1", net / "wlan1" / "device")
+        self.symlink_or_skip(
+            devices / "pci0000:00" / "0000:00:15.0" / "net" / "wvlan0", net / "wvlan0" / "device"
+        )
+        self.symlink_or_skip(drivers / "mt7921e", net / "wvlan0" / "device" / "driver")
+        self.symlink_or_skip(net / "wlan0", net / "wvlan0" / "lower_wlan0")
+        self.symlink_or_skip(
+            devices / "pci0000:00" / "0000:00:16.0" / "net" / "vwdrv0", net / "vwdrv0" / "device"
+        )
+        self.symlink_or_skip(drivers / "virt_wifi", net / "vwdrv0" / "device" / "driver")
+        self.symlink_or_skip(sysfs / "devices" / "pci0000:00" / "0000:00:99.0" / "net" / "gone", net / "dangling" / "device")
+        return net
+
+    def test_interface_backing_classifies_physical_and_virtual(self) -> None:
+        net = self._sysfs_fixture()
+        expected = {
+            "wlan0": "physical",
+            "wlan1": "virtual",  # devices/virtual path (mac80211_hwsim)
+            "wvlan0": "virtual",  # virt_wifi inherits the physical lower device
+            "vwdrv0": "virtual",  # virt_wifi driver name
+            "plain0": "virtual",  # no device link
+            "dangling": "virtual",  # dangling device link
+            "wlan9": "unknown",  # absent sysfs entry is a fallback
+            "": "virtual",
+            ".": "virtual",
+            "..": "virtual",
+            ".hidden": "virtual",
+            "bad/name": "virtual",
+            "bad name": "virtual",
+        }
+        with mock.patch.object(network, "_SYSFS_NET", net):
+            for iface, want in expected.items():
+                with self.subTest(iface=iface):
+                    self.assertEqual(network._interface_backing(iface), want)
+
+    def test_devices_filters_virtual_wifi(self) -> None:
+        net = self._sysfs_fixture()
+        raw = [
+            network.NetworkDevice("wlan1", "wifi", "disconnected", ""),
+            network.NetworkDevice("wvlan0", "wifi", "disconnected", ""),
+            network.NetworkDevice("wlan9", "wifi", "disconnected", ""),
+            network.NetworkDevice("wlan0", "wifi", "connected", "Home"),
+            network.NetworkDevice("eth0", "ethernet", "connected", "Wired"),
+        ]
+        with mock.patch.object(network, "_SYSFS_NET", net), mock.patch.object(
+            network, "_all_devices", return_value=raw
+        ):
+            devices = network._devices()
+        self.assertEqual(
+            [device.device for device in devices], ["wlan9", "wlan0", "eth0"]
+        )
+
+    def test_scan_and_connect_pin_the_real_interface(self) -> None:
+        net = self._sysfs_fixture()
+        raw = [
+            network.NetworkDevice("wlan1", "wifi", "disconnected", ""),
+            network.NetworkDevice("wvlan0", "wifi", "disconnected", ""),
+            network.NetworkDevice("wlan0", "wifi", "disconnected", ""),
+        ]
+        scan_result = CommandResult(
+            ("nmcli",),
+            0,
+            stdout=":CopperNet:80:WPA2:130 Mbit/s:36\n",
+        )
+        connect_result = CommandResult(
+            ("nmcli",), 0, stdout="Device successfully activated\n"
+        )
+        with mock.patch.object(network, "_SYSFS_NET", net), mock.patch.object(
+            network, "have", return_value=True
+        ), mock.patch.object(network, "_radio_enabled", return_value=True), mock.patch.object(
+            network, "_all_devices", return_value=raw
+        ), mock.patch.object(network, "run", return_value=scan_result) as runner:
+            networks = network.scan_wifi()
+        self.assertEqual([item.ssid for item in networks], ["CopperNet"])
+        argv = runner.call_args.args[0]
+        self.assertEqual(argv[-2:], ["ifname", "wlan0"])
+        self.assertIn("--rescan", argv)
+
+        with mock.patch.object(network, "_SYSFS_NET", net), mock.patch.object(
+            network, "have", return_value=True
+        ), mock.patch.object(
+            network, "_all_devices", return_value=raw
+        ), mock.patch.object(network, "run", return_value=connect_result) as runner:
+            connected = network.connect_wifi("CopperNet", "s3cret-pass")
+        self.assertEqual(
+            runner.call_args.args[0],
+            [
+                "nmcli",
+                "--ask",
+                "device",
+                "wifi",
+                "connect",
+                "CopperNet",
+                "ifname",
+                "wlan0",
+            ],
+        )
+        self.assertNotIn("s3cret-pass", " ".join(runner.call_args.args[0]))
+        self.assertEqual(connected["interface"], "wlan0")
+
+    def test_scan_and_connect_fall_back_to_unknown_interface(self) -> None:
+        net = self._sysfs_fixture()
+        raw = [network.NetworkDevice("wlan9", "wifi", "disconnected", "")]
+        result = CommandResult(("nmcli",), 0, stdout="")
+        with mock.patch.object(network, "_SYSFS_NET", net), mock.patch.object(
+            network, "have", return_value=True
+        ), mock.patch.object(network, "_radio_enabled", return_value=True), mock.patch.object(
+            network, "_all_devices", return_value=raw
+        ), mock.patch.object(network, "run", return_value=result) as runner:
+            network.scan_wifi(rescan=False)
+        self.assertEqual(runner.call_args.args[0][-2:], ["ifname", "wlan9"])
+        with mock.patch.object(network, "_SYSFS_NET", net), mock.patch.object(
+            network, "have", return_value=True
+        ), mock.patch.object(
+            network, "_all_devices", return_value=raw
+        ), mock.patch.object(network, "run", return_value=result) as runner:
+            network.connect_wifi("OpenNet")
+        self.assertEqual(runner.call_args.args[0][-2:], ["ifname", "wlan9"])
+
+    def test_virtual_only_and_explicit_virtual_are_rejected(self) -> None:
+        net = self._sysfs_fixture()
+        virtual_only = [
+            network.NetworkDevice("wlan1", "wifi", "disconnected", ""),
+            network.NetworkDevice("wvlan0", "wifi", "disconnected", ""),
+            network.NetworkDevice("vwdrv0", "wifi", "disconnected", ""),
+        ]
+        with mock.patch.object(network, "_SYSFS_NET", net), mock.patch.object(
+            network, "have", return_value=True
+        ), mock.patch.object(network, "_radio_enabled", return_value=True), mock.patch.object(
+            network, "_all_devices", return_value=virtual_only
+        ), mock.patch.object(network, "run") as runner:
+            with self.assertRaises(CopperError) as caught:
+                network.scan_wifi()
+            self.assertEqual(caught.exception.code, "no-wifi-adapter")
+            with self.assertRaises(CopperError) as caught:
+                network.connect_wifi("CopperNet")
+            self.assertEqual(caught.exception.code, "no-wifi-adapter")
+            runner.assert_not_called()
+
+        with mock.patch.object(network, "_SYSFS_NET", net), mock.patch.object(
+            network, "have", return_value=True
+        ), mock.patch.object(network, "_radio_enabled", return_value=True), mock.patch.object(
+            network, "run"
+        ) as runner:
+            for call in (
+                lambda: network.scan_wifi(interface="wlan1"),
+                lambda: network.scan_wifi(interface="wvlan0"),
+                lambda: network.connect_wifi("CopperNet", interface="wlan1"),
+            ):
+                with self.assertRaises(CopperError) as caught:
+                    call()
+                self.assertEqual(caught.exception.code, "virtual-interface")
+            runner.assert_not_called()
+
     def test_network_safe_strips_escapes(self) -> None:
         cleaned = network.network_safe("\x1b[31mred\x1b[0m\x07")
         self.assertEqual(cleaned, "red")

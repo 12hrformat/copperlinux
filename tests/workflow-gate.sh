@@ -249,7 +249,11 @@ if grep -qF 'tests/workflow-gate.sh' "$BUILD" \
    && grep -qF 'tests/hotspot-gate.sh' "$BUILD" \
    && grep -qF 'tests/veil-gate.sh' "$BUILD" \
    && grep -qF 'tests/veil-ui-gate.sh' "$BUILD" \
-   && grep -qF 'tests/niri-desktop-gate.sh' "$BUILD"; then
+   && grep -qF 'tests/niri-desktop-gate.sh' "$BUILD" \
+   && grep -qF 'tests/wifi-firmware-gate.sh' "$BUILD" \
+   && grep -qF 'tests/wifi-firmware-gate-sabotage.sh' "$BUILD" \
+   && grep -qF 'tests/wifi-selection-gate.sh' "$BUILD" \
+   && grep -qF 'tests/wifi-selection-gate-sabotage.sh' "$BUILD"; then
     ok "build-iso checks every new security gate is present and executable"
 else
     bad "build-iso checks every new security gate is present and executable" "missing test entry"
@@ -265,6 +269,22 @@ if [ "$(grep -cF "'iso/veil/**'" "$BUILD")" -eq 2 ]; then
 else
     bad "build-iso cache keys hash the Copper Veil sources" "missing 'iso/veil/**' in a cache key"
 fi
+if [ "$(grep -cF "'iso/wifi-firmware.py'" "$BUILD")" -eq 2 ]; then
+    ok "build-iso cache keys hash the Wi-Fi firmware staging helper"
+else
+    bad "build-iso cache keys hash the Wi-Fi firmware staging helper" \
+        "missing 'iso/wifi-firmware.py' in a cache key (restore and save)"
+fi
+for gate in wifi-firmware-gate.sh wifi-firmware-gate-sabotage.sh \
+            wifi-selection-gate.sh wifi-selection-gate-sabotage.sh; do
+    if grep -qF "tests/$gate" "$BUILD" \
+       && grep -qF "tests/$gate" "$REPO/tests/branch-gate.sh"; then
+        ok "$gate is registered in the workflow and branch gate"
+    else
+        bad "$gate is registered in the workflow and branch gate" \
+            "missing from build-iso.yml or tests/branch-gate.sh"
+    fi
+done
 if awk '/name: Make the build tree readable by the cache/,/name: save the cache tree build/' "$BUILD" \
    | grep -qF 'find iso/work -xdev \( ! -type f ! -type l ! -type d \) -delete'; then
     ok "build-iso drops device nodes before saving its cache"

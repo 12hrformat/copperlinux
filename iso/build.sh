@@ -103,6 +103,51 @@ lint_scripts() {
 }
 lint_scripts
 
+# Firmware the built-in wireless drivers need before /init mounts the overlay.
+# Noble's linux-firmware stores these compressed, and the kernel keeps the .zst
+# or .xz suffix in memory; accept either the raw name or the exact compressed
+# variant, and require compressed payloads to still be present in both the
+# rootfs and initramfs so a loader without decompression cannot silently ship.
+require_wifi_firmware_payload() { # <firmware-root> <label> [--intel]
+  local fwroot="$1" label="$2" want_intel="${3:-}" rel candidate found
+  if [ ! -d "$fwroot" ]; then
+    echo "$label: missing firmware directory $fwroot" >&2
+    return 1
+  fi
+  for rel in regulatory.db regulatory.db.p7s \
+      mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin \
+      mediatek/WIFI_RAM_CODE_MT7922_1.bin \
+      mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin \
+      mediatek/WIFI_RAM_CODE_MT7961_1.bin \
+      mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin \
+      mediatek/WIFI_RAM_CODE_MT7961_1a.bin \
+      rtw89/rtw8852b_fw-1.bin ; do
+    found=0
+    for candidate in "$fwroot/$rel" "$fwroot/$rel.zst" "$fwroot/$rel.xz"; do
+      if [ -s "$candidate" ]; then
+        found=1
+        break
+      fi
+    done
+    if [ "$found" -ne 1 ]; then
+      echo "$label: missing required Wi-Fi firmware $rel" >&2
+      return 1
+    fi
+  done
+  if ! find "$fwroot" -type f \( -name '*.zst' -o -name '*.xz' \) \
+      -print -quit 2>/dev/null | grep -q .; then
+    echo "$label: no compressed (.zst/.xz) Wi-Fi firmware payload is staged" >&2
+    return 1
+  fi
+  if [ "$want_intel" = --intel ]; then
+    if ! find "$fwroot" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null | grep -q .; then
+      echo "$label: no Intel Wi-Fi firmware landed in $fwroot" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
 # ingot must never delete a file that came from the base image, even when a
 # payload from a Ubuntu .deb happens to overwrite it. Snapshot late enough to
 # include the GUI/systemd payloads, and never snapshot ingot's own database.
@@ -429,15 +474,30 @@ require_kernel_config() {
     exit 1
   fi
 
-  # This image has no modules. Keep the wireless core built in and discover
-  # every wireless driver symbol from this kernel tree's Kconfig files. This
-  # avoids a stale chipset allowlist silently omitting newer PCI/USB adapters.
-  for sym in WLAN CFG80211 MAC80211 RFKILL; do
+  # This image has no modules. Keep the wireless core, the real PCI drivers,
+  # and compressed-firmware support built in, and discover every other wireless
+  # driver symbol from this kernel tree's Kconfig files. This avoids a stale
+  # chipset allowlist silently omitting newer PCI/USB adapters. The virtual
+  # Kconfig directory is pruned so simulated radios cannot arrive through
+  # discovery, and the firmware loader needs explicit decompression support
+  # because Noble's linux-firmware is almost entirely .zst.
+  for sym in WLAN CFG80211 MAC80211 RFKILL \
+             FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
+             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
+             MT7921E RTW89 RTW89_PCI RTW89_8852BE ; do
     grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
   done
   if [ -n "$missing" ]; then
     echo "kernel: wireless support did not survive olddefconfig:$missing" >&2
-    echo "        Wireless needs built-in cfg80211/mac80211 and RFKILL." >&2
+    echo "        Wireless needs built-in cfg80211/mac80211, RFKILL, the real" >&2
+    echo "        PCI drivers, and compressed firmware support." >&2
+    exit 1
+  fi
+  local sim
+  sim=$(grep -E '^CONFIG_(MAC80211_HWSIM|VIRT_WIFI)=(y|m)$' "$cfg" || true)
+  if [ -n "$sim" ]; then
+    echo "kernel: simulated Wi-Fi driver must not be built: $sim" >&2
+    echo "        mac80211_hwsim/virt_wifi would expose fake WLANs to userspace." >&2
     exit 1
   fi
 
@@ -630,25 +690,38 @@ build_kernel() {
       --enable CRYPTO_MD5 --enable CRYPTO_SHA1 --enable CRYPTO_SHA256 --enable CRYPTO_SHA512 \
       --enable CRYPTO_AES --enable CRYPTO_DES --enable CRYPTO_CMAC --enable CRYPTO_HMAC \
       --enable CRYPTO_AES_NI_INTEL --enable CRYPTO_SHA1_SSSE3 --enable CRYPTO_SHA256_SSSE3 \
-      --enable CRYPTO_SHA512_SSSE3
+      --enable CRYPTO_SHA512_SSSE3 \
+      --enable WLAN --enable CFG80211 --enable MAC80211 --enable RFKILL \
+      --enable FW_LOADER --enable FW_LOADER_COMPRESS \
+      --enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD \
+      --enable MT7921E --enable RTW89 --enable RTW89_PCI --enable RTW89_8852BE \
+      --disable MAC80211_HWSIM --disable VIRT_WIFI
     # Copper Veil needs Landlock in the active LSM list, not just compiled in.
     scripts/config --set-str LSM "landlock,yama"
     # Discover driver tristates from the pinned kernel itself. With MODULES
     # disabled, eligible wireless drivers resolve to built-ins, and PCI/USB
     # IDs are matched by the kernel at probe time without a chipset allowlist.
+    # Prune virtual/ so mac80211_hwsim and virt_wifi are never requested.
     local wireless_sym
     while IFS= read -r wireless_sym; do
       scripts/config --enable "$wireless_sym"
-    done < <(find "$KD/drivers/net/wireless" -type f -name 'Kconfig*' -print0 \
+    done < <(find "$KD/drivers/net/wireless" \
+      -path "$KD/drivers/net/wireless/virtual" -prune -o \
+      -type f -name 'Kconfig*' -print0 \
       | xargs -0 awk '
           /^[[:space:]]*(menuconfig|config)[[:space:]]+/ { symbol=$2 }
           /^[[:space:]]*tristate([[:space:]]|$)/ && symbol != "" { print symbol }
         ' | sort -u)
     while IFS= read -r wireless_sym; do
       scripts/config --enable "$wireless_sym"
-    done < <(find "$KD/drivers/net/wireless" -type f -name 'Kconfig*' -print0 \
+    done < <(find "$KD/drivers/net/wireless" \
+      -path "$KD/drivers/net/wireless/virtual" -prune -o \
+      -type f -name 'Kconfig*' -print0 \
       | xargs -0 awk '/^[[:space:]]*config[[:space:]]+WLAN_VENDOR_/ { print $2 }' \
       | sort -u)
+    # Explicitly disable simulated radios as well: a kernel config change must
+    # not turn them on silently, and userspace must only see real hardware.
+    scripts/config --disable MAC80211_HWSIM --disable VIRT_WIFI
     # vmxnet3 was renamed at some point around 6.12; asking for both names
     # costs nothing, since kconfig drops whichever one doesn't exist.
     #
@@ -3700,8 +3773,10 @@ build_unified() {
 # ---------------------------------------------------------------
 build_initramfs() {
   local INITRD="$WORK/initramfs"
+  local MODINFO="$DL/linux-$KREL/modules.builtin.modinfo"
   if [ -s "$TGT/boot/initrd.img" ] \
-     && stamped_skip "$WORK/initramfs.stamp" "$SELF" "$ROOT/live/init"; then
+     && stamped_skip "$WORK/initramfs.stamp" "$SELF" "$ROOT/live/init" \
+          "$ROOT/wifi-firmware.py" "$MODINFO"; then
     echo "initramfs: already built, skipping"; return
   fi
   echo "==> initramfs"
@@ -3714,13 +3789,34 @@ build_initramfs() {
   # created here: /init has to make them after it mounts the tmpfs on
   # /mnt/upper, because a tmpfs mounted over a directory hides what was
   # already in it, and the overlay then fails on a missing upperdir.
-  mkdir -p "$INITRD"/{bin,sbin,proc,sys,dev,mnt/root,mnt/upper,mnt/merged,run}
+  mkdir -p "$INITRD"/{bin,sbin,proc,sys,dev,mnt/root,mnt/upper,mnt/merged,run,lib/firmware}
   cp "$TGT/bin/busybox" "$INITRD/bin/busybox"
   install -m 0755 "$ROOT/live/init" "$INITRD/init"
+  # Built-in radios probe before /init mounts the overlay, so their firmware
+  # must be in the initramfs under the exact names (and compression suffixes)
+  # the fresh kernel metadata asks for.
+  if [ ! -r "$MODINFO" ]; then
+    echo "initramfs: kernel metadata is missing at $MODINFO; run the kernel stage first" >&2
+    exit 1
+  fi
+  if ! python3 "$ROOT/wifi-firmware.py" \
+      --modinfo "$MODINFO" \
+      --firmware-root "$TGT/lib/firmware" \
+      --firmware-root "$TGT/usr/lib/firmware" \
+      --dest "$INITRD/lib/firmware" \
+      --report "$WORK/wifi-firmware.manifest.json"; then
+    echo "initramfs: failed to stage built-in wireless firmware" >&2
+    exit 1
+  fi
+  if ! require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs" --intel; then
+    echo "initramfs: wireless firmware payload is incomplete; built-in radios cannot probe" >&2
+    exit 1
+  fi
   ( cd "$INITRD" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9 ) \
     > "$TGT/boot/initrd.img"
   [ -s "$TGT/boot/initrd.img" ] || { echo "initramfs build failed"; exit 1; }
-  stamp_set "$WORK/initramfs.stamp" "$SELF" "$ROOT/live/init"
+  stamp_set "$WORK/initramfs.stamp" "$SELF" "$ROOT/live/init" \
+    "$ROOT/wifi-firmware.py" "$MODINFO"
 }
 
 # Fail closed on privilege-bearing files: every setuid/setgid regular file in
@@ -4277,8 +4373,8 @@ build_iso() {
     echo "iso: unprivileged ping is not enabled; ping would ask for root" >&2
     exit 1
   fi
-  if ! find "$TGT/lib/firmware" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null | grep -q .; then
-    echo "iso: no Intel Wi-Fi firmware landed in /lib/firmware" >&2
+  if ! require_wifi_firmware_payload "$TGT/lib/firmware" "iso" --intel; then
+    echo "iso: the staged Wi-Fi firmware payload is incomplete" >&2
     exit 1
   fi
 
