@@ -42,7 +42,7 @@ NIRI_ACTIONS: dict[str, str] = {
     "screenshot": "Open the screenshot UI (interactive selection)",
     "screenshot-screen": "Screenshot the focused screen",
     "screenshot-window": "Screenshot the focused window",
-    "close-window": "Close the focused window, or one selected with --id",
+    "close-window": "Close the focused window",
     "fullscreen-window": "Toggle fullscreen",
     "toggle-window-floating": "Toggle floating mode",
     "toggle-overview": "Toggle the workspace overview",
@@ -90,7 +90,6 @@ _ACTION_ARITY: dict[str, tuple[int, int]] = {
     "set-workspace-name": (1, 2),
     "unset-workspace-name": (0, 1),
     "quit": (0, 1),
-    "close-window": (0, 2),
 }
 
 _TERMINAL_CANDIDATES = ("kitty", "foot")
@@ -361,19 +360,6 @@ def _validate_action_arguments(name: str, arguments: Sequence[str]) -> list[str]
                 f"invalid argument {item!r} for niri action {name!r}",
                 code="invalid-action-args",
             )
-    if name == "close-window" and cleaned:
-        target = cleaned[1] if len(cleaned) == 2 else ""
-        if (
-            len(cleaned) != 2
-            or cleaned[0] != "--id"
-            or not (1 <= len(target) <= 12)
-            or not target.isdigit()
-            or int(target) <= 0
-        ):
-            raise SessionError(
-                "close-window only accepts no arguments or --id <positive window id>",
-                code="invalid-action-args",
-            )
     return cleaned
 
 
@@ -544,54 +530,6 @@ def open_doctor() -> dict[str, Any]:
 
 def open_desktop_settings() -> dict[str, Any]:
     return open_suite_terminal("panel", ["--start", "settings"])
-
-
-def list_windows() -> list[WindowInfo]:
-    """Return the compositor's windows, or an empty list without Niri IPC."""
-
-    payload = niri_json(["windows"], timeout=2.5)
-    if not isinstance(payload, list):
-        return []
-    windows: list[WindowInfo] = []
-    for raw in payload:
-        parsed = parse_window(raw)
-        if parsed is not None:
-            windows.append(parsed)
-    return windows
-
-
-def toggle_quick_settings() -> dict[str, Any]:
-    """Close the open quick-settings window, or launch it when absent."""
-
-    from .quick_settings import APP_ID
-
-    existing = [
-        window
-        for window in list_windows()
-        if window.app_id == APP_ID and window.id is not None and window.id > 0
-    ]
-    if existing:
-        target = next((window for window in existing if window.focused), existing[0])
-        result = niri_action("close-window", ["--id", str(target.id)])
-        return {
-            "action": "quick-settings",
-            "state": "closed",
-            "window": target.as_dict(),
-            "detail": result.get("detail", ""),
-        }
-    launcher = suite_bin("copper-quick-settings")
-    if not launcher.is_file():
-        raise SessionError(
-            f"suite launcher is missing: {launcher}", code="missing-suite"
-        )
-    argv = [str(launcher)]
-    pid = spawn_detached(argv)
-    return {
-        "action": "quick-settings",
-        "state": "opened",
-        "pid": pid,
-        "argv": argv,
-    }
 
 
 # ---------------------------------------------------------------------------

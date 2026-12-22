@@ -136,7 +136,7 @@
     "interval": 5,
     "restart-interval": 5,
     "return-type": "json",
-    "on-click": "~/.config/copper-desktop/bin/copper-hub action quick-settings",
+    "on-click": "~/.config/copper-desktop/bin/copper-hub action panel network",
     "on-click-right": "~/.config/copper-desktop/bin/copper-hub action wifi-toggle"
   },
 

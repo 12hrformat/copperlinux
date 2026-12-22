@@ -153,9 +153,9 @@ CATALOG: tuple[ModuleInfo, ...] = (
     ModuleInfo(
         "network",
         "Network",
-        "Active NetworkManager connection; click for quick settings, right-click toggles Wi-Fi",
+        "Active NetworkManager connection and connectivity summary",
         5,
-        "quick-settings",
+        "panel network",
         alternate_click_action="wifi-toggle",
     ),
     ModuleInfo(

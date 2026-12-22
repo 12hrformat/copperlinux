@@ -136,10 +136,6 @@ case "$*" in
         printf 'wlan0:wifi:connected:CopperNet\n'
         exit 0
         ;;
-    *"device wifi list"*)
-        printf ':CopperNet:80:WPA2:130 Mbit/s:36\n:OpenCafe:55::54 Mbit/s:6\n'
-        exit 0
-        ;;
     *"general status"*)
         printf 'connected\n'
         exit 0
@@ -167,13 +163,11 @@ export NET_CAPTURE="$tmp/net"
 hub="$home/.config/copper-desktop/bin/copper-hub"
 panel="$home/.config/copper-desktop/bin/copper-panel"
 waybar_cli="$home/.config/copper-desktop/bin/copper-waybar"
-quick_cli="$home/.config/copper-desktop/bin/copper-quick-settings"
 
 # ---------------------------------------------------------------------------
 echo
 echo "=== 1. shipped skeleton: files, encoding, configs and launchers ==="
-"$PY" -B - "$skel" "$tmp/static.results" \
-    "$root/iso/rootfs-overlay/usr/share/copper/niri-overlay/.config/niri/copper-tweaks.kdl" <<'PY'
+"$PY" -B - "$skel" "$tmp/static.results" <<'PY'
 from __future__ import annotations
 
 import json
@@ -184,7 +178,6 @@ from pathlib import Path
 
 skel = Path(sys.argv[1])
 results_path = Path(sys.argv[2])
-niri_overlay = Path(sys.argv[3])
 sys.path.insert(0, str(skel / "copper-desktop" / "lib"))
 
 results: list[tuple[str, str, str]] = []
@@ -229,12 +222,9 @@ REQUIRED = [
     "copper-desktop/bin/copper-hub",
     "copper-desktop/bin/copper-panel",
     "copper-desktop/bin/copper-waybar",
-    "copper-desktop/bin/copper-quick-settings",
     "copper-desktop/lib/copper_desktop/core.py",
     "copper-desktop/lib/copper_desktop/cli.py",
     "copper-desktop/lib/copper_desktop/panel.py",
-    "copper-desktop/lib/copper_desktop/quick_settings.py",
-    "copper-desktop/lib/copper_desktop/quick_settings_gtk.py",
     "copper-desktop/lib/copper_desktop/themes.py",
     "copper-desktop/lib/copper_desktop/waybar.py",
     "copper-desktop/themes/tokyo-night.kdl",
@@ -374,64 +364,6 @@ def waybar_config():
             if args[0] == "panel":
                 require(len(args) == 2 and args[1] in TAB_ORDER,
                         f"{key} {field} opens invalid panel tab")
-    network = cfg["custom/network"]
-    require(network.get("on-click") == prefix + "quick-settings",
-            "network left-click must open quick settings")
-    require(network.get("on-click-right") == prefix + "wifi-toggle",
-            "network right-click must keep toggling Wi-Fi")
-
-
-def quick_settings_assets():
-    from copper_desktop import quick_settings, quick_settings_gtk
-    from copper_desktop.settings import Settings
-
-    require(quick_settings.APP_ID == "copper-quick-settings", "wrong quick-settings app id")
-    require((quick_settings.WINDOW_WIDTH, quick_settings.WINDOW_HEIGHT) == (392, 548),
-            "quick-settings window size drifted from the Niri window rule")
-    require(callable(quick_settings_gtk.launch), "GTK launcher entry point is missing")
-    require("gi" not in sys.modules, "quick_settings_gtk must import gi lazily")
-    css = quick_settings.build_stylesheet(Settings(Path("/nonexistent/settings.json")))
-    require("__" not in css, "stylesheet has an unresolved colour token")
-    require("JetBrains Mono" in css, "stylesheet does not use the Copper monospace font")
-    require("#7aa2f7" in css and "rgba(26, 27, 38" in css,
-            "stylesheet does not derive from the Tokyo Night theme roles")
-    require("window.qs-window" in css, "stylesheet does not make the RGBA window transparent")
-    require("-GtkWidget-selection-background-color:" in css
-            and "-GtkWidget-selection-color:" in css,
-            "stylesheet uses GTK 3 selection properties without the -GtkWidget- prefix")
-    for css_line in css.splitlines():
-        stripped = css_line.strip()
-        require(not stripped.startswith(("selection-background-color:", "selection-color:")),
-                f"stylesheet has invalid GTK 3 property {stripped!r}")
-    require(quick_settings.format_snapshot(quick_settings.QuickSettingsSnapshot(
-        theme_id="tokyo-night",
-        network=quick_settings.NetworkQuickState(True),
-        bluetooth=quick_settings.BluetoothQuickState(True),
-        notifications=quick_settings.NotificationsQuickState(True),
-        idle=quick_settings.IdleQuickState(True),
-        power=quick_settings.PowerQuickState(True),
-        brightness=quick_settings.BrightnessQuickState(True),
-        volume=quick_settings.VolumeQuickState(True),
-        battery=quick_settings.BatteryQuickState(True),
-    )).startswith("Copper quick settings — tokyo-night"), "snapshot header drifted")
-
-
-def copper_tweaks():
-    text = niri_overlay.read_text(encoding="utf-8")
-    anchor = 'match app-id=r#"^copper-quick-settings$"#'
-    index = text.find(anchor)
-    require(index >= 0, "quick-settings Niri window rule is missing")
-    rule = text[index:index + 420]
-    for expected in (
-        "open-floating true",
-        "default-column-width { fixed 392; }",
-        "default-window-height { fixed 548; }",
-        'default-floating-position x=-12 y=8 relative-to="top-right"',
-        "opacity 1.0",
-    ):
-        require(expected in rule, f"quick-settings window rule is missing {expected!r}")
-    require(text.find("opacity 0.94") < index,
-            "quick-settings opacity override must follow the inactive-window rule")
 
 
 def swaync_config():
@@ -466,14 +398,6 @@ def css_files():
         require(not missing, f"{rel} references undefined roles: {missing}")
         require("@copper_accent" in text and "@copper_fg" in text,
                 f"{rel} does not use the generated palette")
-    waybar_css = text_of("waybar/style.css")
-    require("#custom-network" in waybar_css
-            and "background-color: alpha(@copper_accent, 0.12);" in waybar_css
-            and "border-radius: 5px;" in waybar_css,
-            "network chip is not styled as an accent-tinted bordered pill")
-    require("#custom-network.disconnected" in waybar_css
-            and "#custom-network:hover" in waybar_css,
-            "network chip state and hover rules are missing")
 
 
 def app_configs():
@@ -493,7 +417,7 @@ def app_configs():
 
 def launchers():
     for rel in ("copper-desktop/bin/copper-hub", "copper-desktop/bin/copper-panel",
-                "copper-desktop/bin/copper-waybar", "copper-desktop/bin/copper-quick-settings"):
+                "copper-desktop/bin/copper-waybar"):
         path = skel / rel
         text = path.read_text(encoding="utf-8")
         require(text.startswith("#!/usr/bin/python3 -B\n"), f"{rel} is not python3 -B")
@@ -510,8 +434,6 @@ check("skeleton files are UTF-8, LF-only, newline-terminated and free of bytecod
 check("suite ships at least 10,000 lines of code and configuration", suite_size)
 check("niri config keeps the include, Copper binds and the unique Veil bind", niri_config)
 check("seeded theme and generated palettes match Tokyo Night", seeded_theme)
-check("quick-settings model, CSS and lazy GTK entry point are intact", quick_settings_assets)
-check("Niri floats quick settings top-right at the CSS size and full opacity", copper_tweaks)
 check("waybar config wires every JSON module and valid click action", waybar_config)
 check("swaync config places the notification centre top-right with widgets", swaync_config)
 check("styles import and only reference the generated palette", css_files)
@@ -837,53 +759,10 @@ hub_json "session actions lists validated compositor actions" \
 hub_json_fail "session action rejects an unknown compositor action" \
     "d.get('ok') is False and d.get('code') == 'unknown-action'" \
     --json session action not-real
-hub_json "session actions exposes close-window --id arity" \
-    "any(a['name'] == 'close-window' and a['max_args'] == 2 for a in d['actions'])" \
-    --json session actions
-hub_json "session action forwards a validated close-window --id" \
-    "d['action'] == 'close-window' and d['arguments'] == ['--id', '42']" \
-    --json session action close-window --id 42
-hub_json_fail "session action rejects close-window --id 0" \
-    "d.get('ok') is False and d.get('code') == 'invalid-action-args'" \
-    --json session action close-window --id 0
-hub_json_fail "session action rejects a non-numeric close-window id" \
-    "d.get('ok') is False and d.get('code') == 'invalid-action-args'" \
-    --json session action close-window --id abc
-hub_json_fail "session action rejects close-window with extra arguments" \
-    "d.get('ok') is False and d.get('code') == 'invalid-action-args'" \
-    --json session action close-window --id 42 extra
-hub_json_fail "session action rejects unknown close-window flags" \
-    "d.get('ok') is False and d.get('code') == 'invalid-action-args'" \
-    --json session action close-window --window 42
 
 # ---------------------------------------------------------------------------
 echo
-echo "=== 7. quick-settings: snapshot, scan and launcher ==="
-hub_json "quick-settings snapshot reports tiles from the stub backends" \
-    "d['app_id'] == 'copper-quick-settings' and d['theme'] == 'tokyo-night' and set(d) == {'app_id','theme','network','bluetooth','notifications','idle','power','brightness','volume','battery','networks','scan_error'} and d['network']['available'] is True and d['network']['connected'] is True and d['network']['kind'] == 'wifi' and d['network']['connection'] == 'CopperNet' and d['network']['interface'] == 'wlan0' and d['network']['wifi_present'] is True and d['network']['wifi_enabled'] is True and d['network']['status'] == 'CopperNet' and d['network']['active'] is True and d['bluetooth']['available'] is True and d['bluetooth']['powered'] is True and d['bluetooth']['status'] == 'On' and d['notifications']['available'] is True and d['notifications']['dnd'] is False and d['idle']['available'] is True and d['idle']['active'] is False and d['power']['current'] == 'balanced' and d['power']['status'] == 'Balanced' and d['brightness']['percent'] == 50 and d['volume']['percent'] == 50 and d['volume']['status'] == '50%' and isinstance(d['battery'], dict) and d['networks'] == [] and d['scan_error'] == ''" \
-    --json quick-settings
-hub_json "quick-settings --scan returns parsed Wi-Fi rows" \
-    "d['scan_error'] == '' and sorted(n['ssid'] for n in d['networks']) == ['CopperNet', 'OpenCafe'] and any(n['ssid'] == 'CopperNet' and n['secured'] is True and n['signal'] == 80 for n in d['networks']) and any(n['ssid'] == 'OpenCafe' and n['secured'] is False for n in d['networks'])" \
-    --json quick-settings --scan
-if "$quick_cli" --snapshot >"$tmp/out" 2>"$tmp/err" \
-   && grep -qF 'Copper quick settings' "$tmp/out" \
-   && grep -qF 'Wi-Fi: CopperNet' "$tmp/out" \
-   && grep -qF 'Bluetooth: On' "$tmp/out"; then
-    ok "copper-quick-settings launcher renders a text snapshot"
-else
-    bad "copper-quick-settings launcher renders a text snapshot" "$(head -c 180 "$tmp/err" 2>/dev/null)"
-fi
-if "$quick_cli" --scan >"$tmp/out" 2>"$tmp/err" \
-   && grep -qF 'Copper quick settings' "$tmp/out" \
-   && grep -qF 'CopperNet' "$tmp/out"; then
-    ok "copper-quick-settings --scan prints a text snapshot with scanned networks"
-else
-    bad "copper-quick-settings --scan prints a text snapshot with scanned networks" "$(head -c 180 "$tmp/err" 2>/dev/null)"
-fi
-
-# ---------------------------------------------------------------------------
-echo
-echo "=== 8. network safety: passwords stay out of argv ==="
+echo "=== 7. network safety: passwords stay out of argv ==="
 hub_json "network status reports the stub connection" \
     "d['connected'] is True and d['connection'] == 'CopperNet' and d['wifi_enabled'] is True" \
     --json network status
@@ -930,7 +809,7 @@ hub_json_fail "network connect rejects using --ask and --password-stdin together
 
 # ---------------------------------------------------------------------------
 echo
-echo "=== 9. copper-waybar: catalogue, all modules and JSON shape ==="
+echo "=== 8. copper-waybar: catalogue, all modules and JSON shape ==="
 # The catalogue is checked by a single python process that reads the suite's
 # own module list from the seeded copy.
 "$waybar_cli" --catalog >"$tmp/catalog.json" 2>"$tmp/err"
@@ -995,7 +874,7 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
-echo "=== 10. doctor (minimal, no live services) and bytecode hygiene ==="
+echo "=== 9. doctor (minimal, no live services) and bytecode hygiene ==="
 hub_json "doctor minimal without services has no failures or warnings" \
     "d['profile'] == 'minimal' and d['ok'] is True and d['strict_ok'] is True and d['counts']['fail'] == 0 and d['counts']['warn'] == 0 and d['counts']['ok'] >= 20" \
     --json doctor --profile minimal --no-services
