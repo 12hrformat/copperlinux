@@ -129,7 +129,23 @@ button {
 }
 
 #custom-network {
-    color: @copper_success;
+    color: @copper_accent;
+    background-color: alpha(@copper_accent, 0.12);
+    border: 1px solid alpha(@copper_accent, 0.55);
+    border-radius: 5px;
+    padding: 2px 10px;
+    margin: 4px 2px;
+}
+
+#custom-network.disconnected,
+#custom-network.disabled {
+    background-color: transparent;
+    border-color: alpha(@copper_border, 0.45);
+    color: @copper_muted;
+}
+
+#custom-network.ethernet {
+    color: @copper_accent;
 }
 
 #custom-bluetooth {
@@ -227,4 +243,9 @@ button {
     /* State classes are intentionally last so they beat the base module
      * colour on hover as well. */
     font-weight: bold;
+}
+
+#custom-network:hover {
+    border-color: @copper_accent;
+    color: @copper_accent;
 }

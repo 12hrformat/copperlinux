@@ -8,6 +8,7 @@ throwaway HOME/XDG trees.  Stdlib only; run with::
 
 from __future__ import annotations
 
+import ast
 import datetime
 import json
 import os
@@ -26,13 +27,21 @@ SUITE = SKEL / "copper-desktop"
 sys.path.insert(0, str(SUITE / "lib"))
 
 from copper_desktop import (  # noqa: E402
+    actions,
+    audio,
+    bluetooth,
     calc,
     calendar,
     core,
+    desktop_services,
     doctor,
+    hardware,
     hotkeys,
     network,
     panel,
+    quick_settings,
+    quick_settings_gtk,
+    session,
     settings,
     themes,
     waybar,
@@ -1212,6 +1221,18 @@ class WaybarTests(IsolatedEnvTestCase):
         for name in waybar.WAYBAR_MODULES:
             self.assertIn(f"custom/{name}", wired)
 
+    def test_network_module_opens_quick_settings_and_keeps_wifi_toggle(self) -> None:
+        info = waybar.module_info("network")
+        self.assertEqual(info.click_action, "quick-settings")
+        self.assertEqual(info.alternate_click_action, "wifi-toggle")
+        self.assertIn("quick settings", info.description.lower())
+        config = json.loads(strip_jsonc((SKEL / "waybar" / "config.jsonc").read_text(encoding="utf-8")))
+        network_cfg = config["custom/network"]
+        self.assertTrue(network_cfg["on-click"].endswith("copper-hub action quick-settings"))
+        self.assertTrue(network_cfg["on-click-right"].endswith("copper-hub action wifi-toggle"))
+        self.assertIn("quick-settings", actions.ACTIONS)
+        self.assertEqual(actions.ACTIONS["quick-settings"].category, "desktop")
+
     def test_render_module_shape_for_every_module(self) -> None:
         store = Settings(self.tmp / "settings.json")
         for name in waybar.WAYBAR_MODULES:
@@ -1511,6 +1532,887 @@ class NetworkTests(IsolatedEnvTestCase):
         self.assertEqual(cleaned, "red")
         self.assertLessEqual(len(network.network_safe("x" * 200)), 64)
 
+    def test_network_summary_texts_and_classes(self) -> None:
+        def state(**overrides):
+            values = dict(
+                available=True,
+                wifi_enabled=True,
+                connected=False,
+                kind="",
+                interface="",
+                connection="",
+                devices=(),
+                detail="",
+            )
+            values.update(overrides)
+            return network.NetworkState(**values)
+
+        wifi = (network.NetworkDevice("wlan0", "wifi", "disconnected", ""),)
+        cases = (
+            (
+                "unavailable",
+                state(available=False, detail="nmcli is not installed"),
+                "net off",
+                "unavailable",
+                "nmcli is not installed",
+            ),
+            (
+                "radio off",
+                state(wifi_enabled=False, devices=wifi),
+                "wifi off",
+                "disabled",
+                "Click for quick settings",
+            ),
+            (
+                "wifi disconnected",
+                state(devices=wifi),
+                "wifi ›",
+                "disconnected",
+                "right-click toggles Wi-Fi",
+            ),
+            (
+                "no wifi adapter",
+                state(devices=(network.NetworkDevice("eth0", "ethernet", "disconnected", ""),)),
+                "offline",
+                "disconnected",
+                "Click for quick settings",
+            ),
+            (
+                "wifi connected",
+                state(
+                    connected=True,
+                    kind="wifi",
+                    interface="wlan0",
+                    connection="CopperNet",
+                    devices=(network.NetworkDevice("wlan0", "wifi", "connected", "CopperNet"),),
+                ),
+                "wifi CopperNet ›",
+                "wifi",
+                "quick settings",
+            ),
+            (
+                "wifi connected sanitised",
+                state(
+                    connected=True,
+                    kind="wifi",
+                    interface="wlan0",
+                    connection="\x1b[31mCopperNet\x1b[0m",
+                    devices=(network.NetworkDevice("wlan0", "wifi", "connected", "CopperNet"),),
+                ),
+                "wifi CopperNet ›",
+                "wifi",
+                "quick settings",
+            ),
+            (
+                "ethernet connected",
+                state(
+                    connected=True,
+                    kind="ethernet",
+                    interface="eth0",
+                    connection="Wired",
+                    devices=(network.NetworkDevice("eth0", "ethernet", "connected", "Wired"),),
+                ),
+                "eth ›",
+                "ethernet",
+                "quick settings",
+            ),
+            (
+                "other link connected",
+                state(
+                    connected=True,
+                    kind="wireguard",
+                    interface="wg0",
+                    connection="wg0",
+                    devices=(network.NetworkDevice("wg0", "wireguard", "connected", "wg0"),),
+                ),
+                "wireguard ›",
+                "ethernet",
+                "quick settings",
+            ),
+        )
+        for label, fake, text, css, tooltip in cases:
+            with self.subTest(case=label), mock.patch.object(
+                network, "network_state", return_value=fake
+            ):
+                payload = network.network_summary()
+                self.assertEqual(payload["text"], text)
+                self.assertEqual(payload["class"], css)
+                self.assertIn(tooltip, payload["tooltip"])
+                self.assertNotIn("\x1b", payload["text"])
+                self.assertNotIn("\n", payload["text"])
+
+    def test_network_summary_passes_configured_interface(self) -> None:
+        fake = network.NetworkState(True, True, False)
+        with mock.patch.object(network, "network_state", return_value=fake) as state:
+            network.network_summary("wlan7")
+        state.assert_called_once_with("wlan7")
+
+
+# ---------------------------------------------------------------------------
+# Quick settings
+# ---------------------------------------------------------------------------
+
+
+class QuickSettingsTests(IsolatedEnvTestCase):
+    def _store(self) -> Settings:
+        return Settings(self.tmp / "settings.json")
+
+    def _base_snapshot(self, **overrides) -> quick_settings.QuickSettingsSnapshot:
+        values = dict(
+            theme_id="tokyo-night",
+            network=quick_settings.NetworkQuickState(True, wifi_present=True, wifi_enabled=True),
+            bluetooth=quick_settings.BluetoothQuickState(True),
+            notifications=quick_settings.NotificationsQuickState(True),
+            idle=quick_settings.IdleQuickState(True),
+            power=quick_settings.PowerQuickState(True),
+            brightness=quick_settings.BrightnessQuickState(True),
+            volume=quick_settings.VolumeQuickState(True),
+            battery=quick_settings.BatteryQuickState(True),
+        )
+        values.update(overrides)
+        return quick_settings.QuickSettingsSnapshot(**values)
+
+    def test_collect_snapshot_degrades_when_every_backend_fails(self) -> None:
+        patches = (
+            mock.patch.object(themes, "current_theme_id", side_effect=RuntimeError("theme boom")),
+            mock.patch.object(network, "network_state", side_effect=RuntimeError("net boom")),
+            mock.patch.object(bluetooth, "bluetooth_state", side_effect=RuntimeError("bt boom")),
+            mock.patch.object(desktop_services, "notification_state", side_effect=RuntimeError("notify boom")),
+            mock.patch.object(desktop_services, "idle_status", side_effect=RuntimeError("idle boom")),
+            mock.patch.object(hardware, "power_profile_state", side_effect=RuntimeError("power boom")),
+            mock.patch.object(hardware, "brightness_state", side_effect=RuntimeError("brightness boom")),
+            mock.patch.object(audio, "audio_state", side_effect=RuntimeError("audio boom")),
+            mock.patch.object(hardware, "battery_state", side_effect=RuntimeError("battery boom")),
+        )
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        snapshot = quick_settings.collect_snapshot(self._store())
+        self.assertEqual(snapshot.theme_id, themes.DEFAULT_THEME)
+        for part in (
+            snapshot.network,
+            snapshot.bluetooth,
+            snapshot.notifications,
+            snapshot.idle,
+            snapshot.power,
+            snapshot.brightness,
+            snapshot.volume,
+            snapshot.battery,
+        ):
+            self.assertFalse(part.available)
+        self.assertIn("net boom", snapshot.network.detail)
+        self.assertIn("audio boom", snapshot.volume.detail)
+        self.assertEqual(snapshot.networks, ())
+        self.assertEqual(snapshot.scan_error, "")
+        payload = snapshot.as_dict()
+        self.assertEqual(payload["app_id"], "copper-quick-settings")
+        self.assertEqual(payload["theme"], "tokyo-night")
+        self.assertIn("Unavailable", quick_settings.format_snapshot(snapshot))
+        for key in (
+            "network",
+            "bluetooth",
+            "notifications",
+            "idle",
+            "power",
+            "brightness",
+            "volume",
+            "battery",
+        ):
+            self.assertIn(key, payload)
+            self.assertNotIn("\n", str(payload[key].get("detail", "")))
+
+    def test_collect_snapshot_translates_backend_states(self) -> None:
+        net_state = network.NetworkState(
+            True,
+            True,
+            True,
+            kind="wifi",
+            interface="wlan0",
+            connection="CopperNet",
+            devices=(network.NetworkDevice("wlan0", "wifi", "connected", "CopperNet"),),
+        )
+        bt_state = bluetooth.BluetoothState(
+            True,
+            True,
+            devices=(
+                bluetooth.BluetoothDevice("AA:BB:CC:DD:EE:FF", "Headset", paired=True, connected=True),
+            ),
+        )
+        notify_state = desktop_services.NotificationState(True, 3, True, False)
+        idle_state = desktop_services.IdleState(True, True, pid=123, minutes_remaining=15)
+        power_state = hardware.PowerProfileState(
+            True, "balanced", ("power-saver", "balanced", "performance")
+        )
+        brightness_state = hardware.BrightnessState(True, percent=65)
+        audio_state = audio.AudioState("wpctl", True, 40, True)
+        battery_state = hardware.BatteryState(True, True, 15, "discharging", False, 4.5)
+        store = self._store()
+        store.set("waybar.network_interface", "wlan0")
+        with mock.patch.object(
+            network, "network_state", return_value=net_state
+        ) as network_state, mock.patch.object(
+            bluetooth, "bluetooth_state", return_value=bt_state
+        ), mock.patch.object(
+            desktop_services, "notification_state", return_value=notify_state
+        ), mock.patch.object(
+            desktop_services, "idle_status", return_value=idle_state
+        ), mock.patch.object(
+            hardware, "power_profile_state", return_value=power_state
+        ), mock.patch.object(
+            hardware, "brightness_state", return_value=brightness_state
+        ), mock.patch.object(
+            audio, "audio_state", return_value=audio_state
+        ), mock.patch.object(
+            hardware, "battery_state", return_value=battery_state
+        ):
+            snapshot = quick_settings.collect_snapshot(store)
+
+        network_state.assert_called_once_with("wlan0")
+        self.assertEqual(snapshot.theme_id, "tokyo-night")
+        self.assertEqual(snapshot.network.status, "CopperNet")
+        self.assertEqual(snapshot.network.icon, "network-wireless-signal-excellent-symbolic")
+        self.assertTrue(snapshot.network.active)
+        self.assertTrue(snapshot.network.wifi_usable)
+        self.assertIn("Connected to CopperNet on wlan0", snapshot.network.summary)
+
+        self.assertEqual(snapshot.bluetooth.status, "Headset")
+        self.assertEqual(snapshot.bluetooth.connected_name, "Headset")
+        self.assertEqual(snapshot.bluetooth.icon, "bluetooth-active-symbolic")
+        self.assertIn("Connected to Headset", snapshot.bluetooth.summary)
+
+        self.assertEqual(snapshot.notifications.status, "On")
+        self.assertTrue(snapshot.notifications.active)
+        self.assertEqual(snapshot.notifications.icon, "notifications-disabled-symbolic")
+        self.assertIn("3 waiting", snapshot.notifications.summary)
+
+        self.assertEqual(snapshot.idle.status, "15 min left")
+        self.assertTrue(snapshot.idle.enabled)
+        idle_dict = snapshot.idle.as_dict()
+        self.assertIs(idle_dict["active"], True)
+        self.assertNotIn("active_tile", idle_dict)
+        self.assertIn("about 15 min", snapshot.idle.summary)
+
+        self.assertEqual(snapshot.power.status, "Balanced")
+        self.assertEqual(snapshot.power.icon, "power-profile-balanced-symbolic")
+        self.assertIn("power-saver, balanced, performance", snapshot.power.summary)
+
+        self.assertEqual(snapshot.brightness.status, "65%")
+        self.assertEqual(snapshot.brightness.percent, 65)
+        self.assertEqual(snapshot.volume.status, "Muted")
+        self.assertTrue(snapshot.volume.muted)
+        self.assertEqual(snapshot.volume.icon, "audio-volume-muted-symbolic")
+
+        self.assertEqual(snapshot.battery.status, "15% · discharging")
+        self.assertEqual(snapshot.battery.tone, "warning")
+        battery_dict = snapshot.battery.as_dict()
+        self.assertEqual(battery_dict["status"], "discharging")
+        self.assertEqual(battery_dict["label"], "15% · discharging")
+        self.assertEqual(battery_dict["tone"], "warning")
+        self.assertIn("Power draw 4.50 W", snapshot.battery.summary)
+        self.assertIn("AC adapter: offline", snapshot.battery.summary)
+
+    def test_state_edge_cases_and_snapshot_text(self) -> None:
+        entry = quick_settings.WifiEntry.from_network(
+            network.WifiNetwork("Cafe", 200, "--", False, "54 Mbit/s", "6")
+        )
+        self.assertEqual(entry.ssid, "Cafe")
+        self.assertEqual(entry.signal, 100)
+        self.assertEqual(entry.security, "open")
+        self.assertFalse(entry.secured)
+        clamped = quick_settings.WifiEntry.from_network(
+            network.WifiNetwork("Low", -20, "", True)
+        )
+        self.assertEqual(clamped.signal, 0)
+        self.assertFalse(clamped.secured)
+        self.assertTrue(quick_settings.WifiEntry("Net", 50, "WPA2", False).secured)
+        self.assertTrue(entry.as_dict()["signal"] == 100)
+
+        unavailable = quick_settings.NetworkQuickState(False, detail="nmcli missing")
+        self.assertEqual(unavailable.status, "Unavailable")
+        self.assertFalse(unavailable.active)
+        self.assertFalse(unavailable.wifi_usable)
+        self.assertEqual(unavailable.icon, "network-offline-symbolic")
+
+        radio_off = quick_settings.NetworkQuickState(
+            True, wifi_present=True, wifi_enabled=False
+        )
+        self.assertEqual(radio_off.status, "Off")
+        self.assertFalse(radio_off.active)
+        self.assertFalse(radio_off.wifi_usable)
+        self.assertEqual(radio_off.icon, "network-wireless-offline-symbolic")
+
+        ethernet = quick_settings.NetworkQuickState(
+            True,
+            wifi_present=True,
+            wifi_enabled=True,
+            connected=True,
+            kind="ethernet",
+            interface="eth0",
+            connection="Wired",
+        )
+        self.assertEqual(ethernet.status, "Ethernet connected")
+        self.assertTrue(ethernet.active)
+        self.assertIn("Connected via ethernet", ethernet.summary)
+
+        no_adapter = quick_settings.NetworkQuickState(True)
+        self.assertEqual(no_adapter.status, "No adapter")
+        self.assertIn("No Wi-Fi adapter", no_adapter.summary)
+
+        self.assertEqual(
+            quick_settings.BatteryQuickState(True, True, 5, "discharging").tone, "critical"
+        )
+        self.assertEqual(
+            quick_settings.BatteryQuickState(True, True, 5, "charging").tone, "charging"
+        )
+        self.assertEqual(
+            quick_settings.BatteryQuickState(True, True, 80, "full").tone, "charging"
+        )
+        self.assertEqual(quick_settings.BatteryQuickState(True, False).tone, "normal")
+        ac = quick_settings.BatteryQuickState(True, False, detail="No battery (AC power)")
+        self.assertEqual(ac.status, "AC power")
+        self.assertEqual(ac.icon, "battery-symbolic")
+
+        off_idle = quick_settings.IdleQuickState(True, False)
+        self.assertEqual(off_idle.status, "Off")
+        self.assertFalse(off_idle.enabled)
+        self.assertEqual(
+            quick_settings.IdleQuickState(False, detail="no systemd-inhibit").status,
+            "Unavailable",
+        )
+
+        snapshot = self._base_snapshot(
+            networks=(entry, quick_settings.WifiEntry("Home", 70, "WPA2", True)),
+        )
+        text = quick_settings.format_snapshot(snapshot)
+        self.assertTrue(text.startswith("Copper quick settings — tokyo-night"))
+        self.assertIn("Wi-Fi networks (2):", text)
+        self.assertIn("* Home", text)
+        self.assertIn("- Cafe", text)
+        error_snapshot = self._base_snapshot(scan_error="nmcli is missing")
+        self.assertIn("Wi-Fi scan: nmcli is missing", quick_settings.format_snapshot(error_snapshot))
+
+    def test_scan_and_connect_pin_interface_and_password(self) -> None:
+        store = self._store()
+        store.set("waybar.network_interface", "wlan0")
+        found = [
+            network.WifiNetwork("CopperNet", 80, "WPA2", True, "130 Mbit/s", "36"),
+            network.WifiNetwork("OpenCafe", 55, "", False, "54 Mbit/s", "6"),
+            network.WifiNetwork("", 30, "open", False),
+        ]
+        with mock.patch.object(network, "scan_wifi", return_value=found) as scanner:
+            entries = quick_settings.scan_networks(settings=store)
+        scanner.assert_called_once_with(rescan=True, interface="wlan0")
+        self.assertEqual([item.ssid for item in entries], ["CopperNet", "OpenCafe"])
+        self.assertTrue(entries[0].secured)
+        self.assertTrue(entries[0].in_use)
+        self.assertFalse(entries[1].secured)
+
+        with mock.patch.object(network, "scan_wifi", return_value=found) as scanner:
+            quick_settings.scan_networks(rescan=False, interface="wlan1", settings=store)
+        scanner.assert_called_once_with(rescan=False, interface="wlan1")
+
+        snapshot = self._base_snapshot()
+        with mock.patch.object(
+            quick_settings,
+            "scan_networks",
+            side_effect=CopperError("scan boom\nsecond line", code="wifi-scan-failed"),
+        ):
+            degraded = quick_settings.with_scan(snapshot, settings=store)
+        self.assertEqual(degraded.networks, ())
+        self.assertIn("scan boom", degraded.scan_error)
+        self.assertNotIn("\n", degraded.scan_error)
+        self.assertEqual(snapshot.scan_error, "")
+
+        with mock.patch.object(
+            quick_settings, "scan_networks", return_value=tuple(entries)
+        ):
+            scanned = quick_settings.with_scan(snapshot, settings=store)
+        self.assertEqual(len(scanned.networks), 2)
+        self.assertEqual(scanned.scan_error, "")
+
+        with mock.patch.object(
+            network, "connect_wifi", return_value={"connected": True}
+        ) as connect:
+            result = quick_settings.connect_network(store, "CopperNet", "s3cret-pass")
+        self.assertTrue(result["connected"])
+        connect.assert_called_once_with("CopperNet", "s3cret-pass", interface="wlan0")
+        with mock.patch.object(
+            network, "connect_wifi", return_value={"connected": True}
+        ) as connect:
+            quick_settings.connect_network(store, "OpenCafe", None)
+        connect.assert_called_once_with("OpenCafe", None, interface="wlan0")
+        with mock.patch.object(
+            network, "disconnect_wifi", return_value={"connected": False}
+        ) as disconnect:
+            quick_settings.disconnect_network(store)
+        disconnect.assert_called_once_with("wlan0")
+
+    def test_actions_delegate_to_backends(self) -> None:
+        store = self._store()
+        store.set("idle.default_minutes", 20)
+        with mock.patch.object(network, "set_wifi_enabled", return_value={"wifi_enabled": True}) as fn:
+            quick_settings.set_wifi(store, True)
+            fn.assert_called_once_with(True)
+        with mock.patch.object(
+            bluetooth, "set_bluetooth_power", return_value={"powered": True}
+        ) as fn:
+            quick_settings.set_bluetooth(store, True)
+            fn.assert_called_once_with(True)
+        with mock.patch.object(desktop_services, "set_dnd", return_value={"dnd": True}) as fn:
+            quick_settings.set_dnd(store, True)
+            fn.assert_called_once_with(True)
+        with mock.patch.object(
+            desktop_services, "idle_status", return_value=desktop_services.IdleState(True, False)
+        ), mock.patch.object(
+            desktop_services, "start_idle_inhibitor", return_value={"active": True}
+        ) as start, mock.patch.object(
+            desktop_services, "stop_idle_inhibitor", return_value={"active": False}
+        ) as stop:
+            quick_settings.set_idle(store, True)
+            start.assert_called_once_with(20)
+            quick_settings.set_idle(store, False)
+            stop.assert_called_once_with()
+        with mock.patch.object(
+            desktop_services,
+            "idle_status",
+            return_value=desktop_services.IdleState(False, False, detail="no systemd-inhibit"),
+        ):
+            with self.assertRaises(CopperError) as caught:
+                quick_settings.set_idle(store, True)
+        self.assertEqual(caught.exception.code, "idle-unavailable")
+        with mock.patch.object(
+            hardware, "cycle_power_profile", return_value={"profile": "performance"}
+        ) as fn:
+            quick_settings.cycle_power(store)
+            fn.assert_called_once_with()
+        with mock.patch.object(hardware, "set_brightness", return_value={"target": 75}) as fn:
+            quick_settings.set_brightness(store, 75)
+            fn.assert_called_once_with(75)
+        with mock.patch.object(audio, "set_volume", return_value={"changed": "volume"}) as fn:
+            quick_settings.set_volume(store, 35)
+            fn.assert_called_once_with(35)
+        with mock.patch.object(audio, "toggle_mute", return_value={"changed": "mute"}) as fn:
+            quick_settings.toggle_mute(store)
+            fn.assert_called_once_with()
+        with mock.patch.object(session, "open_panel", return_value={"pid": 1}) as fn:
+            quick_settings.open_control_centre(store)
+            fn.assert_called_once_with()
+        with mock.patch.object(session, "open_desktop_settings", return_value={"pid": 2}) as fn:
+            quick_settings.open_settings(store)
+            fn.assert_called_once_with()
+
+    def test_stylesheet_follows_active_theme_and_falls_back(self) -> None:
+        store = self._store()
+        default_css = quick_settings.build_stylesheet(store)
+        self.assertIn("#7aa2f7", default_css)
+        self.assertIn("rgba(26, 27, 38, 0.98)", default_css)
+        self.assertIn("JetBrains Mono", default_css)
+        self.assertIn("window.qs-window", default_css)
+        self.assertIn("button.qs-tile.active", default_css)
+        self.assertIn(".qs-switch:checked", default_css)
+        self.assertIn("button.qs-network-row.connected", default_css)
+        self.assertIn("-GtkWidget-selection-background-color:", default_css)
+        self.assertIn("-GtkWidget-selection-color:", default_css)
+        for line in default_css.splitlines():
+            stripped = line.strip()
+            # GTK 3 rejects the whole stylesheet when these are missing the
+            # -GtkWidget- prefix, which silently falls back to default theming.
+            if stripped.startswith(("selection-background-color:", "selection-color:")):
+                self.fail(f"invalid GTK 3 CSS property: {stripped}")
+        self.assertNotIn("__", default_css)
+        self.assertEqual(default_css.count("{"), default_css.count("}"))
+
+        store.set("theme.id", "catppuccin-mocha")
+        ident, roles = quick_settings.resolve_theme(store)
+        self.assertEqual(ident, "catppuccin-mocha")
+        self.assertEqual(roles["copper_accent"].lower(), "#89b4fa")
+        cat_css = quick_settings.build_stylesheet(store)
+        self.assertIn("#89b4fa", cat_css)
+        self.assertIn("rgba(30, 30, 46, 0.98)", cat_css)
+        self.assertNotIn("#7aa2f7", cat_css)
+
+        with mock.patch.object(themes, "current_theme_id", return_value="does-not-exist"):
+            ident, roles = quick_settings.resolve_theme(store)
+        self.assertEqual(ident, "tokyo-night")
+        self.assertEqual(roles["copper_accent"], "#7aa2f7")
+        with mock.patch.object(
+            themes, "current_theme_id", side_effect=RuntimeError("broken")
+        ), mock.patch.object(themes, "get_theme", side_effect=RuntimeError("broken")):
+            ident, roles = quick_settings.resolve_theme(store)
+        self.assertEqual(ident, "tokyo-night")
+        self.assertEqual(roles["copper_accent"], "#7aa2f7")
+        self.assertEqual(roles["copper_bg"], "#1a1b26")
+        css = quick_settings.build_stylesheet(store)
+        self.assertNotIn("__", css)
+        self.assertEqual(css.count("{"), css.count("}"))
+
+    def test_gtk_module_imports_without_gi(self) -> None:
+        self.assertFalse(hasattr(quick_settings_gtk, "Gtk"))
+        self.assertTrue(callable(quick_settings_gtk.launch))
+        self.assertIs(quick_settings_gtk.model, quick_settings)
+        self.assertNotIn("gi", sys.modules)
+
+    def test_gtk_view_applies_initial_snapshot_and_shows_dynamic_children(self) -> None:
+        source = (
+            SUITE / "lib" / "copper_desktop" / "quick_settings_gtk.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        methods = {
+            node.name: node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+        def is_self_call(stmt: ast.stmt, attr: str) -> bool:
+            return (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == attr
+                and isinstance(stmt.value.func.value, ast.Name)
+                and stmt.value.func.value.id == "self"
+            )
+
+        build = methods["_build_window"]
+        final = build.body[-1]
+        self.assertTrue(
+            is_self_call(final, "_apply_snapshot"),
+            "QuickSettingsView must render the initial snapshot during construction",
+        )
+        self.assertEqual(len(final.value.args), 1)
+        self.assertIsInstance(final.value.args[0], ast.Name)
+        self.assertEqual(final.value.args[0].id, "snapshot")
+
+        for name in ("_render_wifi_list", "_pack_empty_state"):
+            statements = methods[name].body
+            call = statements[-1]
+            self.assertTrue(
+                isinstance(call, ast.Expr)
+                and isinstance(call.value, ast.Call)
+                and isinstance(call.value.func, ast.Attribute)
+                and call.value.func.attr == "show_all",
+                f"{name} must call show_all on wifi_list after adding children",
+            )
+            target = call.value.func.value
+            self.assertIsInstance(target, ast.Attribute)
+            self.assertEqual(target.attr, "wifi_list")
+            self.assertIsInstance(target.value, ast.Name)
+            self.assertEqual(target.value.id, "self")
+
+    def _bare_view(self) -> tuple[quick_settings_gtk.QuickSettingsView, list]:
+        view = object.__new__(quick_settings_gtk.QuickSettingsView)
+        view._closed = False
+        view._connect_busy = False
+        view._wifi_busy = False
+        view._selected_ssid = None
+        view._password_entry = None
+        view._connect_button = None
+        view._connect_ssid = None
+        view._syncing = False
+        view.snapshot = self._base_snapshot()
+        view.settings = self._store()
+        calls: list = []
+
+        class FakeWidget:
+            def __init__(self) -> None:
+                self.sensitive = True
+
+            def set_sensitive(self, value: bool) -> None:
+                self.sensitive = bool(value)
+                calls.append(("sensitive", self.sensitive))
+
+        view.refresh_button = FakeWidget()
+        view.wifi_switch = FakeWidget()
+        view._render_wifi_list = lambda: calls.append("render")
+        view._clear_form_refs = lambda: calls.append("clear")
+        view._apply_snapshot = lambda snapshot: calls.append(("apply", snapshot))
+        view._start_scan = lambda: calls.append("scan")
+
+        def set_status(text: str, *, error: bool = False) -> None:
+            calls.append(("status", text, error))
+
+        view._set_wifi_status = set_status
+        view._run_async = lambda work, *, on_success=None, on_error=None: calls.append(
+            ("async", work, on_success, on_error)
+        )
+        return view, calls
+
+    def test_connect_keeps_busy_until_snapshot_refresh_and_handles_failure(self) -> None:
+        view, calls = self._bare_view()
+        entry = quick_settings.WifiEntry("Home", 70, "WPA2", False)
+        new_snapshot = self._base_snapshot()
+        view._begin_connect(entry, "secret", None)
+        self.assertTrue(view._connect_busy)
+        self.assertFalse(view.wifi_switch.sensitive)
+        self.assertFalse(view.refresh_button.sensitive)
+        connect_async = [item for item in calls if item[0] == "async"]
+        self.assertEqual(len(connect_async), 1)
+        connect_async[0][2]({"connected": True})
+        # Still busy while collect_snapshot is in flight.
+        self.assertTrue(view._connect_busy)
+        refresh_async = [item for item in calls if item[0] == "async"]
+        self.assertEqual(len(refresh_async), 2)
+        refresh_async[1][2](new_snapshot)
+        self.assertFalse(view._connect_busy)
+        self.assertIs(view.snapshot, new_snapshot)
+        self.assertIn(("status", "Connected to Home", False), calls)
+        self.assertIn("scan", calls)
+
+        failing, fail_calls = self._bare_view()
+        failing._begin_connect(entry, None, None)
+        first = [item for item in fail_calls if item[0] == "async"][0]
+        first[2]({"connected": True})
+        refresh = [item for item in fail_calls if item[0] == "async"][1]
+        refresh[3](RuntimeError("snapshot boom"))
+        self.assertFalse(failing._connect_busy)
+        self.assertTrue(
+            any(
+                item[0] == "status" and "snapshot boom" in item[1] and item[2] is True
+                for item in fail_calls
+            )
+        )
+
+    def test_disconnect_keeps_busy_until_snapshot_refresh_and_handles_failure(self) -> None:
+        view, calls = self._bare_view()
+        disconnect_button = mock.Mock()
+        new_snapshot = self._base_snapshot()
+        view._on_disconnect_clicked(disconnect_button)
+        self.assertTrue(view._connect_busy)
+        disconnect_button.set_sensitive.assert_called_once_with(False)
+        self.assertFalse(view.wifi_switch.sensitive)
+        disconnects = [item for item in calls if item[0] == "async"]
+        self.assertEqual(len(disconnects), 1)
+        disconnects[0][2]({"connected": False})
+        self.assertTrue(view._connect_busy)
+        refreshes = [item for item in calls if item[0] == "async"]
+        self.assertEqual(len(refreshes), 2)
+        refreshes[1][2](new_snapshot)
+        self.assertFalse(view._connect_busy)
+        self.assertIs(view.snapshot, new_snapshot)
+        self.assertIn(("status", "Disconnected", False), calls)
+        self.assertIn("scan", calls)
+
+        failing, fail_calls = self._bare_view()
+        failing._on_disconnect_clicked(mock.Mock())
+        failure = [item for item in fail_calls if item[0] == "async"][0]
+        failure[3](RuntimeError("disconnect failed"))
+        self.assertFalse(failing._connect_busy)
+        self.assertTrue(
+            any(
+                item[0] == "status" and "disconnect failed" in item[1] and item[2] is True
+                for item in fail_calls
+            )
+        )
+
+    def test_wifi_switch_is_ignored_while_connect_busy(self) -> None:
+        view, calls = self._bare_view()
+        view._connect_busy = True
+        synced: list[bool] = []
+        view._sync_switch = lambda: synced.append(True)
+        view._on_wifi_switch(view.wifi_switch, None)
+        self.assertEqual(synced, [True])
+        self.assertFalse(any(item[0] == "async" for item in calls))
+
+    def test_slider_writer_debounces_and_serialises_writes(self) -> None:
+        class FakeGLib:
+            def __init__(self) -> None:
+                self.next_id = 1
+                self.timers: dict[int, tuple[int, object]] = {}
+
+            def timeout_add(self, delay: int, callback) -> int:
+                ident = self.next_id
+                self.next_id += 1
+                self.timers[ident] = (delay, callback)
+                return ident
+
+            def source_remove(self, ident: int) -> bool:
+                return self.timers.pop(ident, None) is not None
+
+            def fire(self) -> None:
+                pending = list(self.timers.items())
+                self.timers.clear()
+                for _ident, (_delay, callback) in pending:
+                    callback()
+
+        glib = FakeGLib()
+        calls: list[tuple[int, object]] = []
+
+        def apply(value: int, done) -> None:
+            calls.append((value, done))
+
+        writer = quick_settings_gtk._SliderWriter(glib, 250, apply)
+        writer.schedule(10)
+        writer.schedule(25)
+        self.assertEqual(len(glib.timers), 1)
+        self.assertEqual(list(glib.timers.values())[0][0], 250)
+        glib.fire()
+        self.assertEqual([value for value, _done in calls], [25])
+        self.assertTrue(writer.busy)
+        self.assertFalse(writer.idle)
+
+        writer.schedule(40)
+        self.assertEqual(glib.timers, {})
+        calls[0][1](None)
+        self.assertEqual(len(glib.timers), 1)
+        glib.fire()
+        self.assertEqual([value for value, _done in calls], [25, 40])
+        calls[1][1](None)
+        self.assertTrue(writer.idle)
+
+        writer.schedule(50)
+        writer.cancel()
+        self.assertTrue(writer.idle)
+        self.assertEqual(glib.timers, {})
+        writer.schedule(60)
+        self.assertEqual(glib.timers, {})
+
+    def test_niri_overlay_rule_matches_window_size(self) -> None:
+        rule_path = (
+            REPO
+            / "iso"
+            / "rootfs-overlay"
+            / "usr"
+            / "share"
+            / "copper"
+            / "niri-overlay"
+            / ".config"
+            / "niri"
+            / "copper-tweaks.kdl"
+        )
+        text = rule_path.read_text(encoding="utf-8")
+        anchor = text.index('match app-id=r#"^copper-quick-settings$"#')
+        rule = text[anchor:anchor + 420]
+        self.assertIn("open-floating true", rule)
+        self.assertIn(f"fixed {quick_settings.WINDOW_WIDTH};", rule)
+        self.assertIn(f"fixed {quick_settings.WINDOW_HEIGHT};", rule)
+        self.assertIn('default-floating-position x=-12 y=8 relative-to="top-right"', rule)
+        self.assertIn("opacity 1.0", rule)
+        self.assertLess(text.index("opacity 0.94"), anchor)
+
+
+class SessionQuickSettingsTests(IsolatedEnvTestCase):
+    def test_close_window_argument_validation(self) -> None:
+        self.assertEqual(session._validate_action_arguments("close-window", []), [])
+        self.assertEqual(
+            session._validate_action_arguments("close-window", ["--id", "42"]),
+            ["--id", "42"],
+        )
+        invalid = (
+            ["--id"],
+            ["--id", "0"],
+            ["--id", "-1"],
+            ["--id", "abc"],
+            ["--id", "1" * 13],
+            ["--id", "42", "extra"],
+            ["--window", "42"],
+            ["42"],
+            ["--id", "4;rm"],
+        )
+        for args in invalid:
+            with self.subTest(args=args):
+                with self.assertRaises(session.SessionError) as caught:
+                    session._validate_action_arguments("close-window", args)
+                self.assertEqual(caught.exception.code, "invalid-action-args")
+
+    def test_niri_action_builds_close_window_command(self) -> None:
+        ok = CommandResult(("niri",), 0, stdout="")
+        with mock.patch.object(session, "have", return_value=True), mock.patch.object(
+            session, "run", return_value=ok
+        ) as runner:
+            result = session.niri_action("close-window", ["--id", "42"])
+        self.assertEqual(
+            runner.call_args.args[0],
+            ["niri", "msg", "action", "close-window", "--id", "42"],
+        )
+        self.assertEqual(result["arguments"], ["--id", "42"])
+        with mock.patch.object(session, "have", return_value=True), mock.patch.object(
+            session, "run", return_value=ok
+        ) as runner:
+            session.niri_action("close-window")
+        self.assertEqual(
+            runner.call_args.args[0],
+            ["niri", "msg", "action", "close-window"],
+        )
+        with mock.patch.object(session, "have", return_value=True), mock.patch.object(
+            session, "run", return_value=ok
+        ) as runner:
+            with self.assertRaises(session.SessionError):
+                session.niri_action("close-window", ["--id", "0"])
+            runner.assert_not_called()
+
+    def test_list_windows_parses_and_ignores_malformed_entries(self) -> None:
+        payload = [
+            {"id": 1, "title": "term", "app_id": "foot", "workspace_id": 2, "is_floating": False, "is_focused": False},
+            {"id": 7, "title": "Quick Settings", "app_id": "copper-quick-settings", "is_floating": True, "is_focused": False},
+            None,
+            "not-a-window",
+            {"id": True, "app_id": "copper-quick-settings"},
+            {"id": 2, "title": "bad\nline", "app_id": "x\x1b[31m", "workspace_id": 2},
+        ]
+        with mock.patch.object(session, "niri_json", return_value=payload):
+            windows = session.list_windows()
+        self.assertEqual([window.id for window in windows], [1, 7, None, 2])
+        self.assertEqual(windows[1].app_id, "copper-quick-settings")
+        self.assertTrue(windows[1].floating)
+        self.assertNotIn("\n", windows[-1].title)
+        self.assertNotIn("\x1b", windows[-1].app_id)
+        for reply in (None, {"windows": []}, "windows", 5):
+            with mock.patch.object(session, "niri_json", return_value=reply):
+                self.assertEqual(session.list_windows(), [])
+
+    def test_toggle_closes_existing_quick_settings_window(self) -> None:
+        payload = [
+            {"id": 1, "title": "term", "app_id": "foot"},
+            {"id": 7, "title": "Quick Settings", "app_id": "copper-quick-settings", "is_floating": True, "is_focused": False},
+            {"id": 9, "title": "Quick Settings", "app_id": "copper-quick-settings", "is_floating": True, "is_focused": True},
+            {"id": 0, "title": "Broken", "app_id": "copper-quick-settings"},
+        ]
+        with mock.patch.object(session, "niri_json", return_value=payload), mock.patch.object(
+            session, "niri_action", return_value={"detail": ""}
+        ) as action, mock.patch.object(session, "spawn_detached") as spawn:
+            result = session.toggle_quick_settings()
+        action.assert_called_once_with("close-window", ["--id", "9"])
+        spawn.assert_not_called()
+        self.assertEqual(result["state"], "closed")
+        self.assertEqual(result["action"], "quick-settings")
+        self.assertEqual(result["window"]["id"], 9)
+
+    def test_toggle_opens_when_absent_and_errors_when_launcher_missing(self) -> None:
+        launcher = self.tmp / "bin" / "copper-quick-settings"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        with mock.patch.object(session, "niri_json", return_value=[]), mock.patch.object(
+            session, "suite_bin", return_value=launcher
+        ), mock.patch.object(session, "spawn_detached", return_value=4242) as spawn:
+            result = session.toggle_quick_settings()
+        spawn.assert_called_once_with([str(launcher)])
+        self.assertEqual(result["state"], "opened")
+        self.assertEqual(result["pid"], 4242)
+        self.assertEqual(result["argv"], [str(launcher)])
+        self.assertEqual(result["action"], "quick-settings")
+
+        with mock.patch.object(session, "niri_json", return_value=[]), mock.patch.object(
+            session, "suite_bin", return_value=self.tmp / "missing"
+        ), mock.patch.object(session, "spawn_detached") as spawn:
+            with self.assertRaises(session.SessionError) as caught:
+                session.toggle_quick_settings()
+        self.assertEqual(caught.exception.code, "missing-suite")
+        spawn.assert_not_called()
+
+    def test_quick_settings_action_is_dispatched(self) -> None:
+        self.assertIn("quick-settings", actions.ACTIONS)
+        self.assertTrue(actions.is_available("quick-settings"))
+        expected = {"action": "quick-settings", "state": "opened", "pid": 99}
+        with mock.patch.object(session, "toggle_quick_settings", return_value=expected) as toggle:
+            outcome = actions.run_action(
+                "quick-settings", settings=Settings(self.tmp / "settings.json"), notify_failure=False
+            )
+        toggle.assert_called_once_with()
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(outcome["action"], "quick-settings")
+        self.assertEqual(outcome["result"], expected)
+
 
 # ---------------------------------------------------------------------------
 # Panel and hotkeys
@@ -1725,6 +2627,9 @@ class SkeletonHygieneTests(unittest.TestCase):
             "copper-desktop/bin/copper-hub",
             "copper-desktop/bin/copper-panel",
             "copper-desktop/bin/copper-waybar",
+            "copper-desktop/bin/copper-quick-settings",
+            "copper-desktop/lib/copper_desktop/quick_settings.py",
+            "copper-desktop/lib/copper_desktop/quick_settings_gtk.py",
         )
         for rel in required:
             with self.subTest(rel=rel):

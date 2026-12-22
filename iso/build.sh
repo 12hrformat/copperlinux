@@ -2335,8 +2335,10 @@ build_niri() {
       swaync/config.json swaync/style.css swaync/colors.css \
       fuzzel/fuzzel.ini kitty/kitty.conf foot/foot.ini \
       copper-desktop/bin/copper-hub copper-desktop/bin/copper-panel \
-      copper-desktop/bin/copper-waybar \
-      copper-desktop/lib/copper_desktop/core.py; do
+      copper-desktop/bin/copper-waybar copper-desktop/bin/copper-quick-settings \
+      copper-desktop/lib/copper_desktop/core.py \
+      copper-desktop/lib/copper_desktop/quick_settings.py \
+      copper-desktop/lib/copper_desktop/quick_settings_gtk.py; do
     [ -e "$TGT/usr/share/copper/niri-skel/.config/$_niri_rel" ] \
       || _niri_missing="$_niri_missing $_niri_rel"
   done
@@ -2684,8 +2686,11 @@ build_niri() {
            usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-hub \
            usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-panel \
            usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-waybar \
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-quick-settings \
            usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/cli.py \
-           usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/core.py; do
+           usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/core.py \
+           usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/quick_settings.py \
+           usr/share/copper/niri-skel/.config/copper-desktop/lib/copper_desktop/quick_settings_gtk.py; do
     if [ ! -e "$TGT/$f" ]; then
       echo "niri: $f did not arrive from the packages" >&2
       exit 1
@@ -2704,7 +2709,8 @@ build_niri() {
            usr/share/copper/niri-skel/.config/waybar/scripts/window.sh \
            usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-hub \
            usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-panel \
-           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-waybar; do
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-waybar \
+           usr/share/copper/niri-skel/.config/copper-desktop/bin/copper-quick-settings; do
     if [ ! -x "$TGT/$f" ]; then
       echo "niri: $f is not executable; the session would silently skip it" >&2
       exit 1
@@ -4632,9 +4638,11 @@ build_iso() {
            swaync/config.json swaync/style.css swaync/colors.css \
            fuzzel/fuzzel.ini kitty/kitty.conf foot/foot.ini \
            copper-desktop/bin/copper-hub copper-desktop/bin/copper-panel \
-           copper-desktop/bin/copper-waybar \
+           copper-desktop/bin/copper-waybar copper-desktop/bin/copper-quick-settings \
            copper-desktop/README.md \
            copper-desktop/lib/copper_desktop/cli.py \
+           copper-desktop/lib/copper_desktop/quick_settings.py \
+           copper-desktop/lib/copper_desktop/quick_settings_gtk.py \
            copper-desktop/lib/copper_desktop/themes.py; do
     if [ ! -s "$ex/niri-config/$f" ]; then
       echo "iso: the niri skeleton in the ISO has no $f" >&2
