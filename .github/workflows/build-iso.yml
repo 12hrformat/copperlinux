@@ -213,23 +213,49 @@ jobs:
           sudo apt-get install -y busybox
           busybox ash -n iso/rootfs-overlay/usr/bin/ingot
 
-      - name: Install QEMU
-        run: sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
 
-      - name: Boot the default ISO
-        run: ./tests/boot-gate.sh iso/out/copper.iso
-
-      - name: Boot the ISO through UEFI USB firmware
-        run: bash tests/usb-uefi-gate.sh iso/out/copper.iso
-
-      - name: Boot the ISO from USB mass storage
-        run: ./tests/boot-gate.sh --usb iso/out/copper.iso
-
-      - name: Find SCSI persistence
-        run: ./tests/boot-gate.sh --scsi iso/out/copper.iso
-
-      - name: Boot the default ISO to the wizard
-        run: ./tests/boot-gate.sh --serial iso/out/copper.iso
-
-      - name: Boot systemd as the only PID 1
-        run: ./tests/boot-gate.sh --systemd iso/out/copper.iso
+  boot:
+    name: Boot (${{ matrix.mode }})
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [grub, uefi-usb, usb, scsi, serial, systemd]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: copper-iso
+          path: boot-image
+      - name: Assemble ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd boot-image
+          if [[ ! -f copper.iso ]]; then
+            sha256sum -c copper.iso.parts.sha256
+            cat copper.iso.part-* > copper.iso
+          fi
+          sha256sum -c copper.iso.sha256
+      - name: Install boot tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso e2fsprogs
+      - name: Run boot check
+        env:
+          MODE: ${{ matrix.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == uefi-usb ]]; then
+            bash tests/usb-uefi-gate.sh boot-image/copper.iso
+          else
+            tests/boot-gate.sh "--$MODE" boot-image/copper.iso
+          fi
