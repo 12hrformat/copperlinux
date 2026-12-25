@@ -115,6 +115,34 @@ check_lsm "landlock second is rejected" bad 'CONFIG_LSM="yama,landlock"'
 check_lsm "landlock alone without yama is accepted" ok 'CONFIG_LSM="landlock"'
 check_lsm "landlock first with other LSMs is accepted" ok 'CONFIG_LSM="landlock,lockdown,yama"'
 
+# ---- 2c. simulated Wi-Fi drivers must not be built ------------------------
+# mac80211_hwsim and virt_wifi create fake WLANs; userspace must only ever
+# see real hardware.  Both built-in (=y) and module (=m) forms are rejected.
+for sim in MAC80211_HWSIM VIRT_WIFI; do
+    for val in y m; do
+        c="$TMP/sim-$sim-$val.config"
+        cp "$complete" "$c"
+        printf 'CONFIG_%s=%s\n' "$sim" "$val" >> "$c"
+        if out=$(require_kernel_config "$c" 2>&1); then
+            bad "CONFIG_$sim=$val is rejected" "the function accepted a simulated Wi-Fi driver"
+        elif printf '%s' "$out" | grep -q "$sim"; then
+            ok "CONFIG_$sim=$val is rejected, and named"
+        else
+            bad "CONFIG_$sim=$val is rejected, and named" "rejected but did not name it: $out"
+        fi
+    done
+    for line in "CONFIG_${sim}=n" "# CONFIG_${sim} is not set"; do
+        c="$TMP/sim-$sim-off.config"
+        cp "$complete" "$c"
+        printf '%s\n' "$line" >> "$c"
+        if out=$(require_kernel_config "$c" 2>&1); then
+            ok "disabled simulated driver ($line) is accepted"
+        else
+            bad "disabled simulated driver ($line) is accepted" "$out"
+        fi
+    done
+done
+
 # ---- 3. a file that is not a config at all is rejected, not crashed on ------
 : > "$TMP/empty.config"
 if out=$(require_kernel_config "$TMP/empty.config" 2>&1); then
@@ -135,6 +163,9 @@ for cls in DEVTMPFS OVERLAY_FS EXT4_FS \
            SWAP ZRAM ZSMALLOC \
            NET INET E1000 VIRTIO_NET \
            WLAN CFG80211 MAC80211 RFKILL \
+           FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
+           FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
+           MT7921E RTW89 RTW89_PCI RTW89_8852BE \
            SOUND SND SND_ENS1370 SND_ENS1371 SND_AC97_CODEC SND_USB_AUDIO \
            NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS \
            CGROUPS CGROUP_BPF BPF BPF_SYSCALL SECURITY SECURITY_LANDLOCK ; do
@@ -151,6 +182,44 @@ if grep -Fq 'find "$KD/drivers/net/wireless"' "$BUILD" && grep -Fq '(menuconfig|
     ok "wireless driver groups and symbols are discovered from Kconfig"
 else
     bad "wireless driver groups and symbols are discovered from Kconfig"
+fi
+
+# ---- 4. compressed firmware and real PCI drivers are requested -------------
+# Symbol assertions catch olddefconfig dropping them, but the enable flags
+# must also be present so a default-off symbol is not silently left unset.
+if grep -Fq -- '--enable FW_LOADER --enable FW_LOADER_COMPRESS \' "$BUILD" \
+   && grep -Fq -- '--enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD \' "$BUILD"; then
+    ok "the kernel flags enable compressed firmware loading (.xz and .zst)"
+else
+    bad "the kernel flags enable compressed firmware loading (.xz and .zst)" \
+        "missing FW_LOADER_COMPRESS flags in iso/build.sh"
+fi
+if grep -Fq -- '--enable MT7921E --enable RTW89 --enable RTW89_PCI --enable RTW89_8852BE \' "$BUILD"; then
+    ok "the kernel flags enable the MediaTek MT7921 and Realtek rtw89 PCI drivers"
+else
+    bad "the kernel flags enable the MediaTek MT7921 and Realtek rtw89 PCI drivers" \
+        "missing real PCI driver flags in iso/build.sh"
+fi
+
+# ---- 5. simulated drivers are pruned and explicitly disabled ---------------
+# The Kconfig discovery walks drivers/net/wireless; excluding virtual/ keeps
+# mac80211_hwsim and virt_wifi out of the generated enable list.  Explicit
+# --disable flags before and after discovery keep them off even if a future
+# default or discovery bug requests them.
+prune_count=$(grep -Fc -- '-path "$KD/drivers/net/wireless/virtual" -prune -o \' "$BUILD" || true)
+if [ "$prune_count" -eq 2 ]; then
+    ok "both wireless Kconfig discovery walks prune drivers/net/wireless/virtual"
+else
+    bad "both wireless Kconfig discovery walks prune drivers/net/wireless/virtual" \
+        "found $prune_count prune expressions, expected 2"
+fi
+disable_count=$(grep -Fc -- '--disable MAC80211_HWSIM --disable VIRT_WIFI' "$BUILD" || true)
+if [ "$disable_count" -ge 2 ] \
+   && grep -Fq 'scripts/config --disable MAC80211_HWSIM --disable VIRT_WIFI' "$BUILD"; then
+    ok "simulated Wi-Fi drivers are disabled in flags and again after discovery"
+else
+    bad "simulated Wi-Fi drivers are disabled in flags and again after discovery" \
+        "found $disable_count disable occurrences"
 fi
 
 echo

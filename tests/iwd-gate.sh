@@ -235,6 +235,41 @@ has "$BUILD" 'CRYPTO_USER_API_HASH CRYPTO_USER_API_SKCIPHER' \
 has "$BUILD" 'kernel: crypto needed by iwd did not survive olddefconfig' \
     "the build fails loudly if iwd crypto is dropped"
 
+echo "iwd: built-in wireless firmware reaches the initramfs"
+
+has "$BUILD" 'python3 "$ROOT/wifi-firmware.py"' \
+    "the initramfs build runs the firmware staging helper"
+has "$BUILD" '--modinfo "$MODINFO"' \
+    "the helper reads the freshly built kernel's modules.builtin.modinfo"
+has "$BUILD" '--firmware-root "$TGT/lib/firmware"' \
+    "the helper searches the rootfs /lib/firmware tree"
+has "$BUILD" '--firmware-root "$TGT/usr/lib/firmware"' \
+    "the helper also searches /usr/lib/firmware"
+has "$BUILD" '--dest "$INITRD/lib/firmware"' \
+    "the helper writes firmware into the initramfs"
+has "$BUILD" 'require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs" --intel' \
+    "the initramfs asserts the wireless firmware payload before packing"
+has "$BUILD" 'require_wifi_firmware_payload "$TGT/lib/firmware" "iso" --intel' \
+    "the ISO stage asserts the wireless firmware payload"
+has "$BUILD" '--enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD' \
+    "the kernel enables compressed firmware loading for Noble's .zst/.xz files"
+has "$BUILD" 'FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC' \
+    "the kernel config guard asserts the compressed firmware decompressors"
+has "$BUILD" '--disable MAC80211_HWSIM --disable VIRT_WIFI' \
+    "the kernel disables the simulated Wi-Fi drivers"
+
+firmware_present() { # firmware_present <root> <relative-name>
+    fp_root=$1 fp_rel=$2
+    for fp_base in "$fp_root/lib/firmware" "$fp_root/usr/lib/firmware"; do
+        for fp_suffix in "" .zst .xz; do
+            if [ -s "$fp_base/$fp_rel$fp_suffix" ]; then
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
 root=
 if [ $# -gt 0 ]; then
     if [ "$1" != --root ] || [ $# -ne 2 ]; then
@@ -301,12 +336,20 @@ if [ $# -gt 0 ]; then
     else
         bad "the staged image has iwd and EAD state directories"
     fi
-    if [ -s "$root/lib/firmware/regulatory.db" ] \
-       || [ -s "$root/usr/lib/firmware/regulatory.db" ]; then
-        ok "the staged image has a non-empty regulatory.db"
-    else
-        bad "the staged image has a non-empty regulatory.db"
-    fi
+    for fw_name in regulatory.db regulatory.db.p7s \
+        mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin \
+        mediatek/WIFI_RAM_CODE_MT7922_1.bin \
+        mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin \
+        mediatek/WIFI_RAM_CODE_MT7961_1.bin \
+        mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin \
+        mediatek/WIFI_RAM_CODE_MT7961_1a.bin \
+        rtw89/rtw8852b_fw-1.bin; do
+        if firmware_present "$root" "$fw_name"; then
+            ok "the staged image has $fw_name (raw, .zst or .xz)"
+        else
+            bad "the staged image has $fw_name (raw, .zst or .xz)"
+        fi
+    done
 fi
 
 if [ "$fails" -ne 0 ]; then

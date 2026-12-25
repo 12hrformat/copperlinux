@@ -361,7 +361,13 @@ cand_uuid() { [ -f "$state/cand_uuid" ] && cat "$state/cand_uuid" || :; }
 cand_name() { [ -f "$state/cand_name" ] && cat "$state/cand_name" || :; }
 case "$*" in
     'radio wifi on') exit 0 ;;
-    '-t -f DEVICE,TYPE device status') echo 'wlan0:wifi'; exit 0 ;;
+    '-t -f DEVICE,TYPE device status')
+        if [ -n "${NM_STATUS_FILE:-}" ] && [ -f "$NM_STATUS_FILE" ]; then
+            cat "$NM_STATUS_FILE"
+        else
+            echo 'wlan0:wifi'
+        fi
+        exit 0 ;;
     '-t -f NAME connection show') names; exit 0 ;;
     '-t -f UUID,NAME connection show')
         if [ -f "$state/old_uuid" ]; then
@@ -437,8 +443,20 @@ run_wifi() {
         NM_RENAME_OLD_RC="${NM_RENAME_OLD_RC:-0}" NM_RESTORE_OLD_RC="${NM_RESTORE_OLD_RC:-0}" \
         NM_DELETE_RC="${NM_DELETE_RC:-0}" AUTH_CLEAR_RC="${AUTH_CLEAR_RC:-0}" \
         AUTH_ALLOW_RC="${AUTH_ALLOW_RC:-0}" \
+        COPPER_SYSFS_NET="${COPPER_SYSFS_NET:-}" \
+        NM_STATUS_FILE="${NM_STATUS_FILE:-}" \
         timeout 20 sh "$WIFI" >"$TMP/wifi.out" 2>"$TMP/wifi.err"
 }
+
+# Fixture sysfs for real-vs-simulated adapter selection in the live script.
+HSYS="$TMP/hotspot-sysfs"
+mkdir -p "$HSYS/class/net/wlan0" "$HSYS/class/net/wlan1" \
+    "$HSYS/devices/pci0000:00/0000:00:14.3/net/wlan0" \
+    "$HSYS/devices/virtual/net/wlan1"
+ln -s "$HSYS/devices/pci0000:00/0000:00:14.3/net/wlan0" "$HSYS/class/net/wlan0/device"
+ln -s "$HSYS/devices/virtual/net/wlan1" "$HSYS/class/net/wlan1/device"
+printf 'wlan1:wifi\nwlan0:wifi\n' > "$TMP/nm-virtual-first"
+printf 'wlan1:wifi\n' > "$TMP/nm-virtual-only"
 
 wifi_runtime=0
 if as_root true >/dev/null 2>&1; then wifi_runtime=1; fi
@@ -555,6 +573,38 @@ password123
         fi
     else
         bad "a failed replacement restores the old hotspot name"
+    fi
+
+    if COPPER_SYSFS_NET="$HSYS/class/net" NM_STATUS_FILE="$TMP/nm-virtual-first" \
+        run_wifi '2
+CopperTest
+password123
+5
+'; then
+        if grep -q '^Copper Wi-Fi on wlan0$' "$TMP/wifi.out" \
+           && grep -q 'ifname wlan0' "$NM_LOG" \
+           && grep -q '^allow wlan0$' "$AUTH_LOG" \
+           && ! grep -q 'wlan1' "$AUTH_LOG"; then
+            ok "copper-wifi picks the physical radio when a virtual WLAN is listed first"
+        else
+            bad "copper-wifi picks the physical radio when a virtual WLAN is listed first" \
+                "out=$(tr '\n' '|' < "$TMP/wifi.out") nm=$(cat "$NM_LOG") auth=$(cat "$AUTH_LOG")"
+        fi
+    else
+        bad "copper-wifi picks the physical radio when a virtual WLAN is listed first" \
+            "rc=$? err=$(cat "$TMP/wifi.err") out=$(tr '\n' '|' < "$TMP/wifi.out")"
+    fi
+
+    if COPPER_SYSFS_NET="$HSYS/class/net" NM_STATUS_FILE="$TMP/nm-virtual-only" \
+        run_wifi '5
+'; then
+        bad "copper-wifi refuses a virtual-only WLAN list" \
+            "script succeeded: $(tr '\n' '|' < "$TMP/wifi.out")"
+    elif grep -q 'No Wi-Fi adapter is available' "$TMP/wifi.out"; then
+        ok "copper-wifi refuses a virtual-only WLAN list"
+    else
+        bad "copper-wifi refuses a virtual-only WLAN list" \
+            "out=$(tr '\n' '|' < "$TMP/wifi.out") err=$(cat "$TMP/wifi.err")"
     fi
 
     if run_wifi '2

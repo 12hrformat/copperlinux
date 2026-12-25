@@ -307,6 +307,59 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/wifi-firmware-gate.sh: real radio firmware reaches the initramfs ---"
+# Rootless: exercises the staging helper against fixture firmware trees and
+# checks the kernel/initramfs/ISO wiring.
+if ! command -v python3 >/dev/null 2>&1; then
+    record wifi-firmware-gate.sh skipped "no python3 on this host"
+elif out=$(bash tests/wifi-firmware-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    record wifi-firmware-gate.sh ok "$n checks"
+else
+    record wifi-firmware-gate.sh bad "a Wi-Fi firmware staging check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/wifi-firmware-gate-sabotage.sh: prove that gate can go red ---"
+if ! command -v python3 >/dev/null 2>&1; then
+    record wifi-firmware-gate-sabotage.sh skipped "no python3 on this host"
+elif out=$(bash tests/wifi-firmware-gate-sabotage.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    record wifi-firmware-gate-sabotage.sh ok "$n sabotages, all caught"
+else
+    record wifi-firmware-gate-sabotage.sh bad "the gate missed a planted defect"
+    printf '%s\n' "$out" | grep -E '^  FAIL|^BROKEN' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/wifi-selection-gate.sh: real adapters beat simulated WLANs ---"
+# Rootless: extracts the shared shell selector from copper-wifi and
+# copperinstaller, drives it over a synthetic sysfs tree, and checks the
+# desktop module wiring.
+if out=$(bash tests/wifi-selection-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    record wifi-selection-gate.sh ok "$n checks"
+else
+    record wifi-selection-gate.sh bad "a real-vs-simulated Wi-Fi selection check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
+echo "--- tests/wifi-selection-gate-sabotage.sh: prove that gate can go red ---"
+if out=$(bash tests/wifi-selection-gate-sabotage.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    record wifi-selection-gate-sabotage.sh ok "$n sabotages, all caught"
+else
+    record wifi-selection-gate-sabotage.sh bad "the gate missed a planted defect"
+    printf '%s\n' "$out" | grep -E '^  FAIL|^BROKEN' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "--- tests/font-gate.sh: the console font and the glyphs Copper draws ---"
 # One bitmap font, no fallback: a missing glyph is a question mark on tty1.
 # Reads the real font table and fastfetch config; needs python3.

@@ -81,8 +81,12 @@ printf 'ARGS:%s\n' "$*" >> "$W/iwctl.args"
 env >> "$W/iwctl.env"
 case "$1 $2 $3" in
     'device list'*)
-        printf 'Devices:\n'
-        printf '  %-20s %-12s %s\n' 'wlan0' 'connected' 'Home Network'
+        if [ -f "$W/iw-status" ]; then
+            cat "$W/iw-status"
+        else
+            printf 'Devices:\n'
+            printf '  %-20s %-12s %s\n' 'wlan0' 'connected' 'Home Network'
+        fi
         exit 0
         ;;
     'station wlan0 scan'*) exit 0 ;;
@@ -128,7 +132,13 @@ printf 'ARGS:%s\n' "$*" >> "$W/nmcli.args"
 env >> "$W/nmcli.env"
 if [ "$1" = -t ] && [ "$2" = -f ] && [ "$3" = DEVICE,TYPE ] \
    && [ "$4" = device ] && [ "$5" = status ]; then
-    [ -f "$W/nm-no-wifi" ] || printf 'wlan0:wifi:connected\n'
+    if [ -f "$W/nm-status" ]; then
+        cat "$W/nm-status"
+    elif [ -f "$W/nm-no-wifi" ]; then
+        :
+    else
+        printf 'wlan0:wifi:connected\n'
+    fi
     exit 0
 fi
 if [ "$1" = -t ] && [ "$2" = -f ] && [ "$3" = UUID,NAME ] \
@@ -230,6 +240,7 @@ _run_ci() {
     COPPERINSTALLER_NMCLI="$WORK/nmcli" \
     COPPERINSTALLER_SYSTEMCTL="$WORK/systemctl" \
     COPPERINSTALLER_HOTSPOT_AUTH="$WORK/hotspot-auth" \
+    COPPER_SYSFS_NET="${COPPER_SYSFS_NET:-}" \
     TMPDIR="$WORK/tmp" \
         sh "$CI" "$@"
 }
@@ -412,6 +423,14 @@ if run_ci admin bob >/dev/null 2>&1 && settings_has 'user-v2|bob|yes|prompt'; th
 else
     bad "admin toggles back to yes"
 fi
+
+# Fixture sysfs: wlan0 is physically backed, wlan1 is a virtual netdev.
+CSI="$WORK/sysfs"
+mkdir -p "$CSI/class/net/wlan0" "$CSI/class/net/wlan1" \
+    "$CSI/devices/pci0000:00/0000:00:14.3/net/wlan0" \
+    "$CSI/devices/virtual/net/wlan1"
+ln -s "$CSI/devices/pci0000:00/0000:00:14.3/net/wlan0" "$CSI/class/net/wlan0/device"
+ln -s "$CSI/devices/virtual/net/wlan1" "$CSI/class/net/wlan1/device"
 
 printf 'a\ndave\nn\nq\n' | run_ci >/dev/null 2>&1 || :
 settings_has 'user-v2|dave|no|prompt' \
@@ -708,6 +727,7 @@ else
     bad "network secrets travel only on helper stdin or protected profile files"
 fi
 check_tmp_clean "network actions"
+
 
 # ---- Ingot package picker --------------------------------------------------
 clear_logs
@@ -1234,6 +1254,52 @@ else
 fi
 [ "$(cat "$WORK/victim")" = keepme ] \
     && ok "legacy symlink target was not modified" || bad "legacy symlink target was not modified"
+
+# Wi-Fi selection over the real sysfs tree: virtual adapters listed first
+# must not be selected by iwctl or NetworkManager flows.
+clear_logs
+printf 'Devices:\n  wlan1  02:00:00:00:00:01  on  phy0  station\n  wlan0  3c:7c:3f:00:00:01  on  phy1  station\n' > "$WORK/iw-status"
+printf 'wlan1:wifi:disconnected:\nwlan0:wifi:connected:Home Network\n' > "$WORK/nm-status"
+vf_out=$(printf '1\n1\nlongpass\nx\n' | COPPER_SYSFS_NET="$CSI/class/net" run_ci network 2>&1)
+if printf '%s' "$vf_out" | grep -q 'Scanning with iwctl on wlan0' \
+   && grep -q '^ARGS:station wlan0 scan$' "$WORK/iwctl.args" 2>/dev/null \
+   && ! grep -q 'wlan1' "$WORK/iwctl.args" 2>/dev/null; then
+    ok "installer iwctl flow selects the physical adapter over an earlier virtual WLAN"
+else
+    bad "installer iwctl flow selects the physical adapter over an earlier virtual WLAN" \
+        "out=$vf_out args=$(cat "$WORK/iwctl.args" 2>/dev/null)"
+fi
+printf '3\nVFHotspot\nlongpass\nx\n' | COPPER_SYSFS_NET="$CSI/class/net" run_ci network >/dev/null 2>&1 || :
+if grep -q '^ARGS:connection add type wifi ifname wlan0 .*ssid VFHotspot ' "$WORK/nmcli.args" 2>/dev/null \
+   && ! grep -q 'ifname wlan1' "$WORK/nmcli.args" 2>/dev/null; then
+    ok "installer NetworkManager flow selects the physical adapter over an earlier virtual WLAN"
+else
+    bad "installer NetworkManager flow selects the physical adapter over an earlier virtual WLAN" \
+        "$(cat "$WORK/nmcli.args" 2>/dev/null)"
+fi
+
+# Virtual-only adapter lists are refused rather than handed to a simulated radio.
+clear_logs
+printf 'Devices:\n  wlan1  02:00:00:00:00:01  on  phy0  station\n' > "$WORK/iw-status"
+printf 'wlan1:wifi:disconnected:\n' > "$WORK/nm-status"
+vo_out=$(printf '1\nx\n' | COPPER_SYSFS_NET="$CSI/class/net" run_ci network 2>&1)
+if printf '%s' "$vo_out" | grep -q 'No Wi-Fi adapter was reported by iwctl' \
+   && ! grep -q 'station wlan1' "$WORK/iwctl.args" 2>/dev/null; then
+    ok "installer iwctl flow refuses a virtual-only adapter list"
+else
+    bad "installer iwctl flow refuses a virtual-only adapter list" \
+        "out=$vo_out args=$(cat "$WORK/iwctl.args" 2>/dev/null)"
+fi
+vn_out=$(printf '3\nx\n' | COPPER_SYSFS_NET="$CSI/class/net" run_ci network 2>&1)
+if printf '%s' "$vn_out" | grep -q 'No Wi-Fi adapter was reported by NetworkManager' \
+   && ! grep -q '^ARGS:connection add ' "$WORK/nmcli.args" 2>/dev/null; then
+    ok "installer NetworkManager flow refuses a virtual-only adapter list"
+else
+    bad "installer NetworkManager flow refuses a virtual-only adapter list" \
+        "out=$vn_out args=$(cat "$WORK/nmcli.args" 2>/dev/null)"
+fi
+rm -f "$WORK/iw-status" "$WORK/nm-status"
+check_tmp_clean "virtual adapter selection"
 
 echo
 if [ "$fail" -eq 0 ]; then

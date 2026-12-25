@@ -162,6 +162,72 @@ run_case "CONFIG_LSM may list landlock second" \
     '  if ! grep -Eq '"'"'^CONFIG_LSM="[^"]*landlock'"'"' "$cfg"; then' \
     "CONFIG_LSM"
 
+# 8. compressed firmware support drops out of the assert loop: olddefconfig
+# then drops ZSTD and Noble's .zst firmware cannot load, with no explanation.
+run_case "FW_LOADER_COMPRESS_ZSTD dropped from the assert loop" \
+    '  for sym in WLAN CFG80211 MAC80211 RFKILL \
+             FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
+             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
+             MT7921E RTW89 RTW89_PCI RTW89_8852BE ; do' \
+    '  for sym in WLAN CFG80211 MAC80211 RFKILL \
+             FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
+             ZSTD_DECOMPRESS XZ_DEC \
+             MT7921E RTW89 RTW89_PCI RTW89_8852BE ; do' \
+    "FW_LOADER_COMPRESS_ZSTD|not in the asserted symbol list"
+
+# 9. the target MediaTek driver drops out of the assert loop.
+run_case "MT7921E dropped from the assert loop" \
+    '  for sym in WLAN CFG80211 MAC80211 RFKILL \
+             FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
+             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
+             MT7921E RTW89 RTW89_PCI RTW89_8852BE ; do' \
+    '  for sym in WLAN CFG80211 MAC80211 RFKILL \
+             FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
+             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
+             RTW89 RTW89_PCI RTW89_8852BE ; do' \
+    "MT7921E|not in the asserted symbol list"
+
+# 10. the simulated-driver rejection block is removed: olddefconfig could leave
+# mac80211_hwsim or virt_wifi enabled and userspace would see fake WLANs.
+run_case "simulated Wi-Fi driver rejection is removed" \
+    '  if [ -n "$sim" ]; then
+    echo "kernel: simulated Wi-Fi driver must not be built: $sim" >&2
+    echo "        mac80211_hwsim/virt_wifi would expose fake WLANs to userspace." >&2
+    exit 1
+  fi' \
+    '  :' \
+    "simulated|MAC80211_HWSIM|VIRT_WIFI"
+
+# 11. the rejection only looks for =y, silently allowing =m modules.
+run_case "simulated Wi-Fi rejection allows =m" \
+    "  sim=\$(grep -E '^CONFIG_(MAC80211_HWSIM|VIRT_WIFI)=(y|m)\$' \"\$cfg\" || true)" \
+    "  sim=\$(grep -E '^CONFIG_(MAC80211_HWSIM|VIRT_WIFI)=y\$' \"\$cfg\" || true)" \
+    "MAC80211_HWSIM"
+
+# 12. one Kconfig discovery walk stops pruning virtual/ so hwsim/virt_wifi
+# re-enter the generated enable list.
+run_case "a wireless Kconfig walk stops pruning virtual/" \
+    "      -path \"\$KD/drivers/net/wireless/virtual\" -prune -o " \
+    "" \
+    "virtual|prune"
+
+# 13. the post-discovery --disable is removed: a default or discovery bug could
+# request the simulated drivers after discovery.
+run_case "the post-discovery simulated-driver disable is removed" \
+    '    scripts/config --disable MAC80211_HWSIM --disable VIRT_WIFI' \
+    '    :' \
+    "simulated|disable|MAC80211_HWSIM"
+
+# 14. the enable flags drop compressed-firmware support even though the assert
+# loop still lists it: a default-off kernel option would be left unset.
+run_case "compressed-firmware enable flags are removed" \
+    '      --enable FW_LOADER --enable FW_LOADER_COMPRESS \
+      --enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD \
+' \
+    '      --enable FW_LOADER \
+' \
+    "FW_LOADER_COMPRESS"
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "kernel config sabotage suite: the gate catches every planted defect"
