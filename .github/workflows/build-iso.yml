@@ -214,10 +214,13 @@ jobs:
           busybox ash -n iso/rootfs-overlay/usr/bin/ingot
 
       - name: Install QEMU
-        run: sudo apt-get install -y --no-install-recommends qemu-system-x86
+        run: sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
 
       - name: Boot the default ISO
         run: ./tests/boot-gate.sh iso/out/copper.iso
+
+      - name: Boot the ISO through UEFI USB firmware
+        run: bash tests/usb-uefi-gate.sh iso/out/copper.iso
 
       - name: Boot the ISO from USB mass storage
         run: ./tests/boot-gate.sh --usb iso/out/copper.iso
