@@ -17,6 +17,7 @@ jobs:
     uses: ./.github/workflows/build-iso.yml
     permissions:
       contents: read
+      actions: read
 
   publish:
     needs: build
