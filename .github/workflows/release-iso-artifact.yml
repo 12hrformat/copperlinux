@@ -1,0 +1,57 @@
+name: Copper release ISO artifact
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  assemble:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Download latest published Copper ISO
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$REPO/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false and .published_at != null)] | sort_by(.published_at) | last | .tag_name // empty')
+          [[ -n "$tag" ]] || { echo "No published release found" >&2; exit 1; }
+          mkdir -p release-download
+          gh release download "$tag" --repo "$REPO" --pattern 'copper.iso*' --dir release-download
+          echo "Downloaded Copper ISO assets from $tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assemble ISO
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-download
+          if [[ ! -s copper.iso ]]; then
+            shopt -s nullglob
+            parts=(copper.iso.part-[0-9][0-9][0-9])
+            ((${#parts[@]} > 0)) || { echo "Release has no ISO or ISO parts" >&2; exit 1; }
+            for i in "${!parts[@]}"; do
+              printf -v expected 'copper.iso.part-%03d' "$i"
+              [[ "${parts[$i]}" == "$expected" && -s "$expected" ]] || {
+                echo "Missing or empty part $expected" >&2; exit 1;
+              }
+            done
+            cat "${parts[@]}" > copper.iso
+          fi
+          if [[ -f copper.iso.sha256 ]]; then
+            sha256sum -c copper.iso.sha256
+          fi
+
+      - name: Upload complete ISO
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: copper-release-iso
+          path: release-download/copper.iso
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
