@@ -493,6 +493,15 @@ else
     xflags=
     if [ "$(id -u)" != 0 ]; then
         xflags="-keeptty -sharevts -novtswitch"
+        # An explicit VT avoids Xorg opening /dev/tty0 to select one.
+        # Only use the controlling Linux virtual console, never a pty.
+        current_tty=$(tty 2>/dev/null) || current_tty=
+        case "$current_tty" in
+            /dev/tty*)
+                vt=${current_tty#/dev/tty}
+                case "$vt" in ''|*[!0-9]*) ;; *) xflags="$xflags vt$vt" ;; esac
+                ;;
+        esac
     fi
 
     # -noreset keeps the server from resetting (and closing every input device)

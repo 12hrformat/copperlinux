@@ -1968,7 +1968,7 @@ build_gui() {
   # package set. A cached rootfs can otherwise retain older graphics files.
   local mesa_file
   for mesa_file in "$STAGE"/usr/lib/x86_64-linux-gnu/dri/* \
-                   "$STAGE"/usr/lib/x86_64-linux-gnu/lib{EGL,GL,GLX,GLdispatch,gbm}*.so* \
+                   "$STAGE"/usr/lib/x86_64-linux-gnu/lib{EGL,GL,GLX,GLdispatch,gbm,drm,glapi,LLVM,gallium}*.so* \
                    "$STAGE"/usr/share/glvnd/egl_vendor.d/*.json; do
     [ -e "$mesa_file" ] || [ -L "$mesa_file" ] || continue
     local mesa_rel="${mesa_file#"$STAGE"/}"

@@ -124,6 +124,8 @@ if ! id -nG 2>"$NULLDEV" | grep -qw _seatd; then
     say "  fix: sudo addgroup $(id -un) _seatd   (then log out and back in)"
 fi
 
+# Full input inventories are useful only when explicitly requested.
+if [ "${COPPER_VERBOSE_INPUT:-0}" = 1 ]; then
 # seatd access alone is not enough: libinput drops devices libudev calls
 # uninitialized, and drops ones whose only tag is ID_INPUT, not ID_INPUT_*.
 # systemd-udevd populates the records libinput uses; report missing records
@@ -164,6 +166,8 @@ elif [ -d "$INPUT_SYS" ]; then
         IFS=$oldifs
         say "  systemd-udevd creates these records from sysfs; check its unit and the device's udev properties."
     fi
+fi
+
 fi
 
 # One source of truth so --check and the launch path agree.
@@ -811,11 +815,28 @@ old_instances=$(find "$XDG_RUNTIME_DIR/hypr" -mindepth 1 -maxdepth 1 -type d \
 is_old_instance() {
     [ -n "$old_instances" ] && printf '%s\n' "$old_instances" | grep -Fx -- "$1" >"$NULLDEV"
 }
+egl_failed() {
+    _egl_pattern='eglInitialize failed|no renderer|EGL_NOT_INITIALIZED|failed to create dri2 screen'
+    grep -Eiq "$_egl_pattern" "$SESSIONLOG" && return 0
+    _crash="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland/hyprlandCrashReport${hyprlandpid}.txt"
+    if [ -r "$_crash" ] && grep -Eiq "$_egl_pattern" "$_crash"; then
+        return 0
+    fi
+    # Hyprland can disable stdout logging after reading its configuration.
+    # Only inspect instance directories created since this launch began.
+    for _instance in "$XDG_RUNTIME_DIR"/hypr/*; do
+        [ -d "$_instance" ] || continue
+        is_old_instance "$_instance" && continue
+        [ -r "$_instance/hyprland.log" ] || continue
+        grep -Eiq "$_egl_pattern" "$_instance/hyprland.log" && return 0
+    done
+    return 1
+}
 show_crash_report() {
     _report="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland/hyprlandCrashReport${hyprlandpid}.txt"
     if [ -r "$_report" ]; then
         say "Hyprland crash report: $_report"
-        cat "$_report"
+        say "full report saved at $_report"
     fi
 }
 say "starting hyprland, log in $SESSIONLOG"
@@ -856,7 +877,7 @@ while [ "$i" -lt "$WAIT_TRIES" ]; do
     if ! kill -0 "$hyprlandpid" 2>"$NULLDEV"; then
         wait "$hyprlandpid" 2>"$NULLDEV" || :
         if [ "$soft" -eq 0 ] && [ "$retried_software" -eq 0 ] &&
-           grep -E 'eglInitialize failed|no renderer|EGL_NOT_INITIALIZED' "$SESSIONLOG" >"$NULLDEV"; then
+           egl_failed; then
             say "EGL initialization failed; retrying once with software rendering"
             show_crash_report
             LIBGL_ALWAYS_SOFTWARE=1
@@ -873,7 +894,8 @@ while [ "$i" -lt "$WAIT_TRIES" ]; do
             continue
         fi
         say "hyprland exited while starting up. Its log says:"
-        sed 's/^/  /' "$SESSIONLOG" 2>"$NULLDEV"
+        tail -n 20 "$SESSIONLOG" 2>"$NULLDEV"
+        say "full launcher log: $SESSIONLOG"
         show_crash_report
         exit 23
     fi
