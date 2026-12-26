@@ -63,6 +63,21 @@ if [ "${HYP_FAIL:-0}" = "1" ]; then
     echo "hyprland stub: cannot take the DRM master" >&2
     exit 1
 fi
+# HYP_IRIS_COUNTER makes the first launch fail with the Mesa Iris message seen
+# on real Intel hardware, so the launcher's EGL retry path is exercised.
+if [ -n "${HYP_IRIS_COUNTER:-}" ]; then
+    iris_n=$(cat "$HYP_IRIS_COUNTER" 2>/dev/null || echo 0)
+    iris_n=$((iris_n + 1))
+    echo "$iris_n" > "$HYP_IRIS_COUNTER"
+    if [ "$iris_n" -eq 1 ]; then
+        echo "error: Kernel is too old (4.16+ required) or unusable for Iris." >&2
+        exit 1
+    fi
+fi
+if [ -n "${HYP_SWENVFILE:-}" ]; then
+    printf 'LIBGL_ALWAYS_SOFTWARE=%s\nGBM_ALWAYS_SOFTWARE=%s\n' \
+        "${LIBGL_ALWAYS_SOFTWARE-}" "${GBM_ALWAYS_SOFTWARE-}" > "$HYP_SWENVFILE"
+fi
 sig="stub$$"
 dir="$XDG_RUNTIME_DIR/hypr/$sig"
 mkdir -p "$dir" 2>/dev/null || exit 1
@@ -653,6 +668,23 @@ else
 fi
 _extra7=$(find "$C7" -maxdepth 1 -name '.copper-veil-session.lua.tmp.*' -print 2>/dev/null | wc -l | tr -d ' ')
 eq "  no additional wrapper temp files remain after the fallback" 0 "$_extra7"
+
+# A broken Iris/GBM driver is detected from the compositor's log and retried
+# once with both Mesa software loaders; LIBGL_ALWAYS_SOFTWARE alone misses GBM.
+echo
+echo "=== software rendering: GBM + libGL on Iris EGL failure ==="
+SW_CNT="$TMP/iris-count"; SW_ENV="$TMP/iris-env"
+rm -f "$SW_CNT" "$SW_ENV"
+out=$(HYP_IRIS_COUNTER="$SW_CNT" HYP_SWENVFILE="$SW_ENV" run_launcher 2>&1); rc=$?
+eq "  Iris EGL failure retries into a live session" 0 "$rc"
+has "  the retry is announced" "retrying once with software rendering" "$out"
+has "  libGL software rendering is forced" "LIBGL_ALWAYS_SOFTWARE=1" "$(cat "$SW_ENV" 2>/dev/null)"
+has "  GBM software rendering is forced" "GBM_ALWAYS_SOFTWARE=1" "$(cat "$SW_ENV" 2>/dev/null)"
+
+SW_ENV2="$TMP/forced-env"; rm -f "$SW_ENV2"
+out=$(COPPER_HYPRLAND_SOFTWARE=1 HYP_SWENVFILE="$SW_ENV2" run_launcher 2>&1); rc=$?
+eq "  forced software rendering still starts" 0 "$rc"
+has "  forced software sets GBM_ALWAYS_SOFTWARE" "GBM_ALWAYS_SOFTWARE=1" "$(cat "$SW_ENV2" 2>/dev/null)"
 
 echo
 if [ "$fails" -gt 0 ]; then

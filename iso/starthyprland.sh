@@ -756,6 +756,16 @@ else
     say "  did not start it the compositor will exit and its log will say so."
 fi
 
+# Mesa splits software selection across two loaders: LIBGL_ALWAYS_SOFTWARE
+# governs EGL/libGL, while Hyprland's GBM/DRM backend picks its driver through
+# libgbm, which needs GBM_ALWAYS_SOFTWARE to reach kms_swrast instead of a
+# broken hardware driver (e.g. Iris failing on an unusable i915 device).
+force_software() {
+    LIBGL_ALWAYS_SOFTWARE=1
+    GBM_ALWAYS_SOFTWARE=1
+    export LIBGL_ALWAYS_SOFTWARE GBM_ALWAYS_SOFTWARE
+}
+
 # A DRM node with no render node is a VM with no 3D: force software rendering
 # there, since GL failure looks like a compositor bug. Leave machines with a
 # render node alone; COPPER_HYPRLAND_SOFTWARE=1 forces it by hand for a
@@ -767,8 +777,7 @@ elif [ -e "$DRM_DIR" ] && ! ls "$DRM_DIR"/renderD* >"$NULLDEV" 2>&1; then
     soft=1
 fi
 if [ "$soft" = 1 ]; then
-    LIBGL_ALWAYS_SOFTWARE=1
-    export LIBGL_ALWAYS_SOFTWARE
+    force_software
     if [ "${COPPER_HYPRLAND_SOFTWARE:-0}" = 1 ]; then
         say "software rendering requested"
     else
@@ -816,7 +825,7 @@ is_old_instance() {
     [ -n "$old_instances" ] && printf '%s\n' "$old_instances" | grep -Fx -- "$1" >"$NULLDEV"
 }
 egl_failed() {
-    _egl_pattern='eglInitialize failed|no renderer|EGL_NOT_INITIALIZED|failed to create dri2 screen'
+    _egl_pattern='eglInitialize failed|no renderer|EGL_NOT_INITIALIZED|failed to create dri2 screen|unusable for Iris'
     grep -Eiq "$_egl_pattern" "$SESSIONLOG" && return 0
     _crash="${XDG_CACHE_HOME:-$HOME/.cache}/hyprland/hyprlandCrashReport${hyprlandpid}.txt"
     if [ -r "$_crash" ] && grep -Eiq "$_egl_pattern" "$_crash"; then
@@ -880,8 +889,7 @@ while [ "$i" -lt "$WAIT_TRIES" ]; do
            egl_failed; then
             say "EGL initialization failed; retrying once with software rendering"
             show_crash_report
-            LIBGL_ALWAYS_SOFTWARE=1
-            export LIBGL_ALWAYS_SOFTWARE
+            force_software
             soft=1
             retried_software=1
             if [ "$(id -u 2>"$NULLDEV")" = 0 ]; then

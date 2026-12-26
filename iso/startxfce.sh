@@ -493,15 +493,23 @@ else
     xflags=
     if [ "$(id -u)" != 0 ]; then
         xflags="-keeptty -sharevts -novtswitch"
-        # An explicit VT avoids Xorg opening /dev/tty0 to select one.
-        # Only use the controlling Linux virtual console, never a pty.
+        # An explicit VT avoids Xorg opening /dev/tty0 to select one:
+        # linux_parse_vt_settings() only opens /dev/tty0 when no vtN was given,
+        # and a non-root desktop user gets "Cannot open /dev/tty0 (Permission
+        # denied)" without a logind session to grant access. Prefer the
+        # controlling Linux virtual console, never a pty; when stdio is not a
+        # VT (redirected, or launched from a pty), fall back to vt1, the console
+        # VT that copper-console autologins this user on.
         current_tty=$(tty 2>/dev/null) || current_tty=
+        vt=
         case "$current_tty" in
             /dev/tty*)
-                vt=${current_tty#/dev/tty}
-                case "$vt" in ''|*[!0-9]*) ;; *) xflags="$xflags vt$vt" ;; esac
+                candidate=${current_tty#/dev/tty}
+                case "$candidate" in ''|*[!0-9]*) ;; *) vt=$candidate ;; esac
                 ;;
         esac
+        [ -n "$vt" ] || vt=1
+        xflags="$xflags vt$vt"
     fi
 
     # -noreset keeps the server from resetting (and closing every input device)

@@ -252,6 +252,7 @@ args=$(cat "$TMP/xorg.args" 2>/dev/null)
 has "  the non-root server is told to keep the tty" "-keeptty" "$args"
 has "  the non-root server is told to share the VT (skips the VT grab)" "-sharevts" "$args"
 has "  the non-root server is told not to switch VT" "-novtswitch" "$args"
+has "  the non-root server gets an explicit VT (never opens /dev/tty0)" "vt1" "$args"
 has "  the server still gets the display" ":0" "$args"
 
 echo
