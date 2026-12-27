@@ -498,8 +498,8 @@ else
         # and a non-root desktop user gets "Cannot open /dev/tty0 (Permission
         # denied)" without a logind session to grant access. Prefer the
         # controlling Linux virtual console, never a pty; when stdio is not a
-        # VT (redirected, or launched from a pty), fall back to vt1, the console
-        # VT that copper-console autologins this user on.
+        # VT (redirected or launched from a pty), use the kernel's active VT.
+        # Never assume tty1: autologin or a user may be on another console.
         current_tty=$(tty 2>/dev/null) || current_tty=
         vt=
         case "$current_tty" in
@@ -508,7 +508,22 @@ else
                 case "$candidate" in ''|*[!0-9]*) ;; *) vt=$candidate ;; esac
                 ;;
         esac
-        [ -n "$vt" ] || vt=1
+        if [ -z "$vt" ]; then
+            active_vt_file=${COPPER_ACTIVE_VT_FILE:-/sys/class/tty/tty0/active}
+            if IFS= read -r active_vt < "$active_vt_file" 2>/dev/null; then
+                case "$active_vt" in
+                    tty[0-9]*)
+                        candidate=${active_vt#tty}
+                        case "$candidate" in ''|*[!0-9]*) ;; *) vt=$candidate ;; esac
+                        ;;
+                esac
+            fi
+        fi
+        if [ -z "$vt" ]; then
+            say "cannot determine the active Linux VT for non-root Xorg"
+            say "  start XFCE from a local console, or provide COPPER_ACTIVE_VT_FILE"
+            exit 23
+        fi
         xflags="$xflags vt$vt"
     fi
 

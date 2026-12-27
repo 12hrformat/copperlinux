@@ -21,9 +21,13 @@ hardware commands are required from the reporter.
   session, so `/dev/tty0` stays root-owned `0600` for the desktop user; Xorg's
   `linux_parse_vt_settings()` opens `/dev/tty0` unless an explicit `vtN` is
   given. The launcher now supplies an explicit VT to non-root Xorg: the
-  controlling Linux virtual terminal when there is one, otherwise `vt1` (the
-  console VT that autologins the desktop user). Whether this resolves the
-  reported failure on the target machine remains unverified.
+  controlling Linux virtual terminal when there is one, otherwise the
+  kernel-reported active VT from `/sys/class/tty/tty0/active`. It no longer
+  assumes the user is on `tty1`; if no active VT can be determined, it fails
+  with an actionable error instead of launching Xorg against a guessed VT.
+  A regression test covers an off-console launch while `tty7` is active.
+  Whether this resolves the reported failure on the target machine remains
+  unverified.
 - Xorg font directory warnings and missing fbdev/vesa modules appeared in the
   log. The server loaded modesetting; those warnings were not the fatal error.
 

@@ -28,6 +28,9 @@ fi
 # A Ctrl-C, a killed tool call or a failing assertion must still take the children with it.
 # An earlier version had no trap and left a live instance to collide with the next run.
 TMP=$(mktemp -d /tmp/startxfce-gate.XXXXXX) || exit 1
+printf 'tty1\n' > "$TMP/active-vt"
+COPPER_ACTIVE_VT_FILE="$TMP/active-vt"
+export COPPER_ACTIVE_VT_FILE
 cleanup() {
     pkill -P $$ 2>/dev/null
     rm -f "$TMP"/Xorg 2>/dev/null
@@ -82,13 +85,14 @@ run_sut() {
     COPPER_SESSIONLOG="$TMP/session.log" COPPER_XPROBE="$PROBE" \
     XSOCKDIR="$TMP/.X11-unix" WAIT_TRIES="$tries" \
     COPPER_XORGCONF="$TMP/xorg.conf" \
+    COPPER_ACTIVE_VT_FILE="${COPPER_ACTIVE_VT_FILE:-$TMP/active-vt}" \
     COPPER_XFCE_APPS="${APPS_MANIFEST:-$TMP/no-apps}" \
     COPPER_INGOT="${INGOT_STUB:-ingot}" COPPER_SUDO="" \
     COPPER_AUDIO=0 \
     sh "$SUT" "$@" 2>&1
 }
 
-reset() { rm -rf "$TMP"; mkdir -p "$TMP/.X11-unix"; }
+reset() { rm -rf "$TMP"; mkdir -p "$TMP/.X11-unix"; printf 'tty1\n' > "$TMP/active-vt"; }
 
 # A real listening socket is needed (-S); close stdout/stderr so the sleeping child cannot hold a pipe and hang command substitution.
 # python3 is used only to bind it; the launcher under test never talks to it.
@@ -231,6 +235,12 @@ if [ "\$1" = "-u" ]; then echo 1000; exit 0; fi
 exec /usr/bin/id "\$@"
 EOF
 chmod +x "$TMP/bin/id"
+cat > "$TMP/bin/tty" <<'EOF'
+#!/bin/sh
+echo "not a tty"
+EOF
+chmod +x "$TMP/bin/tty"
+printf 'tty7\n' > "$TMP/active-vt"
 cat > "$TMP/Xorg" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" > "$TMP/xorg.args"
@@ -245,14 +255,15 @@ PY
 EOF
 chmod +x "$TMP/Xorg"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/startxfce4"; chmod +x "$TMP/startxfce4"
-out=$(PATH="$TMP/bin:$PATH"; export PATH; run_sut "$TMP/Xorg" "$TMP/startxfce4" 80); rc=$?
+out=$(PATH="$TMP/bin:$PATH" COPPER_ACTIVE_VT_FILE="$TMP/active-vt"; export PATH COPPER_ACTIVE_VT_FILE; run_sut "$TMP/Xorg" "$TMP/startxfce4" 80); rc=$?
 pkill -f "$TMP/Xorg" 2>/dev/null
 eq "  exit code is 0" 0 "$rc"
 args=$(cat "$TMP/xorg.args" 2>/dev/null)
 has "  the non-root server is told to keep the tty" "-keeptty" "$args"
 has "  the non-root server is told to share the VT (skips the VT grab)" "-sharevts" "$args"
 has "  the non-root server is told not to switch VT" "-novtswitch" "$args"
-has "  the non-root server gets an explicit VT (never opens /dev/tty0)" "vt1" "$args"
+has "  the non-root server uses the kernel's active VT when launched off-console" "vt7" "$args"
+hasnt "  the VT is not hardcoded to tty1" "vt1" "$args"
 has "  the server still gets the display" ":0" "$args"
 
 echo
