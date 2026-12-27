@@ -690,6 +690,34 @@ has "  says it forced software rendering" "forcing software rendering" "$out"
 eq "  GBM_ALWAYS_SOFTWARE reached the compositor" 1 \
     "$(sed -n 's/^GBM_ALWAYS_SOFTWARE=//p' "$TMP/niri.env" 2>/dev/null)"
 
+echo
+echo "=== case 29: staged hwdb is compiled so udev can tag input devices ==="
+# libinput drops devices whose udev record has no ID_INPUT_* line. Upstream's
+# 60-input-id.rules sets those tags from modalias/hwdb quirks, which need a
+# compiled hwdb.bin in the image; no per-device or per-vendor rules are used.
+BUILD="$REPO/iso/build.sh"
+if grep -q 'systemd-hwdb update --root "\$TGT" --usr' "$BUILD" &&
+   grep -q 'hwdb.bin was not compiled' "$BUILD"; then
+    ok "  build.sh compiles and asserts staged hwdb.bin"
+else
+    bad "  build.sh compiles and asserts staged hwdb.bin" "missing hwdb compile in $BUILD"
+fi
+if command -v systemd-hwdb >/dev/null 2>&1; then
+    mkdir -p "$TMP/hwdb/usr/lib/udev/hwdb.d"
+    printf 'id-input:modalias:input:b0003v1234p5678*\n ID_INPUT_MOUSE=1\n' \
+        > "$TMP/hwdb/usr/lib/udev/hwdb.d/99-test.hwdb"
+    if systemd-hwdb update --root "$TMP/hwdb" --usr --strict 2>"$TMP/hwdb.err" &&
+       [ -s "$TMP/hwdb/usr/lib/udev/hwdb.bin" ] &&
+       [ "$(systemd-hwdb --root "$TMP/hwdb" query 'id-input:modalias:input:b0003v1234p5678e0000' 2>/dev/null)" = 'ID_INPUT_MOUSE=1' ]; then
+        ok "  compiled hwdb resolves an ID_INPUT_* modalias lookup"
+    else
+        bad "  compiled hwdb resolves an ID_INPUT_* modalias lookup" \
+            "$(cat "$TMP/hwdb.err" 2>/dev/null | tr '\n' '|')"
+    fi
+else
+    printf '  note: systemd-hwdb not installed here; hwdb compile check skipped\n'
+fi
+
 pkill -f "$TMP" 2>/dev/null
 rm -rf "$TMP"
 echo

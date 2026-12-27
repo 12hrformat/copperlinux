@@ -22,7 +22,7 @@ ok()  { printf '  ok    %s\n' "$1"; }
 bad() { printf '  FAIL  %s\n        %s\n' "$1" "${2:-}"; fails=$((fails + 1)); }
 
 line() { # line <file> <exact-line> <description>
-    if grep -qx "$2" "$1" 2>/dev/null; then
+    if grep -Fqx "$2" "$1" 2>/dev/null; then
         ok "$3"
     else
         bad "$3" "missing exact line '$2' in $1"
@@ -54,7 +54,7 @@ heredoc() { # heredoc <marker> -- print the generated block that names marker
 }
 
 block_line() { # block_line <block> <exact-line> <description>
-    if printf '%s\n' "$1" | grep -qx "$2"; then
+    if printf '%s\n' "$1" | grep -Fqx "$2"; then
         ok "$3"
     else
         bad "$3" "generated block is missing exact line '$2'"

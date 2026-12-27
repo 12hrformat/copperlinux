@@ -3288,6 +3288,29 @@ EOF
   fi
   ln -sfn /run "$TGT/var/run"
 
+  # Compile the staged udev hwdb so modalias-based input rules (ID_INPUT_*,
+  # mouse/touchpad/keyboard quirks) resolve on the live image. The systemd/udev
+  # packages ship hwdb source fragments under /usr/lib/udev/hwdb.d but no
+  # compiled hwdb.bin; without it libinput can drop devices that rely on hwdb
+  # for classification. Compile from whatever the staged rootfs contains (no
+  # hardcoded device/vendor list) and fail if the staged tree has hwdb sources
+  # but no compiled database.
+  if [ -d "$TGT/usr/lib/udev/hwdb.d" ] && ls "$TGT/usr/lib/udev/hwdb.d"/* >/dev/null 2>&1; then
+    if command -v systemd-hwdb >/dev/null 2>&1; then
+      systemd-hwdb update --root "$TGT" --usr --strict
+    elif command -v udevadm >/dev/null 2>&1; then
+      udevadm hwdb --update --root "$TGT" --usr
+    else
+      echo "systemd: hwdb sources are staged but no hwdb compiler is available" >&2
+      echo "          install systemd/udev tools (systemd-hwdb or udevadm) on the build host" >&2
+      exit 1
+    fi
+    if [ ! -s "$TGT/usr/lib/udev/hwdb.bin" ] && [ ! -s "$TGT/etc/udev/hwdb.bin" ]; then
+      echo "systemd: hwdb sources were staged but hwdb.bin was not compiled" >&2
+      exit 1
+    fi
+  fi
+
   mkdir -p "$TGT/run/dbus" "$TGT/run/systemd/system" "$TGT/run/systemd/ask-password" \
            "$TGT/run/systemd/journal" "$TGT/run/log/journal" \
            "$TGT/run/systemd/netif/links" "$TGT/run/systemd/netif/leases" \
