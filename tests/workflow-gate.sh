@@ -34,11 +34,11 @@ done
 
 # ---- action pins ----------------------------------------------------------
 declare -A pin=(
-    [actions/checkout]=11d5960a326750d5838078e36cf38b85af677262
-    [actions/cache/restore]=0057852bfaa89a56745cba8c7296529d2fc39830
-    [actions/cache/save]=0057852bfaa89a56745cba8c7296529d2fc39830
-    [actions/upload-artifact]=ea165f8d65b6e75b540449e92b4886f43607fa02
-    [actions/download-artifact]=d3f86a106a0bac45b974a628896c90dbdf5c8093
+    [actions/checkout]=d23441a48e516b6c34aea4fa41551a30e30af803
+    [actions/cache/restore]=caa296126883cff596d87d8935842f9db880ef25
+    [actions/cache/save]=caa296126883cff596d87d8935842f9db880ef25
+    [actions/upload-artifact]=b7c566a772e6b6bfb58ed0dc250532a479d7789f
+    [actions/download-artifact]=37930b1c2abaa49bbe596cd826c3c89aef350131
     [docker/setup-buildx-action]=8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
     [docker/login-action]=c94ce9fb468520275223c153574b00df6fe4bcc9
 )
