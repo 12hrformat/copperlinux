@@ -258,6 +258,23 @@ has "$BUILD" 'FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC' \
 has "$BUILD" '--disable MAC80211_HWSIM --disable VIRT_WIFI' \
     "the kernel disables the simulated Wi-Fi drivers"
 
+echo "iwd: a phone USB tether can appear after boot and get a DHCP lease"
+
+TETHER_RULE="$REPO/iso/rootfs-overlay/etc/udev/rules.d/99-copper-usbnet.rules"
+line "$TETHER_RULE" \
+    'ACTION=="add", SUBSYSTEM=="net", ENV{DEVPATH}=="*usb*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="copper-network.service"' \
+    "a late USB net device re-triggers copper-network.service"
+has "$BUILD" 'etc/udev/rules.d/99-copper-usbnet.rules' \
+    "the ISO asserts the USB net hotplug rule is staged"
+has "$BUILD" 'ENV{SYSTEMD_WANTS}+="copper-network.service"' \
+    "the ISO verifies the hotplug rule still wants copper-network.service"
+has "$BUILD" '--enable USB_NET_DRIVERS --enable USB_USBNET' \
+    "the kernel enables the built-in USB networking framework"
+has "$BUILD" '--enable USB_NET_CDC_NCM --enable USB_NET_RNDIS_HOST' \
+    "the kernel enables CDC-NCM and RNDIS for phone USB tethering"
+has "$BUILD" 'kernel: USB network support did not survive olddefconfig' \
+    "the build fails loudly if built-in USB net drivers are dropped"
+
 firmware_present() { # firmware_present <root> <relative-name>
     fp_root=$1 fp_rel=$2
     for fp_base in "$fp_root/lib/firmware" "$fp_root/usr/lib/firmware"; do
@@ -331,6 +348,9 @@ if [ $# -gt 0 ]; then
     line "$root/etc/systemd/system/iwd.service.d/20-copper-state.conf" \
         'StateDirectory=ead' \
         "the staged iwd drop-in recreates /var/lib/ead"
+    line "$root/etc/udev/rules.d/99-copper-usbnet.rules" \
+        'ACTION=="add", SUBSYSTEM=="net", ENV{DEVPATH}=="*usb*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="copper-network.service"' \
+        "the staged image re-runs copper-dhcp when a USB tether appears"
     if [ -d "$root/var/lib/iwd" ] && [ -d "$root/var/lib/ead" ]; then
         ok "the staged image has iwd and EAD state directories"
     else

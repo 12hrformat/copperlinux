@@ -1,0 +1,8 @@
+# A phone tethered over USB (RNDIS or CDC-NCM) or a USB Ethernet adapter often
+# appears after boot. copper-dhcp only waits two seconds for a wired interface
+# so a machine with no Ethernet never stalls the first-boot wizard, so a late
+# USB network link needs its own trigger. Re-run copper-network.service when a
+# USB-backed netdev arrives: if a lease is already active systemd ignores the
+# duplicate start, otherwise copper-dhcp finds the new ARPHRD_ETHER link and
+# runs udhcpc on it.
+ACTION=="add", SUBSYSTEM=="net", ENV{DEVPATH}=="*usb*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="copper-network.service"

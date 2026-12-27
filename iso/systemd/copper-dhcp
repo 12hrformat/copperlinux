@@ -1,7 +1,9 @@
 #!/bin/sh
 # Copper Linux -- find the interface worth handing to DHCP, and run the client on it.
-# Ask sysfs which interface is real, then start udhcpc on it. Wired only;
-# NetworkManager owns Wi-Fi.
+# Ask sysfs which interface is real, then start udhcpc on it. Wired only
+# (including phone USB tethering and USB Ethernet adapters, which are
+# ARPHRD_ETHER); NetworkManager owns Wi-Fi. A tether plugged in after boot
+# re-triggers copper-network.service via 99-copper-usbnet.rules.
 #
 # Why a helper, not a literal in the unit: the unit used to say
 #     ExecStart=/sbin/udhcpc -i eth0 -b -p /run/udhcpc.eth0.pid

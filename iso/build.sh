@@ -493,6 +493,22 @@ require_kernel_config() {
     echo "        PCI drivers, and compressed firmware support." >&2
     exit 1
   fi
+
+  # Phone USB tethering and USB Ethernet adapters expose ARPHRD_ETHER links
+  # that copper-dhcp can lease on. With MODULES disabled, defconfig's =m USB
+  # network drivers are dropped silently by olddefconfig; they must be built
+  # in or no tethered phone (RNDIS or CDC-NCM) ever shows up in ip link.
+  for sym in USB_NET_DRIVERS USB_USBNET USB_NET_CDCETHER USB_NET_CDC_EEM \
+             USB_NET_CDC_NCM USB_NET_RNDIS_HOST \
+             USB_NET_AX8817X USB_NET_AX88179_178A USB_RTL8152 ; do
+    grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
+  done
+  if [ -n "$missing" ]; then
+    echo "kernel: USB network support did not survive olddefconfig:$missing" >&2
+    echo "        Phone USB tethering (RNDIS/CDC-NCM) and USB Ethernet adapters" >&2
+    echo "        need built-in usbnet minidrivers; there are no loadable modules." >&2
+    exit 1
+  fi
   local sim
   sim=$(grep -E '^CONFIG_(MAC80211_HWSIM|VIRT_WIFI)=(y|m)$' "$cfg" || true)
   if [ -n "$sim" ]; then
@@ -635,6 +651,11 @@ build_kernel() {
       --enable ISO9660_FS --enable OVERLAY_FS --enable TMPFS \
       --enable USB --enable USB_PCI --enable USB_XHCI_HCD --enable USB_XHCI_PCI \
       --enable USB_STORAGE --enable USB_UAS \
+      --enable USB_NET_DRIVERS --enable USB_USBNET \
+      --enable USB_NET_CDCETHER --enable USB_NET_CDC_EEM \
+      --enable USB_NET_CDC_NCM --enable USB_NET_RNDIS_HOST \
+      --enable USB_NET_AX8817X --enable USB_NET_AX88179_178A \
+      --enable USB_RTL8152 \
       --enable FUSE_FS \
       --enable DEVTMPFS --enable DEVTMPFS_MOUNT \
       --enable UNIX98_PTYS --enable LEGACY_PTYS \
@@ -4359,6 +4380,7 @@ build_iso() {
                 usr/share/dbus-1/system.d/iwd-dbus.conf \
                 usr/sbin/dnsmasq usr/sbin/nft \
                 usr/bin/copper-wifi usr/bin/copper-hotspot-auth \
+                etc/udev/rules.d/99-copper-usbnet.rules \
                 etc/NetworkManager/conf.d/10-copper.conf \
                 etc/iwd/main.conf usr/bin/systemctl usr/bin/ping \
                 etc/systemd/system/NetworkManager.service.d/10-copper-iwd.conf \
@@ -4380,6 +4402,12 @@ build_iso() {
   if ! grep -qx 'EnableNetworkConfiguration=false' "$TGT/etc/iwd/main.conf" ||
      ! grep -qx 'wifi.backend=iwd' "$TGT/etc/NetworkManager/conf.d/10-copper.conf"; then
     echo "iso: NetworkManager/iwd ownership is not configured consistently" >&2
+    exit 1
+  fi
+  if ! grep -qF 'ENV{SYSTEMD_WANTS}+="copper-network.service"' \
+          "$TGT/etc/udev/rules.d/99-copper-usbnet.rules" ||
+     ! grep -qF 'SUBSYSTEM=="net"' "$TGT/etc/udev/rules.d/99-copper-usbnet.rules"; then
+    echo "iso: USB tether hotplug will not start copper-dhcp" >&2
     exit 1
   fi
   if ! grep -qx 'Wants=dbus.service iwd.service' \

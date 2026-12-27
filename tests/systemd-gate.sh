@@ -142,11 +142,12 @@ printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:
     > "$TGT/etc/passwd"
 # build_rootfs would have copied these; this gate runs build_systemd directly.
 mkdir -p "$TGT/etc/tmpfiles.d" "$TGT/etc/sysctl.d" "$TGT/etc/copper" \
-         "$TGT/lib/firmware" "$TGT/usr/lib/firmware"
+         "$TGT/etc/udev/rules.d" "$TGT/lib/firmware" "$TGT/usr/lib/firmware"
 cp -a "$ROOT/rootfs-overlay/etc/tmpfiles.d/99-copper.conf" "$TGT/etc/tmpfiles.d/"
 cp -a "$ROOT/rootfs-overlay/etc/sysctl.d/99-copper-ping.conf" "$TGT/etc/sysctl.d/"
 cp -a "$ROOT/rootfs-overlay/etc/sysctl.d/99-copper-security.conf" "$TGT/etc/sysctl.d/"
 cp -a "$ROOT/rootfs-overlay/etc/copper/firewall.nft" "$TGT/etc/copper/"
+cp -a "$ROOT/rootfs-overlay/etc/udev/rules.d/99-copper-usbnet.rules" "$TGT/etc/udev/rules.d/"
 printf 'regulatory database\n' > "$TGT/lib/firmware/regulatory.db"
 printf 'signature\n' > "$TGT/lib/firmware/regulatory.db.p7s"
 printf '#!/bin/sh\nexit 0\n' > "$TGT/usr/bin/ping"; chmod 0755 "$TGT/usr/bin/ping"
@@ -703,6 +704,15 @@ if grep -A2 '^exec /sbin/udhcpc' "$TGT/usr/bin/copper-dhcp" | grep -q -- ' -f ';
 else
     bad "the dhcp helper keeps udhcpc in the foreground (-f)" \
         "$(grep -A2 '^exec /sbin/udhcpc' "$TGT/usr/bin/copper-dhcp" 2>&1 | tr '\n' '|')"
+fi
+# A tethered phone usually appears after boot; udev re-triggers the DHCP unit
+# so copper-dhcp leases on the new ARPHRD_ETHER link without stalling startup.
+if grep -Fqx 'ACTION=="add", SUBSYSTEM=="net", ENV{DEVPATH}=="*usb*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="copper-network.service"' \
+        "$TGT/etc/udev/rules.d/99-copper-usbnet.rules" 2>/dev/null; then
+    ok "a late USB network interface re-triggers copper-network.service"
+else
+    bad "a late USB network interface re-triggers copper-network.service" \
+        "$(cat "$TGT/etc/udev/rules.d/99-copper-usbnet.rules" 2>/dev/null | tr '\n' '|')"
 fi
 
 # ---- default-deny packet filter ---------------------------------------------

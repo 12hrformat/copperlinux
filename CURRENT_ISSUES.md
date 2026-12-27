@@ -31,21 +31,29 @@ hardware commands are required from the reporter.
 
 The supplied log reports `hwsim0` and `wlan1`/`wlan2` with simulated
 `02:00:00:00:*` MAC addresses, which are `mac80211_hwsim` virtual radios, not
-physical Wi-Fi hardware; "No networks available" is expected on those devices.
-The current kernel config disables `MAC80211_HWSIM` and `VIRT_WIFI`, so the
-booted ISO predates that change. Wireless detection and connection on the
-physical USB boot remain unverified. No further wireless changes were made in
-response to this log.
+physical Wi-Fi hardware; "No networks available" and "Invalid network name"
+are expected on those devices. The booted ISO predates the current kernel
+config, which disables `MAC80211_HWSIM` and `VIRT_WIFI` and stages the
+built-in wireless drivers' firmware into the initramfs so physical adapters
+can probe before the live root is mounted. `NetworkConfigurationEnabled:
+disabled` is intentional: NetworkManager uses iwd as its radio/auth backend and
+owns DHCP/DNS, assuming external `iwctl` connections too. Wireless detection
+and connection on the physical USB boot remain unverified.
 
-Phone USB tethering is requested. Automatic use of a phone-provided
-Ethernet connection remains unimplemented and unverified.
+Phone USB tethering is now implemented: the kernel builds in the USB networking
+framework and the CDC-NCM/RNDIS/CDC-ECM minidrivers used by Android phones and
+USB Ethernet adapters, and a udev rule re-runs `copper-network.service` when a
+USB network interface appears after boot so `copper-dhcp` obtains a lease on
+it. Tethering on the target phone remains unverified.
 
 ## Input
 
 The `startniri` log shows libinput dropping two event nodes of the Lenovo
 wireless mouse because they lack `ID_INPUT_*` udev records. The remaining
-keyboard and mouse nodes were accepted and Niri started. No input changes were
-made in response to this log.
+keyboard and mouse nodes were accepted and Niri started. The systemd stage now
+compiles `hwdb.bin` from the staged udev hwdb fragments so modalias-based
+`ID_INPUT_*` classification works generically for every device; whether this
+specific mouse is recovered on the target machine remains unverified.
 
 ## Verification limits
 
