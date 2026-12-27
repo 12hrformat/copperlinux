@@ -1,4 +1,5 @@
 # hey there
+
 this is a guideline for people using ai agents or vibecoding or prompt coding or whatever the fuck they call it
 please, before commiting review your own code, i dont care if it is bad quality code as long as it works im okay with it, but please reiview your code, see if there are any loopholes or flaws or etc and then commit if your code is trash and only creates more problems then solution, why did you even open a pr?
 

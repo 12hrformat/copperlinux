@@ -1,0 +1,61 @@
+# Reusable first-stage gate for Copper Linux CI.
+# Every CI workflow should call this workflow before starting its own jobs.
+# It fails closed if the lock is stale or kernel.org cannot be verified.
+name: kernel-gate
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-kernel:
+    name: Verify newest active upstream LTS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the commit being tested
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install kernel verification dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates gpgv python3 wget
+
+      - name: Compare Copper's kernel lock with the newest active LTS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          # Read the committed lock, then resolve kernel.org's current active
+          # longterm release. The live resolver authenticates sha256sums.asc
+          # with Copper's pinned kernel.org autosigner key before returning.
+          locked_record="$(bash iso/kernel-release.sh --from-lock)"
+          upstream_record="$(bash iso/kernel-release.sh)"
+
+          locked_version="${locked_record%% *}"
+          upstream_version="${upstream_record%% *}"
+
+          echo "Copper locked kernel: ${locked_version}"
+          echo "Newest active upstream LTS: ${upstream_version}"
+
+          # Compare the full lock record, not only the version. This also
+          # catches stale source URLs, release dates, or signed SHA-256 values.
+          if [[ "${locked_record}" != "${upstream_record}" ]]; then
+            {
+              echo "::error title=Kernel lock is stale::Copper is locked to ${locked_version}, but kernel.org resolves to ${upstream_version}."
+              echo "Locked record:   ${locked_record}"
+              echo "Upstream record: ${upstream_record}"
+              echo "Run the kernel-bump workflow, review iso/kernel.lock, and rerun CI."
+            } >&2
+            exit 1
+          fi
+
+          echo "Kernel gate passed: iso/kernel.lock matches the verified active LTS release." \
+            >> "${GITHUB_STEP_SUMMARY}"
