@@ -182,11 +182,11 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
     dest = base / "full-dest"
     report_path = base / "reports" / "wifi-firmware.manifest.json"
     report = fw.stage_firmware(meta_file, [root1, root2], dest, report_path)
-    expected_missing = ["escape/secret.bin", "legacy/absent.bin"]
-    record(report["modules"] == 6, "counts only built-in wireless modules", f"got {report['modules']}")
-    record(report["declared"] == 13, "counts unique declared firmware names", f"got {report['declared']}")
+    expected_missing = ["escape/secret.bin", "legacy/absent.bin", "vendor-a/radio-a.bin", "vendor-b/radio-b.bin"]
+    record(report["modules"] == 5, "counts only built-in wireless modules", f"got {report['modules']}")
+    record(report["declared"] == 7, "counts unique declared firmware names", f"got {report['declared']}")
     record(report["missing"] == expected_missing, "tolerates unavailable legacy firmware and reports it", f"got {report['missing']}")
-    record(report["copied"] == 14, "copies both critical regulatory files plus wildcard and symlink matches", f"got {report['copied']}")
+    record(report["copied"] == 6, "copies both critical regulatory files plus wildcard and symlink matches", f"got {report['copied']}")
     for name in CRITICAL:
         copied = dest / (name + ".zst")
         record(copied.is_file() and copied.read_bytes().startswith(b"critical-"), f"critical {name} staged with .zst suffix")
@@ -451,7 +451,9 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
     dd.mkdir()
     outside2 = d2 / "outside"
     outside2.mkdir()
-    os.symlink(outside2, dd / "mediatek")
+    (r12 / "vendor-a").mkdir()
+    (r12 / "vendor-a/radio-a.bin.zst").write_bytes(b"vendor-a")
+    os.symlink(outside2, dd / "vendor-a")
     expect_error(
         "a symlink directory in the destination tree is rejected",
         lambda: fw.stage_firmware(mf2, [r12, r22], dd),
