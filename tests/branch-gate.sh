@@ -282,6 +282,17 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/kernel-release-gate.sh: automatic, signed LTS resolution ---"
+if out=$(bash tests/kernel-release-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    record kernel-release-gate.sh ok "$n checks"
+else
+    record kernel-release-gate.sh bad "kernel version resolution or verification is broken"
+    printf '%s\n' "$out" | grep -E '^  FAIL' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "--- tests/kernel-gate.sh: the kernel config asserts what it needs ---"
 # A dropped kernel symbol boots to a shell with no disk, screen or network;
 # the shipped function is run against synthetic configs, each symbol deleted.

@@ -15,6 +15,7 @@ WF="$REPO/.github/workflows"
 BUILD="$WF/build-iso.yml"
 DOCKER="$WF/copper-to-docker.yml"
 PUBLISH="$WF/publish-latest-iso.yml"
+BUMP="$WF/kernel-bump.yml"
 
 pass=0; fail=0
 ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
@@ -27,7 +28,7 @@ job_block() { # job_block <workflow> <job-id>
     ' "$1"
 }
 
-for f in "$BUILD" "$DOCKER" "$PUBLISH"; do
+for f in "$BUILD" "$DOCKER" "$PUBLISH" "$BUMP"; do
     [ -f "$f" ] || { echo "FAIL missing $f" >&2; exit 1; }
 done
 
@@ -44,7 +45,7 @@ declare -A pin=(
 uses_count=0
 local_uses=0
 pin_bad=0
-for f in "$BUILD" "$DOCKER" "$PUBLISH"; do
+for f in "$BUILD" "$DOCKER" "$PUBLISH" "$BUMP"; do
     while IFS= read -r line; do
         if [[ "$line" =~ uses:[[:space:]]+(\./\.github/workflows/[A-Za-z0-9._/-]+\.ya?ml)[[:space:]]*$ ]]; then
             local_uses=$((local_uses + 1))
@@ -135,10 +136,14 @@ else
 fi
 docker_on=$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$DOCKER")
 publish_on=$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$PUBLISH")
-if ! printf '%s\n' "$docker_on" | grep -qE '^  (push|pull_request|pull_request_target|workflow_run):' \
-   && ! printf '%s\n' "$publish_on" | grep -qE '^  (pull_request|pull_request_target|workflow_run|schedule|release|workflow_call):' \
-   && { ! printf '%s\n' "$publish_on" | grep -qE '^  push:' \
-        || printf '%s\n' "$publish_on" | grep -qE '^    branches: \[main\]$'; }; then
+main_only_push() { # main_only_push <on-block>
+    if printf '%s\n' "$1" | grep -qE '^  push:'; then
+        printf '%s\n' "$1" | grep -qE '^    branches: \[main\]$'
+    fi
+}
+if main_only_push "$docker_on" && main_only_push "$publish_on" \
+   && ! printf '%s\n' "$docker_on" | grep -qE '^  (pull_request|pull_request_target|workflow_run|schedule|release|workflow_call):' \
+   && ! printf '%s\n' "$publish_on" | grep -qE '^  (pull_request|pull_request_target|workflow_run|schedule|release|workflow_call):'; then
     ok "publish workflows trigger only from workflow_dispatch or pushes to main"
 else
     bad "publish workflows trigger only from workflow_dispatch or pushes to main" \

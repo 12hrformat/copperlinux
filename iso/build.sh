@@ -24,8 +24,9 @@
 
 set -euo pipefail
 
-# Every stage below stamps itself with a hash of this script, because that is
-# where the kernel version and the config flags live. $0 is whatever was
+# Every stage below stamps itself with a hash of this script plus the resolved
+# kernel inputs (iso/kernel.lock and work/kernel.resolved), because that is
+# where the config flags and kernel selection live. $0 is whatever was
 # typed on the command line â€” CI runs `sudo bash iso/build.sh kernel`, so it
 # is the relative "iso/build.sh" â€” and the cd on the next line stops it
 # resolving. Pin it down first.
@@ -44,11 +45,27 @@ export MAKEFLAGS="-j$JOBS"
 # pass its documented bypass (cross checks have no runtime step anyway).
 export FORCE_UNSAFE_CONFIGURE=1
 
-# Kernel version to build. Pinned LTS on purpose a distro build should be
-# reproducible, not "latest at build time". Bump this when we want a newer
-# LTS; override with KREL=6.6.x if you need a different series.
-KREL=${KREL:-6.12.10}
-KPATH="v${KREL%%.*}.x"
+# Kernel version to build. No version is hardcoded here. A normal build reads
+# iso/kernel.lock. kernel-release.sh produces that lock by selecting the newest
+# active LTS from kernel.org and authenticating its SHA-256 against the
+# PGP-signed sha256sums.asc. The lock makes builds reproducible and
+# offline-capable; the scheduled kernel-bump workflow refreshes it as upstream
+# LTS releases advance. This follows kernel.org longterm, not mainline.
+# KREL=X.Y.Z overrides to a specific active upstream release (also verified
+# from kernel.org); COPPER_KERNEL_AUTO=1 refreshes the lock before building.
+KERNEL_RELEASE="$ROOT/kernel-release.sh"
+if [ -n "${KREL:-}" ]; then
+  kernel_info=$("$KERNEL_RELEASE" --version "$KREL")
+elif [ "${COPPER_KERNEL_AUTO:-0}" = 1 ] || [ ! -r "$ROOT/kernel.lock" ]; then
+  kernel_info=$("$KERNEL_RELEASE" --update-lock)
+else
+  kernel_info=$("$KERNEL_RELEASE" --from-lock)
+fi
+read -r KREL KERNEL_URL KERNEL_SHA256 _ <<< "$kernel_info"
+mkdir -p "$WORK"
+printf '%s %s %s\n' "$KREL" "$KERNEL_URL" "$KERNEL_SHA256" > "$WORK/kernel.resolved"
+KPATH=$(printf '%s\n' "$KERNEL_URL" | sed -n 's|^.*/kernel/\(v[0-9]*\.x\)/.*|\1|p')
+[ -n "$KPATH" ] || { echo "kernel: cannot derive KPATH from $KERNEL_URL" >&2; exit 1; }
 NIRI_CFG_SHA=31f547783a964bad3be73fafa0f7215a035aea9c
 NIRI_CFG_SHA256=5834dc358e8f0df9691b2c33dd3b2808d172aac771c07a249e5549bd6f0e76ce
 
@@ -203,11 +220,19 @@ tree_hash() {      # tree_hash <dir>
 # signature (key 836489290BB6B70F99FFDA0556BCDB593020450F); the others come
 # from the exact archives downloaded over HTTPS from their official publishers
 # (or from the publishers' own checksum manifests where provided).
-# Bumping a version means adding its new hash here in the same commit.
+# Bumping any of these means updating its pin in the same commit. The kernel
+# is the exception: its version and SHA-256 are resolved automatically from
+# kernel.org's signed manifest into iso/kernel.lock (see kernel-release.sh).
 fetch_sha256() { # fetch_sha256 <archive-basename> -> expected lowercase sha256
   case "$1" in
-    linux-6.12.10.tar.xz)
-      echo 4a516e5ed748537a73cb42ec47fbbeb6df8b1298e8892c29c0e91de79095b297 ;;
+    linux-*)
+      # Accept only the single kernel tarball named by the verified lock.
+      if [ "$1" = "linux-$KREL.tar.xz" ] \
+         && [[ "$KERNEL_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "$KERNEL_SHA256"
+        return 0
+      fi
+      return 1 ;;
     musl-1.2.5.tar.gz)
       echo a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 ;;
     busybox-1.36.1.tar.bz2)
@@ -622,12 +647,13 @@ require_kernel_config() {
 build_kernel() {
   # The kernel's real inputs are the version and the scripts/config flags
   # below, and all of those live in this script, hence $SELF.
-  if [ -s "$TGT/boot/vmlinuz" ] && stamped_skip "$WORK/kernel.stamp" "$SELF"; then
+  if [ -s "$TGT/boot/vmlinuz" ] \
+     && stamped_skip "$WORK/kernel.stamp" "$SELF" "$ROOT/kernel.lock" "$WORK/kernel.resolved"; then
     echo "kernel: already built, skipping"; return
   fi
   echo "==> kernel $KREL"
   local KT KD
-  KT=$(fetch "https://cdn.kernel.org/pub/linux/kernel/$KPATH/linux-$KREL.tar.xz")
+  KT=$(fetch "$KERNEL_URL")
   KD=$(unpack "$KT")
 
 # Pin the compiler here, not just in CI: gcc 15 turns this kernel's ACPI signature initializer into a
@@ -823,7 +849,7 @@ build_kernel() {
     cp arch/x86/boot/bzImage "$TGT/boot/vmlinuz"
   popd >/dev/null
   [ -s "$TGT/boot/vmlinuz" ] || { echo "kernel build failed"; exit 1; }
-  stamp_set "$WORK/kernel.stamp" "$SELF"
+  stamp_set "$WORK/kernel.stamp" "$SELF" "$ROOT/kernel.lock" "$WORK/kernel.resolved"
 }
 
 # ---------------------------------------------------------------
@@ -3826,7 +3852,8 @@ build_initramfs() {
   local MODINFO="$DL/linux-$KREL/modules.builtin.modinfo"
   if [ -s "$TGT/boot/initrd.img" ] \
      && stamped_skip "$WORK/initramfs.stamp" "$SELF" "$ROOT/live/init" \
-          "$ROOT/wifi-firmware.py" "$MODINFO"; then
+          "$ROOT/wifi-firmware.py" "$MODINFO" \
+          "$ROOT/kernel.lock" "$WORK/kernel.resolved"; then
     echo "initramfs: already built, skipping"; return
   fi
   echo "==> initramfs"
@@ -3866,7 +3893,8 @@ build_initramfs() {
     > "$TGT/boot/initrd.img"
   [ -s "$TGT/boot/initrd.img" ] || { echo "initramfs build failed"; exit 1; }
   stamp_set "$WORK/initramfs.stamp" "$SELF" "$ROOT/live/init" \
-    "$ROOT/wifi-firmware.py" "$MODINFO"
+    "$ROOT/wifi-firmware.py" "$MODINFO" \
+    "$ROOT/kernel.lock" "$WORK/kernel.resolved"
 }
 
 # Fail closed on privilege-bearing files: every setuid/setgid regular file in

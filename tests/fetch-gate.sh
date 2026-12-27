@@ -65,7 +65,6 @@ unset FETCH_TIMEOUT
 eval "$FUNCS"
 
 expected_pins='
-linux-6.12.10.tar.xz 4a516e5ed748537a73cb42ec47fbbeb6df8b1298e8892c29c0e91de79095b297
 musl-1.2.5.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 busybox-1.36.1.tar.bz2 b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
 sudo-1.9.15p5.tar.gz 558d10b9a1991fb3b9fa7fa7b07ec4405b7aefb5b3cb0b0871dbc81e3a88e558
@@ -98,6 +97,31 @@ if ! fetch_sha256 not-an-archive.tar.gz >/dev/null 2>&1; then
     ok "an unknown archive name has no pin"
 else
     bad "an unknown archive name has no pin"
+fi
+
+# The kernel version is resolved from kernel.org (see kernel-release-gate.sh),
+# never hardcoded in build.sh or its pin table.
+if ! grep -qE 'KREL=\$\{KREL:-[0-9]+\.' "$BUILD" \
+   && ! grep -qE 'linux-[0-9]+\.[0-9]+(\.[0-9]+)?\.tar\.xz\)' "$BUILD" \
+   && grep -qF 'linux-*' "$BUILD" \
+   && grep -qF 'iso/kernel.lock' "$BUILD"; then
+    ok "build.sh has no hardcoded kernel version or static kernel pin"
+else
+    bad "build.sh has no hardcoded kernel version or static kernel pin"
+fi
+
+KREL=6.99.1
+KERNEL_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+if [ "$(fetch_sha256 linux-6.99.1.tar.xz)" = "$KERNEL_SHA256" ] \
+   && ! fetch_sha256 linux-6.99.2.tar.xz >/dev/null 2>&1; then
+    ok "fetch_sha256 authorizes only the resolved kernel tarball"
+else
+    bad "fetch_sha256 authorizes only the resolved kernel tarball"
+fi
+if ( KERNEL_SHA256=not-a-sha256; fetch_sha256 linux-6.99.1.tar.xz ) >/dev/null 2>&1; then
+    bad "an unresolved kernel digest cannot authorize a tarball"
+else
+    ok "an unresolved kernel digest cannot authorize a tarball"
 fi
 
 # The runtime and desktop app locks are the pin tables for the archives that
@@ -178,7 +202,7 @@ STUB="$TMP/bin"
 FIXDIR="$TMP/fixtures"
 DL="$TMP/dl"
 mkdir -p "$STUB" "$FIXDIR" "$DL" || { echo "FAIL could not create fixtures" >&2; exit 1; }
-for name in linux-6.12.10.tar.xz musl-1.2.5.tar.gz busybox-1.36.1.tar.bz2 sudo-1.9.15p5.tar.gz; do
+for name in linux-6.99.1.tar.xz musl-1.2.5.tar.gz busybox-1.36.1.tar.bz2 sudo-1.9.15p5.tar.gz; do
     printf 'pinned fixture archive bytes\n' > "$FIXDIR/$name"
 done
 FIX_HASH=$(sha256sum "$FIXDIR/musl-1.2.5.tar.gz" | cut -d' ' -f1)
@@ -269,11 +293,34 @@ no_partials() {
 # Substitute a test pin for the fixture bytes; the real pin table was verified above.
 fetch_sha256() {
     case "$1" in
-        linux-6.12.10.tar.xz|musl-1.2.5.tar.gz|busybox-1.36.1.tar.bz2|sudo-1.9.15p5.tar.gz)
+        linux-6.99.1.tar.xz|musl-1.2.5.tar.gz|busybox-1.36.1.tar.bz2|sudo-1.9.15p5.tar.gz)
             printf '%s\n' "$FIX_HASH" ;;
         *) return 1 ;;
     esac
 }
+
+# ---- dynamic kernel pin is enforced just like a static pin ----------------
+new_dl dl-kernel; reset_logs; WGET_DEFAULT=ok; export WGET_DEFAULT
+rc=0
+( fetch "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.99.1.tar.xz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$TMP/out")" = "$DL/linux-6.99.1.tar.xz" ] \
+   && cmp -s "$DL/linux-6.99.1.tar.xz" "$FIXDIR/linux-6.99.1.tar.xz"; then
+    ok "the resolved kernel tarball downloads and verifies against its signed digest"
+else
+    bad "the resolved kernel tarball downloads and verifies against its signed digest" \
+        "rc=$rc $(cat "$TMP/err")"
+fi
+
+new_dl dl-kernel-bad; reset_logs; WGET_DEFAULT=mismatch; export WGET_DEFAULT
+rc=0
+( fetch "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.99.1.tar.xz" ) >"$TMP/out" 2>"$TMP/err" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$DL/linux-6.99.1.tar.xz" ] && no_partials \
+   && [ "$(grep -c 'do not match the pinned SHA-256' "$TMP/err")" -eq 3 ]; then
+    ok "a substituted kernel tarball is rejected just like any other archive"
+else
+    bad "a substituted kernel tarball is rejected just like any other archive" \
+        "rc=$rc $(cat "$TMP/err")"
+fi
 
 # ---- HTTPS-only and pinned-only policy -----------------------------------
 new_dl dl-http; reset_logs

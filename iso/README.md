@@ -81,7 +81,7 @@ wget https://example.com  # DNS and TLS together
 
 | piece              | version  | source                                        |
 |--------------------|----------|-----------------------------------------------|
-| Linux kernel       | 6.12.10  | kernel.org (pinned LTS; `KREL` overrides)     |
+| Linux kernel       | latest active LTS | kernel.org (`iso/kernel.lock`, auto-bumped) |
 | musl               | 1.2.5    | musl.libc.org                                 |
 | busybox            | 1.36.1   | busybox.net                                   |
 | Bash               | distro package | interactive login shell                    |
@@ -112,6 +112,19 @@ Stages: `kernel | base | tools | copper | rootfs | gui | niri | plymouth |
 sudo | systemd | unified | initramfs | iso`.
 Each stage skips work that's already done under `iso/work/`, which is how
 CI re-runs stay cheap.
+
+No kernel version is hardcoded in the build scripts. `iso/kernel-release.sh`
+selects the newest active longterm release from kernel.org's `releases.json`
+and checks its tarball SHA-256 against kernel.org's PGP-signed `sha256sums.asc`
+using the pinned autosigner key in `iso/kernel-autosigner.gpg`. That is the
+stable LTS branch, not every mainline tag. The result is stored in
+`iso/kernel.lock`; a scheduled "kernel-bump" workflow refreshes and commits it
+when upstream cuts a new LTS, then starts the ISO publish workflow (a token
+push does not start other workflows by itself). Run
+`bash iso/kernel-release.sh --update-lock` to refresh the lock manually, or
+`COPPER_KERNEL_AUTO=1 sudo bash iso/build.sh kernel` to refresh while building.
+`KREL=X.Y.Z` overrides to one specific active upstream release (also
+authenticated against the signed manifest).
 
 Two things in the build exist purely to catch trouble early:
 

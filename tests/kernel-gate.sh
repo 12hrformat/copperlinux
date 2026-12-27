@@ -179,7 +179,7 @@ for cls in DEVTMPFS OVERLAY_FS EXT4_FS \
     fi
 done
 
-# Driver symbols are discovered from the pinned kernel Kconfig tree, rather
+# Driver symbols are discovered from the resolved kernel Kconfig tree, rather
 # than a manually maintained list of chipset names.
 if grep -Fq 'find "$KD/drivers/net/wireless"' "$BUILD" && grep -Fq '(menuconfig|config)' "$BUILD" && grep -Fq 'config[[:space:]]+WLAN_VENDOR_' "$BUILD"; then
     ok "wireless driver groups and symbols are discovered from Kconfig"

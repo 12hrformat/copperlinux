@@ -1,0 +1,59 @@
+# Automatically follow upstream Linux LTS releases.
+# Resolves the newest active longterm kernel from kernel.org/releases.json,
+# verifies its tarball SHA-256 against kernel.org's PGP-signed sha256sums.asc,
+# and commits iso/kernel.lock when upstream bumps, then dispatches the ISO
+# publish workflow. A token push does not start other workflows by itself.
+name: kernel-bump
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-bump-main
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: true
+      - name: Install signature verification tool
+        run: sudo apt-get install -y gpgv
+      - name: Resolve and verify the latest active LTS
+        run: bash iso/kernel-release.sh --update-lock | tee /tmp/kernel.release
+      - name: Commit a kernel bump if the lock changed
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- iso/kernel.lock; then
+            echo "iso/kernel.lock is already at the latest active LTS"
+            exit 0
+          fi
+          version=$(awk 'NF && $1 !~ /^#/ { print $1; exit }' /tmp/kernel.release)
+          git add iso/kernel.lock
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Bump Linux LTS to $version" \
+              -m "Resolved automatically from kernel.org releases.json and verified against kernel.org's PGP-signed sha256sums.asc (kernel autosigner key)."
+          git fetch origin main
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              rebase origin/main
+          git push origin HEAD:main
+          # A GITHUB_TOKEN push does not start other workflows. Dispatch the
+          # main ISO publish so the new kernel is actually built and released.
+          gh workflow run publish-latest-iso.yml --ref main

@@ -447,16 +447,21 @@ echo
 echo "config: CI builds and boots the systemd-only image"
 has .github/workflows/build-iso.yml 'sudo bash iso/build.sh unified' \
     "the workflow builds the unified tree"
-has .github/workflows/build-iso.yml './tests/boot-gate.sh --systemd' \
+has .github/workflows/build-iso.yml 'mode: [grub, uefi-usb, usb, scsi, serial, systemd]' \
     "the workflow boots the systemd half of the image"
+has .github/workflows/build-iso.yml 'tests/boot-gate.sh "--$MODE"' \
+    "each boot mode, including systemd, runs boot-gate"
 has .github/workflows/build-iso.yml 'name: copper-iso' \
     "the workflow uploads the image as copper-iso"
 upload_line=$(grep -nF -- '- name: Upload copper.iso' \
     "$REPO/.github/workflows/build-iso.yml" | cut -d: -f1)
-scsi_line=$(grep -nF -- '- name: Find SCSI persistence' \
+boot_line=$(grep -nE '^  boot:$' \
     "$REPO/.github/workflows/build-iso.yml" | cut -d: -f1)
-if [ -n "$upload_line" ] && [ -n "$scsi_line" ] && [ "$upload_line" -lt "$scsi_line" ]; then
-    ok "the ISO uploads before the SCSI gate can fail"
+boot_needs=$(awk '/^  boot:$/{f=1;next} f&&/^  [A-Za-z]/{exit} f' \
+    "$REPO/.github/workflows/build-iso.yml")
+if [ -n "$upload_line" ] && [ -n "$boot_line" ] && [ "$upload_line" -lt "$boot_line" ] \
+   && printf '%s\n' "$boot_needs" | grep -qx '    needs: build'; then
+    ok "the ISO uploads before any boot mode, including SCSI, can fail"
 else
     bad "the ISO upload does not precede the SCSI gate"
 fi
