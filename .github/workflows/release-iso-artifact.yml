@@ -1,7 +1,10 @@
 name: Copper release ISO artifact
 
 on:
-  push:
+  workflow_run:
+    workflows: ["Build and publish Copper Linux ISO"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -9,6 +12,9 @@ permissions:
 
 jobs:
   assemble:
+    # Keep assembly strictly after the main ISO build and release upload.
+    # Manual dispatch remains available for recovery/reassembly.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
