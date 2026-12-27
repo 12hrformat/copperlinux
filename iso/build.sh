@@ -17,8 +17,6 @@
 # Stages: kernel | base | tools | copper | rootfs | gui | niri |
 #         plymouth | sudo | systemd | unified | initramfs | iso
 #
-# systemd is Copper's only init (fuck copper-init) and is included in every bootable image.
-#
 # Stages share iso/work/, so CI can run them one step at a time and each
 # step skips straight past whatever is already built.
 

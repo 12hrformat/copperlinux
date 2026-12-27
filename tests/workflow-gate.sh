@@ -129,10 +129,32 @@ else
     bad "publish-latest-iso gives contents:write only to its publish job" \
         "top-level and build permissions must stay read-only; publish only gets contents:write"
 fi
-if grep -qE '^[[:space:]]*(pull_request_target|workflow_run):' "$WF"/*.yml; then
-    bad "no workflow uses pull_request_target or workflow_run" "found privileged trigger"
+if grep -qE '^[[:space:]]*pull_request_target:' "$WF"/*.yml; then
+    bad "no workflow uses pull_request_target" "found privileged trigger"
 else
-    ok "no workflow uses pull_request_target or workflow_run"
+    ok "no workflow uses pull_request_target"
+fi
+workflow_run_files=$(grep -lE '^[[:space:]]*workflow_run:' "$WF"/*.yml | sed "s|^$WF/||" | sort || true)
+RELEASE_ARTIFACT="$WF/release-iso-artifact.yml"
+if [ "$workflow_run_files" = "release-iso-artifact.yml" ] \
+   && grep -qF 'workflows: ["Build and publish Copper Linux ISO"]' "$RELEASE_ARTIFACT" \
+   && grep -qF 'types: [completed]' "$RELEASE_ARTIFACT" \
+   && grep -qF 'branches: [main]' "$RELEASE_ARTIFACT" \
+   && grep -qF "github.event.workflow_run.conclusion == 'success'" "$RELEASE_ARTIFACT" \
+   && grep -qF "github.event.workflow_run.head_branch == 'main'" "$RELEASE_ARTIFACT" \
+   && grep -qF 'contents: read' "$RELEASE_ARTIFACT" \
+   && ! grep -qF 'actions/checkout@' "$RELEASE_ARTIFACT"; then
+    ok "release assembly uses a restricted successful-main workflow_run without checking out untrusted code"
+else
+    bad "release assembly uses a restricted successful-main workflow_run without checking out untrusted code" \
+        "workflow_run must be exclusive to release-iso-artifact.yml and restricted to successful main builds"
+fi
+if grep -qE '^  checks:' "$WF/build-iso.yml" \
+   && grep -qF 'needs: [kernel-gate, checks]' "$WF/build-iso.yml"; then
+    ok "ISO build waits for both kernel verification and the complete checks job"
+else
+    bad "ISO build waits for both kernel verification and the complete checks job" \
+        "build must depend on kernel-gate and checks"
 fi
 docker_on=$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$DOCKER")
 publish_on=$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$PUBLISH")
