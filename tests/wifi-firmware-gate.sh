@@ -464,8 +464,8 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
     d3 = base / "dest-overwrite"
     mf3, r13, r23 = make_fixture(d3, "m")
     dd3 = d3 / "dest"
-    (dd3 / "mediatek").mkdir(parents=True)
     target = dd3 / "vendor-a/radio-a.bin.zst"
+    target.parent.mkdir(parents=True)
     target.write_bytes(b"old")
     os.chmod(target, 0o600)
     fw.stage_firmware(mf3, [r13, r23], dd3)
