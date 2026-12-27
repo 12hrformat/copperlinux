@@ -16,6 +16,7 @@ jobs:
   kernel-gate:
     uses: ./.github/workflows/kernel-gate.yml
   checks:
+    name: Core regression gates
     needs: [kernel-gate]
     runs-on: ubuntu-24.04
     permissions:
@@ -25,38 +26,31 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Runner diagnostics
+        run: |
+          echo "UTC start: $(date -u +%FT%TZ)"
+          echo "CPU count: $(nproc)"
+          free -h
       - name: every test is present and executable
         run: |
           set -eu
           bad=0
-          for s in tests/account-gate.sh \
-                   tests/persist.sh tests/branch-gate.sh tests/startxfce-gate.sh \
-                   tests/account.sh \
-                   tests/firstboot-account.sh tests/firstboot-validators.sh \
-                   tests/ingot-gate.sh tests/ingot-security-gate.sh \
-                   tests/ingot-hardening-gate.sh \
-                   tests/copperinstaller-gate.sh \
-                   tests/fetch-gate.sh tests/hotspot-gate.sh \
-                   tests/veil-gate.sh \
-                   tests/veil-ui-gate.sh \
-                   tests/rootfs-privilege-gate.sh \
-                   tests/shutdown-gate.sh tests/xprobe-gate.sh \
-                   tests/startniri-gate.sh \
-                   tests/plymouth-gate.sh tests/polkit-gate.sh \
-                   tests/network-gate.sh tests/iwd-gate.sh tests/console-gate.sh \
-                   tests/systemd-gate.sh tests/systemd-gate-sabotage.sh \
-                   tests/persist-sabotage.sh \
-                   tests/kernel-gate.sh tests/kernel-gate-sabotage.sh \
-                   tests/kernel-release-gate.sh \
+          for s in tests/account-gate.sh tests/persist.sh tests/branch-gate.sh tests/startxfce-gate.sh \
+                   tests/account.sh tests/firstboot-account.sh tests/firstboot-validators.sh \
+                   tests/ingot-gate.sh tests/ingot-security-gate.sh tests/ingot-hardening-gate.sh \
+                   tests/copperinstaller-gate.sh tests/fetch-gate.sh tests/hotspot-gate.sh \
+                   tests/veil-gate.sh tests/veil-ui-gate.sh tests/rootfs-privilege-gate.sh \
+                   tests/shutdown-gate.sh tests/xprobe-gate.sh tests/startniri-gate.sh \
+                   tests/plymouth-gate.sh tests/polkit-gate.sh tests/network-gate.sh \
+                   tests/iwd-gate.sh tests/console-gate.sh tests/systemd-gate.sh \
+                   tests/systemd-gate-sabotage.sh tests/persist-sabotage.sh tests/kernel-gate.sh \
+                   tests/kernel-gate-sabotage.sh tests/kernel-release-gate.sh \
                    tests/wifi-firmware-gate.sh tests/wifi-firmware-gate-sabotage.sh \
                    tests/wifi-selection-gate.sh tests/wifi-selection-gate-sabotage.sh \
-                   tests/font-gate.sh tests/boot-gate.sh \
-                   tests/firstboot-eof-gate.sh \
-                   tests/starthyprland-gate.sh tests/config-gate.sh \
-                   tests/live-init-gate.sh tests/unit-hardening-gate.sh \
-                   tests/workflow-gate.sh \
-                    tests/bootloader-gate.sh \
-                    tests/niri-desktop-gate.sh; do
+                   tests/font-gate.sh tests/boot-gate.sh tests/firstboot-eof-gate.sh \
+                   tests/starthyprland-gate.sh tests/config-gate.sh tests/live-init-gate.sh \
+                   tests/unit-hardening-gate.sh tests/workflow-gate.sh tests/bootloader-gate.sh \
+                   tests/niri-desktop-gate.sh tests/desktop-resilience-gate.sh tests/hyprland-personalization-gate.sh; do
             if [ ! -e "$s" ]; then
               echo "::error::missing:$s -- the workflow runs it but it is not in the tree"
               bad=1
@@ -67,47 +61,81 @@ jobs:
               echo "ok  $s"
             fi
           done
-          # And they have to parse. A syntax error in a test is otherwise only
-          # discovered when that particular test runs, which may be after the
-          # tests that would have told us something more useful.
           for s in tests/*.sh iso/live/init iso/kernel-release.sh \
                    iso/rootfs-overlay/usr/share/udhcpc/default.script \
-                   iso/systemd/copper-tty-clear \
-                   iso/systemd/copper-dhcp \
-                   iso/systemd/copper-zram \
-                   iso/systemd/copper-zram-stop \
-                   iso/systemd/copper-splash-show \
-                   iso/systemd/copper-splash-quit \
-                   iso/systemd/copper-firewall \
-                   iso/veil/copper-veil-ui \
-                   iso/veil/copper-veil; do
+                   iso/systemd/copper-tty-clear iso/systemd/copper-dhcp iso/systemd/copper-zram \
+                   iso/systemd/copper-zram-stop iso/systemd/copper-splash-show \
+                   iso/systemd/copper-splash-quit iso/systemd/copper-firewall \
+                   iso/veil/copper-veil-ui iso/veil/copper-veil; do
             bash -n "$s" || { echo "::error::syntax:$s"; bad=1; }
           done
-          exit $bad
+          for s in tests/test_desktop_runtime.py tests/test_niri_desktop.py; do
+            if [ ! -f "$s" ]; then
+              echo "::error::missing:$s -- the workflow runs it but it is not in the tree"
+              bad=1
+            fi
+          done
+          exit "$bad"
+      - name: Core gate suite (timed)
+        run: time sudo ./tests/branch-gate.sh
 
-      - name: the gate suite
-        run: sudo ./tests/branch-gate.sh
+  desktop-recovery-checks:
+    name: Desktop recovery checks
+    needs: [kernel-gate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Desktop recovery suite (timed)
+        run: time sh tests/desktop-resilience-gate.sh
 
-      - name: Kernel release resolution checks
-        run: bash tests/kernel-release-gate.sh
+  desktop-runtime-checks:
+    name: Desktop runtime and Fastfetch checks
+    needs: [kernel-gate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Desktop runtime unit tests (timed)
+        run: time python3 -m unittest discover -s tests -p test_desktop_runtime.py
 
-      - name: Desktop recovery checks
-        run: sh tests/desktop-resilience-gate.sh
+  hyprland-checks:
+    name: Hyprland personalization checks
+    needs: [kernel-gate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Hyprland personalization suite (timed)
+        run: time sh tests/hyprland-personalization-gate.sh
 
-      - name: Desktop runtime and Fastfetch checks
-        run: python3 -m unittest discover -s tests -p test_desktop_runtime.py
-
-      - name: Hyprland personalization checks
-        run: sh tests/hyprland-personalization-gate.sh
-
-      - name: Copper Desktop Niri suite gate
-        run: sh tests/niri-desktop-gate.sh
-
-      - name: Copper Desktop Niri suite unit tests
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py
-
+  niri-unit-checks:
+    name: Copper Desktop Niri unit tests
+    needs: [kernel-gate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Niri unit tests (timed)
+        run: time env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py
   build:
-    needs: [kernel-gate, checks]
+    needs: [kernel-gate, checks, desktop-recovery-checks, desktop-runtime-checks, hyprland-checks, niri-unit-checks]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

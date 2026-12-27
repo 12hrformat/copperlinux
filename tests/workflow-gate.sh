@@ -149,12 +149,23 @@ else
     bad "release assembly uses a restricted successful-main workflow_run without checking out untrusted code" \
         "workflow_run must be exclusive to release-iso-artifact.yml and restricted to successful main builds"
 fi
+build_needs='needs: [kernel-gate, checks, desktop-recovery-checks, desktop-runtime-checks, hyprland-checks, niri-unit-checks]'
 if grep -qE '^  checks:' "$WF/build-iso.yml" \
-   && grep -qF 'needs: [kernel-gate, checks]' "$WF/build-iso.yml"; then
-    ok "ISO build waits for both kernel verification and the complete checks job"
+   && grep -qF "$build_needs" "$WF/build-iso.yml"; then
+    missing=0
+    for job in checks desktop-recovery-checks desktop-runtime-checks hyprland-checks niri-unit-checks; do
+        if ! grep -qE "^  $job:" "$WF/build-iso.yml"; then
+            bad "ISO build declares independent check job $job"
+            missing=1
+        fi
+    done
+    if [ "$missing" -eq 0 ]; then
+        ok "ISO build waits for kernel verification and every parallel check job"
+    else
+        bad "ISO build declares all required check jobs" "one or more check jobs are missing"
+    fi
 else
-    bad "ISO build waits for both kernel verification and the complete checks job" \
-        "build must depend on kernel-gate and checks"
+    bad "ISO build waits for all required check jobs" "missing checks job or build dependencies"
 fi
 docker_on=$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$DOCKER")
 publish_on=$(awk '/^on:/{f=1;next} /^[a-z]/{f=0} f' "$PUBLISH")
@@ -285,11 +296,12 @@ if grep -qF 'tests/workflow-gate.sh' "$BUILD" \
 else
     bad "build-iso checks every new security gate is present and executable" "missing test entry"
 fi
-if grep -qF 'run: sh tests/niri-desktop-gate.sh' "$BUILD" \
-   && grep -qF 'PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py' "$BUILD"; then
-    ok "build-iso runs the Copper Desktop Niri gate and unit suite"
+if grep -qF 'tests/niri-desktop-gate.sh' "$REPO/tests/branch-gate.sh" \
+   && grep -qF 'name: Copper Desktop Niri unit tests' "$BUILD" \
+   && grep -qF 'test_niri_desktop.py' "$BUILD"; then
+    ok "build-iso runs the Niri gate in the core suite and unit tests in parallel"
 else
-    bad "build-iso runs the Copper Desktop Niri gate and unit suite" "missing gate or unit-test step"
+    bad "build-iso runs the Niri gate in the core suite and unit tests in parallel" "missing gate or unit-test job"
 fi
 if [ "$(grep -cF "'iso/veil/**'" "$BUILD")" -eq 2 ]; then
     ok "build-iso cache keys hash the Copper Veil sources"
