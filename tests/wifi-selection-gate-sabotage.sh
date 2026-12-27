@@ -77,8 +77,9 @@ echo "sabotaging the Wi-Fi selection gate, one defect at a time:"
 # 1. the /sys/devices/virtual path check stops rejecting virtual devices.
 run_case "virtual-path rejection neutralized" \
     pair \
-    '    case "$wdk_real" in
-        /sys/devices/virtual|/sys/devices/virtual/*|*/devices/virtual|*/devices/virtual/*)
+    '    wdk_sysfs_root=$(dirname "$(dirname "$SYSFS_NET")")
+    case "$wdk_real" in
+        "$wdk_sysfs_root"/devices/virtual|"$wdk_sysfs_root"/devices/virtual/*)
             printf '\''virtual\n'\''
             return 0 ;;
     esac' \

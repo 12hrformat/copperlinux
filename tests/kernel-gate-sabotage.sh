@@ -170,8 +170,7 @@ run_case "FW_LOADER_COMPRESS_ZSTD dropped from the assert loop" \
              FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC ; do' \
     '  for sym in WLAN CFG80211 MAC80211 RFKILL \
              FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
-             ZSTD_DECOMPRESS XZ_DEC \
-             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC ; do' \
+             ZSTD_DECOMPRESS XZ_DEC ; do' \
     "FW_LOADER_COMPRESS_ZSTD|not in the asserted symbol list"
 
 # 9. wireless discovery is removed, which would silently omit adapters.

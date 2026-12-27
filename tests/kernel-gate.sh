@@ -186,9 +186,9 @@ else
     bad "wireless driver groups and symbols are discovered from Kconfig"
 fi
 
-# ---- 4. compressed firmware and real PCI drivers are requested -------------
-# Symbol assertions catch olddefconfig dropping them, but the enable flags
-# must also be present so a default-off symbol is not silently left unset.
+# ---- 4. generic compressed-firmware support is requested -----------------
+# Symbol assertions catch olddefconfig dropping it, and enable flags prevent
+# a default-off firmware loader from being silently left unset.
 if grep -Fq -- '--enable FW_LOADER --enable FW_LOADER_COMPRESS \' "$BUILD" \
    && grep -Fq -- '--enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD \' "$BUILD"; then
     ok "the kernel flags enable compressed firmware loading (.xz and .zst)"

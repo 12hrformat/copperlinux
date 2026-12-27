@@ -1234,8 +1234,12 @@ wifi_device_kind() { # wifi_device_kind <interface>
         printf 'virtual\n'
         return 0
     fi
+    # Resolve the virtual-device root relative to the configured sysfs
+    # mount. This keeps the classifier correct in containers and test mounts,
+    # not only when sysfs is mounted at /sys.
+    wdk_sysfs_root=$(dirname "$(dirname "$SYSFS_NET")")
     case "$wdk_real" in
-        /sys/devices/virtual|/sys/devices/virtual/*|*/devices/virtual|*/devices/virtual/*)
+        "$wdk_sysfs_root"/devices/virtual|"$wdk_sysfs_root"/devices/virtual/*)
             printf 'virtual\n'
             return 0 ;;
     esac

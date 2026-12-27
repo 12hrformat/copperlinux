@@ -30,6 +30,7 @@ COMPRESSED_SUFFIXES = ("", ".zst", ".xz")
 # discovered from the built-in drivers' modules.builtin.modinfo metadata.
 CRITICAL_FIRMWARE = (
     "regulatory.db",
+    "regulatory.db.p7s",
 )
 
 

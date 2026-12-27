@@ -179,9 +179,9 @@ run_case "initramfs payload assertion removed" \
 # 15. a chipset firmware name is reintroduced as a global build requirement.
 run_case "chipset firmware hardcoded into build requirements" \
     build.sh \
-    '  for rel in regulatory.db ; do' \
-    '  for rel in regulatory.db vendor-a/radio-a.bin ; do' \
-    "chipset-specific firmware|vendor-a/radio-a"
+    '  for rel in regulatory.db regulatory.db.p7s ; do' \
+    '  for rel in regulatory.db regulatory.db.p7s vendor-a/radio-a.bin ; do' \
+    "only generic regulatory database files are globally required"
 
 # 16. compressed-firmware enable flags disappear from the kernel config.
 run_case "compressed-firmware enable flags removed" \

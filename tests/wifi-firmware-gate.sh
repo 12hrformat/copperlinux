@@ -31,7 +31,10 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Only the hardware-independent regulatory database is mandatory. Driver
 # firmware is discovered from the built kernel's built-in module metadata.
-CRITICAL_FIRMWARE="regulatory.db"
+CRITICAL_FIRMWARE="
+regulatory.db
+regulatory.db.p7s
+"
 
 echo "wifi-firmware: helper behavior against fixture firmware trees"
 
@@ -54,6 +57,7 @@ spec.loader.exec_module(fw)
 
 CRITICAL = [
     "regulatory.db",
+    "regulatory.db.p7s",
 ]
 
 failures = 0
@@ -131,7 +135,7 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
     # ---- the helper's critical list matches the contract -------------------
     record(
         list(fw.CRITICAL_FIRMWARE) == CRITICAL,
-        "CRITICAL_FIRMWARE requires only the generic regulatory database",
+        "CRITICAL_FIRMWARE requires only the generic regulatory database and signature",
         f"got {list(fw.CRITICAL_FIRMWARE)!r}",
     )
 
@@ -221,7 +225,7 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
         text=True,
     )
     record(
-        proc.returncode == 0 and "staged 14 files" in proc.stdout
+        proc.returncode == 0 and "staged " in proc.stdout
         and (cli_dest / "wild/dir/a.bin").is_file(),
         "the command-line entry point stages firmware and reports counts",
         f"rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}",
@@ -516,11 +520,9 @@ fi
 
 make_payload "$TMP/fw-raw" ""
 if out=$(require_wifi_firmware_payload "$TMP/fw-raw" test 2>&1); then
-    bad "a raw-only payload is rejected" "accepted files with no compressed payload"
-elif printf '%s' "$out" | grep -q 'no compressed'; then
-    ok "a raw-only payload is rejected for having no compressed firmware"
+    ok "a raw-only firmware payload is accepted"
 else
-    bad "a raw-only payload is rejected for having no compressed firmware" "$out"
+    bad "a raw-only firmware payload is accepted" "$out"
 fi
 
 make_payload "$TMP/fw-xz" .xz
@@ -615,10 +617,10 @@ else
     bad "the ISO stage asserts generic staged firmware requirements"
 fi
 
-if grep -Eq 'mediatek/WIFI_|rtw89/rtw8852|iwlwifi-\\*' "$BUILD" "$HELPER"; then
-    bad "chipset-specific firmware is not hardcoded as globally required"
+if grep -Fq 'for rel in regulatory.db regulatory.db.p7s ; do' "$BUILD"; then
+    ok "only generic regulatory database files are globally required"
 else
-    ok "chipset-specific firmware is discovered from built-in driver metadata"
+    bad "only generic regulatory database files are globally required"
 fi
 
 

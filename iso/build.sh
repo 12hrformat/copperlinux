@@ -121,20 +121,19 @@ lint_scripts() {
 lint_scripts
 
 # Firmware the built-in wireless drivers need before /init mounts the overlay.
-# Noble's linux-firmware stores these compressed, and the kernel keeps the .zst
-# or .xz suffix in memory; accept either the raw name or the exact compressed
-# variant, and require compressed payloads to still be present in both the
-# rootfs and initramfs so a loader without decompression cannot silently ship.
+# Keep raw and compressed firmware under the exact names declared by the
+# kernel metadata. The kernel enables .zst/.xz decompression, but raw firmware
+# remains valid and must not be rejected just because it is uncompressed.
 require_wifi_firmware_payload() { # <firmware-root> <label>
   local fwroot="$1" label="$2" rel candidate found
   if [ ! -d "$fwroot" ]; then
     echo "$label: missing firmware directory $fwroot" >&2
     return 1
   fi
-  # Only the generic regulatory database is mandatory. Chipset firmware is
+  # Only the generic regulatory database and its signature are mandatory. Chipset firmware is
   # selected from the actual built-in drivers' modules.builtin.modinfo records
   # by wifi-firmware.py; do not require one vendor's files on every machine.
-  for rel in regulatory.db ; do
+  for rel in regulatory.db regulatory.db.p7s ; do
     found=0
     for candidate in "$fwroot/$rel" "$fwroot/$rel.zst" "$fwroot/$rel.xz"; do
       if [ -s "$candidate" ]; then
@@ -147,11 +146,6 @@ require_wifi_firmware_payload() { # <firmware-root> <label>
       return 1
     fi
   done
-  if ! find "$fwroot" -type f \( -name '*.zst' -o -name '*.xz' \) \
-      -print -quit 2>/dev/null | grep -q .; then
-    echo "$label: no compressed (.zst/.xz) Wi-Fi firmware payload is staged" >&2
-    return 1
-  fi
   return 0
 }
 
@@ -489,10 +483,9 @@ require_kernel_config() {
     exit 1
   fi
 
-  # This image has no modules. Keep the wireless core, the real PCI drivers,
-  # and compressed-firmware support built in, and discover every other wireless
-  # driver symbol from this kernel tree's Kconfig files. This avoids a stale
-  # chipset allowlist silently omitting newer PCI/USB adapters. The virtual
+  # This image has no modules. Keep the generic wireless core and firmware
+  # loading built in, and discover wireless driver symbols from this kernel
+  # tree's Kconfig files instead of maintaining a chipset allowlist. The virtual
   # Kconfig directory is pruned so simulated radios cannot arrive through
   # discovery, and the firmware loader needs explicit decompression support
   # because Noble's linux-firmware is almost entirely .zst.
@@ -503,8 +496,8 @@ require_kernel_config() {
   done
   if [ -n "$missing" ]; then
     echo "kernel: wireless support did not survive olddefconfig:$missing" >&2
-    echo "        Wireless needs built-in cfg80211/mac80211, RFKILL, the real" >&2
-    echo "        PCI drivers, and compressed firmware support." >&2
+    echo "        Wireless needs built-in cfg80211/mac80211, RFKILL, and" >&2
+    echo "        kernel-discovered wireless drivers with firmware loading." >&2
     exit 1
   fi
 
