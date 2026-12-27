@@ -215,8 +215,15 @@ while :; do
             fi
             restore_tty
             printf '\n'
-            if [ "${#password}" -lt 8 ] || [ "${#password}" -gt 63 ]; then
-                echo "Password must contain 8 to 63 characters."
+            password_bytes=$(printf '%s' "$password" | LC_ALL=C wc -c | tr -d '[:space:]')
+            case "$password" in
+                *[[:cntrl:]]*)
+                    echo "Password must not contain control characters."
+                    unset password
+                    continue ;;
+            esac
+            if [ "$password_bytes" -lt 8 ] || [ "$password_bytes" -gt 63 ]; then
+                echo "Password must contain 8 to 63 bytes."
                 unset password
                 continue
             fi

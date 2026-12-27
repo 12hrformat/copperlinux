@@ -412,6 +412,11 @@ if grep -q '_interface_backing(device.device) == "virtual"' "$DESKTOP" \
 else
     bad "desktop device filtering and scan/connect resolve through the classifier"
 fi
+if grep -q 'except (OSError, RuntimeError)' "$DESKTOP"; then
+    ok "sysfs hotplug and symlink-loop errors do not crash desktop Wi-Fi detection"
+else
+    bad "sysfs hotplug and symlink-loop errors do not crash desktop Wi-Fi detection"
+fi
 
 echo
 if [ "$fail" -eq 0 ]; then

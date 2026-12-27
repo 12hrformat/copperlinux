@@ -636,13 +636,36 @@ short
 5
 '; then
         if ! grep -q '^connection add ' "$NM_LOG" \
-           && grep -q 'Password must contain 8 to 63 characters' "$TMP/wifi.out"; then
+           && grep -q 'Password must contain 8 to 63 bytes' "$TMP/wifi.out"; then
             ok "a short hotspot password is rejected before any profile change"
         else
             bad "a short hotspot password is rejected before any profile change"
         fi
     else
         bad "a short hotspot password is rejected before any profile change"
+    fi
+
+    long_utf8=$(printf '\303\251%.0s' {1..32})
+    if run_wifi "$(printf '2\nCopperTest\n%s\n5\n' "$long_utf8")"; then
+        if ! grep -q '^connection add ' "$NM_LOG" \
+           && grep -q 'Password must contain 8 to 63 bytes' "$TMP/wifi.out"; then
+            ok "a multibyte hotspot password over 63 bytes is rejected"
+        else
+            bad "a multibyte hotspot password over 63 bytes is rejected"
+        fi
+    else
+        bad "a multibyte hotspot password over 63 bytes is rejected"
+    fi
+
+    if run_wifi '2\nCopperTest\npass\tword\n5\n'; then
+        if ! grep -q '^connection add ' "$NM_LOG" \
+           && grep -q 'Password must not contain control characters' "$TMP/wifi.out"; then
+            ok "a hotspot password containing control characters is rejected"
+        else
+            bad "a hotspot password containing control characters is rejected"
+        fi
+    else
+        bad "a hotspot password containing control characters is rejected"
     fi
 
     if [ ! -s "$STTY_LOG" ]; then

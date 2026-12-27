@@ -98,7 +98,8 @@ Copper is actively being developed. The current alpha is useful for testing, exp
 
 A few things to know before installing:
 
-- Wi-Fi support is not included in the current release. Networking support is still being developed, with the current image focused on wired Ethernet.
+- Wi-Fi networking is included in current builds through NetworkManager and iwd, with kernel-discovered wireless drivers and matching firmware staged into the live initramfs. Adapter compatibility still depends on the hardware's driver and firmware being available, and physical-device coverage is being validated. Use `sudo copper-wifi` from a terminal to scan, connect, or create a hotspot.
+- USB phone tethering and USB Ethernet support are included through the kernel's USB networking drivers and DHCP hotplug handling; hardware validation is ongoing.
 - Hardware compatibility is still being expanded and tested.
 - Desktop sessions are launched manually from the terminal.
 

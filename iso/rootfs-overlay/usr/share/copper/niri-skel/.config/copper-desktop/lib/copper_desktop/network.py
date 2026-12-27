@@ -152,7 +152,9 @@ def _interface_backing(name: str) -> str:
         return "virtual"
     try:
         real = device_link.resolve(strict=True)
-    except OSError:
+    except (OSError, RuntimeError):
+        # A device can disappear during hotplug, and a malformed sysfs link
+        # can form a loop. Neither should crash the desktop network panel.
         return "virtual"
     parts = real.parts
     for index in range(len(parts) - 1):
@@ -167,7 +169,7 @@ def _interface_backing(name: str) -> str:
     if driver_link.exists() or driver_link.is_symlink():
         try:
             driver_name = driver_link.resolve(strict=True).name
-        except OSError:
+        except (OSError, RuntimeError):
             driver_name = ""
         if driver_name in _VIRTUAL_WIFI_DRIVERS:
             return "virtual"
