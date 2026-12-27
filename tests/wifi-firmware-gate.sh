@@ -463,6 +463,9 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
     # ---- existing regular destination file is overwritten to 0644 ----------
     d3 = base / "dest-overwrite"
     mf3, r13, r23 = make_fixture(d3, "m")
+    source = r13 / "vendor-a/radio-a.bin.zst"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"critical-vendor-a")
     dd3 = d3 / "dest"
     target = dd3 / "vendor-a/radio-a.bin.zst"
     target.parent.mkdir(parents=True)
