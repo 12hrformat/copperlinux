@@ -125,20 +125,16 @@ lint_scripts
 # or .xz suffix in memory; accept either the raw name or the exact compressed
 # variant, and require compressed payloads to still be present in both the
 # rootfs and initramfs so a loader without decompression cannot silently ship.
-require_wifi_firmware_payload() { # <firmware-root> <label> [--intel]
-  local fwroot="$1" label="$2" want_intel="${3:-}" rel candidate found
+require_wifi_firmware_payload() { # <firmware-root> <label>
+  local fwroot="$1" label="$2" rel candidate found
   if [ ! -d "$fwroot" ]; then
     echo "$label: missing firmware directory $fwroot" >&2
     return 1
   fi
-  for rel in regulatory.db regulatory.db.p7s \
-      mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin \
-      mediatek/WIFI_RAM_CODE_MT7922_1.bin \
-      mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin \
-      mediatek/WIFI_RAM_CODE_MT7961_1.bin \
-      mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin \
-      mediatek/WIFI_RAM_CODE_MT7961_1a.bin \
-      rtw89/rtw8852b_fw-1.bin ; do
+  # Only the generic regulatory database is mandatory. Chipset firmware is
+  # selected from the actual built-in drivers' modules.builtin.modinfo records
+  # by wifi-firmware.py; do not require one vendor's files on every machine.
+  for rel in regulatory.db ; do
     found=0
     for candidate in "$fwroot/$rel" "$fwroot/$rel.zst" "$fwroot/$rel.xz"; do
       if [ -s "$candidate" ]; then
@@ -155,12 +151,6 @@ require_wifi_firmware_payload() { # <firmware-root> <label> [--intel]
       -print -quit 2>/dev/null | grep -q .; then
     echo "$label: no compressed (.zst/.xz) Wi-Fi firmware payload is staged" >&2
     return 1
-  fi
-  if [ "$want_intel" = --intel ]; then
-    if ! find "$fwroot" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null | grep -q .; then
-      echo "$label: no Intel Wi-Fi firmware landed in $fwroot" >&2
-      return 1
-    fi
   fi
   return 0
 }
@@ -508,8 +498,7 @@ require_kernel_config() {
   # because Noble's linux-firmware is almost entirely .zst.
   for sym in WLAN CFG80211 MAC80211 RFKILL \
              FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
-             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
-             MT7921E RTW89 RTW89_PCI RTW89_8852BE ; do
+             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC ; do
     grep -qx "CONFIG_$sym=y" "$cfg" || missing="$missing $sym"
   done
   if [ -n "$missing" ]; then
@@ -741,7 +730,6 @@ build_kernel() {
       --enable WLAN --enable CFG80211 --enable MAC80211 --enable RFKILL \
       --enable FW_LOADER --enable FW_LOADER_COMPRESS \
       --enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD \
-      --enable MT7921E --enable RTW89 --enable RTW89_PCI --enable RTW89_8852BE \
       --disable MAC80211_HWSIM --disable VIRT_WIFI
     # Copper Veil needs Landlock in the active LSM list, not just compiled in.
     scripts/config --set-str LSM "landlock,yama"
@@ -1809,7 +1797,6 @@ build_gui() {
      && [ -x "$TGT/usr/sbin/iw" ] \
      && [ -x "$TGT/usr/sbin/dnsmasq" ] \
      && [ -x "$TGT/usr/sbin/nft" ] \
-     && [ -n "$(find "$TGT/lib/firmware" -name 'iwlwifi-*.ucode*' -print -quit 2>/dev/null)" ] \
      && [ -x "$TGT/usr/bin/amixer" ] \
      && grep -q '^_seatd:' "$TGT/etc/group" \
      && stamped_skip "$WORK/gui.stamp" "$SELF" "$ROOT/network/copper-wifi"; then
@@ -3885,7 +3872,7 @@ build_initramfs() {
     echo "initramfs: failed to stage built-in wireless firmware" >&2
     exit 1
   fi
-  if ! require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs" --intel; then
+  if ! require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs"; then
     echo "initramfs: wireless firmware payload is incomplete; built-in radios cannot probe" >&2
     exit 1
   fi
@@ -4458,7 +4445,7 @@ build_iso() {
     echo "iso: unprivileged ping is not enabled; ping would ask for root" >&2
     exit 1
   fi
-  if ! require_wifi_firmware_payload "$TGT/lib/firmware" "iso" --intel; then
+  if ! require_wifi_firmware_payload "$TGT/lib/firmware" "iso"; then
     echo "iso: the staged Wi-Fi firmware payload is incomplete" >&2
     exit 1
   fi

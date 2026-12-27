@@ -77,8 +77,9 @@ SYSFS_NET=${COPPER_SYSFS_NET:-/sys/class/net}
 wifi_device_kind() { # wifi_device_kind <interface>
     wdk_dev=$1
     case "$wdk_dev" in
-        ''|.|..|.*|*[!A-Za-z0-9_.:-]*) return 1 ;;
+        ''|.|..|.*|*[!A-Za-z0-9_.+-]*) return 1 ;;
     esac
+    [ "${#wdk_dev}" -le 15 ] || return 1
     wdk_sys="$SYSFS_NET/$wdk_dev"
     if [ ! -e "$wdk_sys" ] && [ ! -L "$wdk_sys" ]; then
         printf 'unknown\n'

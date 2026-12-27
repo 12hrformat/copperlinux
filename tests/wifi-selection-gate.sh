@@ -151,9 +151,10 @@ for pair in "copper-wifi:$CLASS_WIFI" "copperinstaller:$CLASS_INST"; do
     expect_kind plain0 virtual
     expect_kind dangling virtual
     expect_kind wlan9 unknown
+    expect_kind wlan0+ unknown
 
     invalid_ok=1
-    for bad_iface in '' '.' '..' '.hidden' 'a/b' 'a b' 'wlan0;rm' 'wlan*'; do
+    for bad_iface in '' '.' '..' '.hidden' 'a/b' 'a b' 'wlan0;rm' 'wlan*' 'interface-name-too-long'; do
         if out=$(kind_of "$cls" "$bad_iface"); then
             bad "$name rejects invalid interface name '$bad_iface'" "accepted as '$out'"
             invalid_ok=0
@@ -350,6 +351,7 @@ fi
 printf 'Devices:\n  wlan1  02:00:00:00:00:01  on  phy0  station\n  wlan0  3c:7c:3f:00:00:01  on  phy1  station\n' > "$TMP/iw-mixed"
 printf 'Devices:\n  wlan1  02:00:00:00:00:01  on  phy0  station\n  wvlan0  3c:7c:3f:00:00:02  on  phy1  station\n' > "$TMP/iw-virtual"
 printf 'Devices:\n  wlan9  3c:7c:3f:00:00:09  on  phy2  station\n' > "$TMP/iw-unknown"
+printf 'Devices:\n  wlo0  3c:7c:3f:00:00:10  on  phy3  station\n  wlx001122334455  3c:7c:3f:00:00:11  on  phy4  station\n' > "$TMP/iw-predictable-names"
 
 run_installer_wrapper() { # run_installer_wrapper <function> <iw-status> <nm-status>
     env COPPER_SYSFS_NET="$SYS/class/net" IWCTL_BIN="$STUB/iwctl" NMCLI_BIN="$STUB/nmcli" \
@@ -374,6 +376,11 @@ if [ "$(run_installer_wrapper wifi_device "$TMP/iw-unknown" "$TMP/nm-unknown")" 
     ok "copperinstaller wrappers keep unknown candidates as a fallback"
 else
     bad "copperinstaller wrappers keep unknown candidates as a fallback"
+fi
+if [ "$(run_installer_wrapper wifi_device "$TMP/iw-predictable-names" "$TMP/nm-unknown")" = wlo0 ]; then
+    ok "copperinstaller iwctl parser accepts wlo and wlx predictable interface names"
+else
+    bad "copperinstaller iwctl parser accepts wlo and wlx predictable interface names"
 fi
 
 for wrapper in wifi_device nmcli_wifi_device; do

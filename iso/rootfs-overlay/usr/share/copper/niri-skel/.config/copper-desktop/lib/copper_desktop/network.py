@@ -16,7 +16,7 @@ from .core import CopperError, first_available, have, run, sanitize_multiline
 
 _SSID_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,32}$")
+_IFACE_RE = re.compile(r"^(?!\.)[A-Za-z0-9_.+-]{1,15}$")
 _SYSFS_NET = Path("/sys/class/net")
 _VIRTUAL_WIFI_DRIVERS = frozenset({"mac80211_hwsim", "virt_wifi"})
 

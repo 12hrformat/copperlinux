@@ -30,7 +30,7 @@ case "$action" in
         # whitespace, quotes, braces, or nft syntax. Validate before the name
         # is interpolated into an nft command.
         case "$iface" in
-            *[!A-Za-z0-9_.:-]*)
+            ''|.|..|.*|*[!A-Za-z0-9_.+-]*)
                 echo "copper-hotspot-auth: invalid interface name '$iface'" >&2
                 exit 1 ;;
         esac

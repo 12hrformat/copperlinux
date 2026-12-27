@@ -29,20 +29,9 @@ command -v python3 >/dev/null 2>&1 || { echo "  FAIL  python3 is missing"; exit 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-# The firmware names the real drivers require: cfg80211's regulatory database,
-# the MediaTek MT7921/MT7922 (MT7961) set, and the Realtek rtw89 8852B image.
-# Keep this list independent of the helper so a dropped name is a failure.
-CRITICAL_FIRMWARE="
-regulatory.db
-regulatory.db.p7s
-mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin
-mediatek/WIFI_RAM_CODE_MT7922_1.bin
-mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin
-mediatek/WIFI_RAM_CODE_MT7961_1.bin
-mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin
-mediatek/WIFI_RAM_CODE_MT7961_1a.bin
-rtw89/rtw8852b_fw-1.bin
-"
+# Only the hardware-independent regulatory database is mandatory. Driver
+# firmware is discovered from the built kernel's built-in module metadata.
+CRITICAL_FIRMWARE="regulatory.db"
 
 echo "wifi-firmware: helper behavior against fixture firmware trees"
 
@@ -65,14 +54,6 @@ spec.loader.exec_module(fw)
 
 CRITICAL = [
     "regulatory.db",
-    "regulatory.db.p7s",
-    "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin",
-    "mediatek/WIFI_RAM_CODE_MT7922_1.bin",
-    "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
-    "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
-    "mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin",
-    "mediatek/WIFI_RAM_CODE_MT7961_1a.bin",
-    "rtw89/rtw8852b_fw-1.bin",
 ]
 
 failures = 0
@@ -96,18 +77,11 @@ def meta(path: Path, records: list[object], trailing_nul: bool = True) -> None:
 
 def critical_records() -> list[str]:
     return [
-        "mt7921e.file=drivers/net/wireless/mediatek/mt76/mt7921/mt7921e",
-        "mt7921e.firmware=mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin",
-        "mt7921e.firmware=mediatek/WIFI_RAM_CODE_MT7922_1.bin",
-        "mt7921e.firmware=mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
-        "mt7921e.firmware=mediatek/WIFI_RAM_CODE_MT7961_1.bin",
-        "mt7921e.firmware=mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin",
-        "mt7921e.firmware=mediatek/WIFI_RAM_CODE_MT7961_1a.bin",
-        "rtw89_8852be.file=drivers/net/wireless/realtek/rtw89/rtw8852be",
-        "rtw89_8852be.firmware=rtw89/rtw8852b_fw-1.bin",
+        "test_wifi.file=drivers/net/wireless/test/test_wifi",
+        "test_wifi.firmware=vendor-a/radio-a.bin",
+        "test_wifi.firmware=vendor-b/radio-b.bin",
         "cfg80211.file=net/wireless/core",
         "cfg80211.firmware=regulatory.db",
-        "cfg80211.firmware=regulatory.db.p7s",
     ]
 
 
@@ -157,7 +131,7 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
     # ---- the helper's critical list matches the contract -------------------
     record(
         list(fw.CRITICAL_FIRMWARE) == CRITICAL,
-        "CRITICAL_FIRMWARE names the regulatory, MediaTek and rtw89 payloads",
+        "CRITICAL_FIRMWARE requires only the generic regulatory database",
         f"got {list(fw.CRITICAL_FIRMWARE)!r}",
     )
 
@@ -247,7 +221,7 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
         text=True,
     )
     record(
-        proc.returncode == 0 and "staged 13 files" in proc.stdout
+        proc.returncode == 0 and "staged 14 files" in proc.stdout
         and (cli_dest / "wild/dir/a.bin").is_file(),
         "the command-line entry point stages firmware and reports counts",
         f"rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}",
@@ -485,7 +459,7 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
     mf3, r13, r23 = make_fixture(d3, "m")
     dd3 = d3 / "dest"
     (dd3 / "mediatek").mkdir(parents=True)
-    target = dd3 / "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin.zst"
+    target = dd3 / "vendor-a/radio-a.bin.zst"
     target.write_bytes(b"old")
     os.chmod(target, 0o600)
     fw.stage_firmware(mf3, [r13, r23], dd3)
@@ -520,8 +494,8 @@ else
     eval "$fn"
 fi
 
-make_payload() { # make_payload <dir> <suffix> [--no-intel]
-    local dir=$1 suffix=$2 no_intel=${3:-} rel
+make_payload() { # make_payload <dir> <suffix>
+    local dir=$1 suffix=$2 rel
     rm -rf "$dir"
     mkdir -p "$dir"
     while IFS= read -r rel; do
@@ -531,30 +505,17 @@ make_payload() { # make_payload <dir> <suffix> [--no-intel]
     done <<EOF
 $CRITICAL_FIRMWARE
 EOF
-    if [ "$no_intel" != --no-intel ]; then
-        printf 'intel' > "$dir/iwlwifi-test.ucode$suffix"
-    fi
 }
 
 make_payload "$TMP/fw-zst" .zst
-if out=$(require_wifi_firmware_payload "$TMP/fw-zst" test --intel 2>&1); then
-    ok "a complete .zst payload with Intel firmware passes --intel"
-else
-    bad "a complete .zst payload with Intel firmware passes --intel" "$out"
-fi
 if out=$(require_wifi_firmware_payload "$TMP/fw-zst" test 2>&1); then
-    ok "a complete .zst payload passes without --intel"
+    ok "a complete .zst payload passes without chipset-specific firmware requirements"
 else
-    bad "a complete .zst payload passes without --intel" "$out"
-fi
-if out=$(require_wifi_firmware_payload "$TMP/fw-zst" test --no-such-flag 2>&1); then
-    ok "an unrecognised option does not silently require Intel"
-else
-    bad "an unrecognised option does not silently require Intel" "$out"
+    bad "a complete .zst payload passes without chipset-specific firmware requirements" "$out"
 fi
 
 make_payload "$TMP/fw-raw" ""
-if out=$(require_wifi_firmware_payload "$TMP/fw-raw" test --intel 2>&1); then
+if out=$(require_wifi_firmware_payload "$TMP/fw-raw" test 2>&1); then
     bad "a raw-only payload is rejected" "accepted files with no compressed payload"
 elif printf '%s' "$out" | grep -q 'no compressed'; then
     ok "a raw-only payload is rejected for having no compressed firmware"
@@ -563,35 +524,21 @@ else
 fi
 
 make_payload "$TMP/fw-xz" .xz
-if out=$(require_wifi_firmware_payload "$TMP/fw-xz" test --intel 2>&1); then
+if out=$(require_wifi_firmware_payload "$TMP/fw-xz" test 2>&1); then
     ok "a complete .xz payload passes"
 else
     bad "a complete .xz payload passes" "$out"
 fi
 
-make_payload "$TMP/fw-no-intel" .zst --no-intel
-if out=$(require_wifi_firmware_payload "$TMP/fw-no-intel" test --intel 2>&1); then
-    bad "missing Intel firmware is rejected with --intel" "accepted payload without iwlwifi-*.ucode*"
-elif printf '%s' "$out" | grep -q 'Intel Wi-Fi firmware'; then
-    ok "missing Intel firmware is rejected and named"
-else
-    bad "missing Intel firmware is rejected and named" "$out"
-fi
-if out=$(require_wifi_firmware_payload "$TMP/fw-no-intel" test 2>&1); then
-    ok "Intel firmware is optional without --intel"
-else
-    bad "Intel firmware is optional without --intel" "$out"
-fi
-
 while IFS= read -r rel; do
     [ -n "$rel" ] || continue
     rm -f "$TMP/fw-zst/$rel" "$TMP/fw-zst/$rel.zst" "$TMP/fw-zst/$rel.xz"
-    if out=$(require_wifi_firmware_payload "$TMP/fw-zst" test --intel 2>&1); then
-        bad "missing critical payload $rel is rejected" "accepted payload without $rel"
+    if out=$(require_wifi_firmware_payload "$TMP/fw-zst" test 2>&1); then
+        bad "missing generic payload $rel is rejected" "accepted payload without $rel"
     elif printf '%s' "$out" | grep -qF "$rel"; then
-        ok "missing critical payload $rel is rejected and named"
+        ok "missing generic payload $rel is rejected and named"
     else
-        bad "missing critical payload $rel is rejected and named" "$out"
+        bad "missing generic payload $rel is rejected and named" "$out"
     fi
     make_payload "$TMP/fw-zst" .zst
 done <<EOF
@@ -638,7 +585,7 @@ initrd_has '--dest "$INITRD/lib/firmware"' \
     "the helper writes firmware into the initramfs tree"
 initrd_has '--report "$WORK/wifi-firmware.manifest.json"' \
     "the helper records a staging manifest"
-initrd_has 'require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs" --intel' \
+initrd_has 'require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs"' \
     "the initramfs payload is asserted before packing"
 initrd_has 'if [ ! -r "$MODINFO" ]' \
     "a missing kernel metadata file fails the initramfs build"
@@ -662,29 +609,18 @@ else
         "helper refs=$(printf '%s\n' "$initrd_fn" | grep -Fc '"$ROOT/wifi-firmware.py"') modinfo refs=$(printf '%s\n' "$initrd_fn" | grep -Fc '"$MODINFO"')"
 fi
 
-if grep -Fq 'require_wifi_firmware_payload "$TGT/lib/firmware" "iso" --intel' "$BUILD"; then
-    ok "the ISO stage asserts the staged firmware payload with --intel"
+if grep -Fq 'require_wifi_firmware_payload "$TGT/lib/firmware" "iso"' "$BUILD"; then
+    ok "the ISO stage asserts generic staged firmware requirements"
 else
-    bad "the ISO stage asserts the staged firmware payload with --intel"
+    bad "the ISO stage asserts generic staged firmware requirements"
 fi
 
-while IFS= read -r rel; do
-    [ -n "$rel" ] || continue
-    if grep -Fq "$rel" "$BUILD" && grep -Fq "$rel" "$HELPER"; then
-        ok "critical firmware $rel is listed by both build.sh and the helper"
-    else
-        bad "critical firmware $rel is listed by both build.sh and the helper"
-    fi
-done <<EOF
-$CRITICAL_FIRMWARE
-EOF
-
-if grep -Fq 'rtw89/rtw8852b_fw.bin' "$BUILD" || grep -Fq 'rtw89/rtw8852b_fw.bin' "$HELPER"; then
-    bad "the stale rtw8852b_fw.bin name without -1 is gone" \
-        "kernel 6.12 declares rtw89/rtw8852b_fw-1.bin"
+if grep -Eq 'mediatek/WIFI_|rtw89/rtw8852|iwlwifi-\\*' "$BUILD" "$HELPER"; then
+    bad "chipset-specific firmware is not hardcoded as globally required"
 else
-    ok "the stale rtw8852b_fw.bin name without -1 is gone"
+    ok "chipset-specific firmware is discovered from built-in driver metadata"
 fi
+
 
 if grep -Fq -- '--enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD' "$BUILD" \
    && grep -Fq 'FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC' "$BUILD"; then

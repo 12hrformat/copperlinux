@@ -168,7 +168,6 @@ for cls in DEVTMPFS OVERLAY_FS EXT4_FS \
            WLAN CFG80211 MAC80211 RFKILL \
            FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
            FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
-           MT7921E RTW89 RTW89_PCI RTW89_8852BE \
            SOUND SND SND_ENS1370 SND_ENS1371 SND_AC97_CODEC SND_USB_AUDIO \
            NAMESPACES UTS_NS IPC_NS USER_NS PID_NS NET_NS \
            CGROUPS CGROUP_BPF BPF BPF_SYSCALL SECURITY SECURITY_LANDLOCK ; do
@@ -197,12 +196,12 @@ else
     bad "the kernel flags enable compressed firmware loading (.xz and .zst)" \
         "missing FW_LOADER_COMPRESS flags in iso/build.sh"
 fi
-if grep -Fq -- '--enable MT7921E --enable RTW89 --enable RTW89_PCI --enable RTW89_8852BE \' "$BUILD"; then
-    ok "the kernel flags enable the MediaTek MT7921 and Realtek rtw89 PCI drivers"
+if ! grep -Eq -- '--enable MT7921E|--enable RTW89|--enable [A-Z0-9_]*8852' "$BUILD"; then
+    ok "no chipset-specific wireless driver is hardcoded in the kernel enable flags"
 else
-    bad "the kernel flags enable the MediaTek MT7921 and Realtek rtw89 PCI drivers" \
-        "missing real PCI driver flags in iso/build.sh"
+    bad "no chipset-specific wireless driver is hardcoded in the kernel enable flags"
 fi
+
 
 # ---- 5. simulated drivers are pruned and explicitly disabled ---------------
 # The Kconfig discovery walks drivers/net/wireless; excluding virtual/ keeps

@@ -146,9 +146,16 @@ run_case "candidate whitespace trimming removed" \
 # 8. interface-name validation is neutralized.
 run_case "interface-name validation removed" \
     pair \
-    "        ''|.|..|.*|*[!A-Za-z0-9_.:-]*) return 1 ;;" \
+    "        ''|.|..|.*|*[!A-Za-z0-9_.+-]*) return 1 ;;" \
     "        no_such_invalid_pattern) return 1 ;;" \
     "invalid interface name|rejects empty, traversal"
+
+# 8b. the Linux 15-byte interface-name limit is removed.
+run_case "interface-name length limit removed" \
+    pair \
+    '[ "${#wdk_dev}" -le 15 ] || return 1' \
+    ':' \
+    "interface-name-too-long|rejects invalid interface"
 
 # 9. the desktop device filter allows virtual Wi-Fi entries through.
 run_case "desktop virtual Wi-Fi filter bypassed" \
@@ -162,7 +169,7 @@ run_case "installer iwctl wrapper bypasses selector" \
     installer \
     'wifi_device() {
     "$IWCTL_BIN" device list 2>/dev/null \
-        | awk '\''$1 ~ /^(wlan|wlp|wi)/ { print $1 }'\'' \
+        | awk '\''$1 !~ /^Devices:?$/ && $1 != "Name" && $1 ~ /[[:alnum:]]/ { print $1 }'\'' \
         | wifi_select_device
 }' \
     'wifi_device() {

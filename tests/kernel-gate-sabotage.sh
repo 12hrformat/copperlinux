@@ -167,27 +167,20 @@ run_case "CONFIG_LSM may list landlock second" \
 run_case "FW_LOADER_COMPRESS_ZSTD dropped from the assert loop" \
     '  for sym in WLAN CFG80211 MAC80211 RFKILL \
              FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
-             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
-             MT7921E RTW89 RTW89_PCI RTW89_8852BE ; do' \
+             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC ; do' \
     '  for sym in WLAN CFG80211 MAC80211 RFKILL \
              FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
              ZSTD_DECOMPRESS XZ_DEC \
-             MT7921E RTW89 RTW89_PCI RTW89_8852BE ; do' \
+             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC ; do' \
     "FW_LOADER_COMPRESS_ZSTD|not in the asserted symbol list"
 
-# 9. the target MediaTek driver drops out of the assert loop.
-run_case "MT7921E dropped from the assert loop" \
-    '  for sym in WLAN CFG80211 MAC80211 RFKILL \
-             FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
-             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
-             MT7921E RTW89 RTW89_PCI RTW89_8852BE ; do' \
-    '  for sym in WLAN CFG80211 MAC80211 RFKILL \
-             FW_LOADER FW_LOADER_COMPRESS FW_LOADER_COMPRESS_XZ \
-             FW_LOADER_COMPRESS_ZSTD ZSTD_DECOMPRESS XZ_DEC \
-             RTW89 RTW89_PCI RTW89_8852BE ; do' \
-    "MT7921E|not in the asserted symbol list"
+# 9. wireless discovery is removed, which would silently omit adapters.
+run_case "wireless Kconfig discovery removed" \
+    '    while IFS= read -r wireless_sym; do' \
+    '    while IFS= read -r not_a_wireless_sym; do' \
+    "wireless|Kconfig|discovered"
 
-# 10. the simulated-driver rejection block is removed: olddefconfig could leave
+# 11. the simulated-driver rejection block is removed: olddefconfig could leave
 # mac80211_hwsim or virt_wifi enabled and userspace would see fake WLANs.
 run_case "simulated Wi-Fi driver rejection is removed" \
     '  if [ -n "$sim" ]; then

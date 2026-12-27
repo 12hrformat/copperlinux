@@ -29,7 +29,7 @@ SETTINGS_VERSION = 1
 SETTINGS_FILE = "settings.json"
 
 _HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
-_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{0,32}$")
+_IFACE_RE = re.compile(r"^(?!\.)(?!\.\.)[A-Za-z0-9_.+-]{0,15}$")
 
 
 @dataclass(frozen=True)
@@ -82,7 +82,7 @@ class Field:
             candidate = str(value).strip()
             if not _IFACE_RE.match(candidate):
                 raise CopperError(
-                    f"{self.key} must be empty or an interface name (letters, digits, . _ : -)",
+                    f"{self.key} must be empty or a Linux interface name (1 to 15 letters, digits, . _ + -)",
                     code="invalid-interface",
                 )
             return candidate

@@ -246,6 +246,15 @@ if as_root true >/dev/null 2>&1; then
     fi
 
     : > "$NFT_LOG"
+    if as_root env PATH="$STUB:/usr/bin:/bin" NFT_LOG="$NFT_LOG" \
+            sh "$HELPER_TEST" allow wlan0+ >"$TMP/out" 2>"$TMP/err" \
+       && grep -qF 'add element inet copper hotspot_ifaces { wlan0+ }' "$NFT_LOG"; then
+        ok "helper accepts valid Linux interface names containing plus"
+    else
+        bad "helper accepts valid Linux interface names containing plus" "$(cat "$TMP/err")"
+    fi
+
+    : > "$NFT_LOG"
     if ! as_root env PATH="$STUB:/usr/bin:/bin" NFT_LOG="$NFT_LOG" TABLE_PRESENT=0 \
             sh "$HELPER_TEST" allow wlan0 >"$TMP/out" 2>"$TMP/err" \
        && grep -q 'refusing to authorize wlan0' "$TMP/err" \

@@ -57,13 +57,12 @@ run_case() {
 
 echo "sabotaging the Wi-Fi firmware gate, one defect at a time:"
 
-# 1. the rtw89 8852B image disappears from the critical contract.
-run_case "rtw89 dropped from CRITICAL_FIRMWARE" \
+# 1. the generic regulatory database disappears from the required contract.
+run_case "regulatory database dropped from CRITICAL_FIRMWARE" \
     wifi-firmware.py \
-    '    "rtw89/rtw8852b_fw-1.bin",
-' \
+    '    "regulatory.db",' \
     '' \
-    "CRITICAL_FIRMWARE|rtw8852b_fw-1"
+    "CRITICAL_FIRMWARE|regulatory.db"
 
 # 2. the missing-critical check no longer fails the build.
 run_case "missing_critical check bypassed" \
@@ -169,7 +168,7 @@ run_case "build.sh drops the /usr/lib/firmware root" \
 # 14. the initramfs no longer asserts the staged payload before packing.
 run_case "initramfs payload assertion removed" \
     build.sh \
-    '  if ! require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs" --intel; then
+    '  if ! require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs"; then
     echo "initramfs: wireless firmware payload is incomplete; built-in radios cannot probe" >&2
     exit 1
   fi
@@ -177,12 +176,12 @@ run_case "initramfs payload assertion removed" \
     '' \
     "initramfs payload is asserted|payload assertion"
 
-# 15. the stale rtw8852b_fw.bin name (without -1) creeps back in.
-run_case "stale rtw8852b_fw.bin name reintroduced" \
+# 15. a chipset firmware name is reintroduced as a global build requirement.
+run_case "chipset firmware hardcoded into build requirements" \
     build.sh \
-    '      rtw89/rtw8852b_fw-1.bin ; do' \
-    '      rtw89/rtw8852b_fw.bin ; do' \
-    "stale rtw8852b_fw|rtw8852b_fw\\.bin"
+    '  for rel in regulatory.db ; do' \
+    '  for rel in regulatory.db vendor-a/radio-a.bin ; do' \
+    "chipset-specific firmware|vendor-a/radio-a"
 
 # 16. compressed-firmware enable flags disappear from the kernel config.
 run_case "compressed-firmware enable flags removed" \

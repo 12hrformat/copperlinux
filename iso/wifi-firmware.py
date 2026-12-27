@@ -26,19 +26,10 @@ from pathlib import Path
 WIRELESS_PREFIXES = ("drivers/net/wireless/", "net/wireless/")
 COMPRESSED_SUFFIXES = ("", ".zst", ".xz")
 
-# Firmware the image cannot work without: the regulatory database for cfg80211,
-# the MediaTek MT7921/MT7922 (MT7961 radio) files for the target PCI adapter,
-# and the Realtek rtw89 8852B image for the supported PCI fallback family.
+# Only hardware-independent firmware is mandatory. Chipset firmware is
+# discovered from the built-in drivers' modules.builtin.modinfo metadata.
 CRITICAL_FIRMWARE = (
     "regulatory.db",
-    "regulatory.db.p7s",
-    "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin",
-    "mediatek/WIFI_RAM_CODE_MT7922_1.bin",
-    "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
-    "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
-    "mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin",
-    "mediatek/WIFI_RAM_CODE_MT7961_1a.bin",
-    "rtw89/rtw8852b_fw-1.bin",
 )
 
 

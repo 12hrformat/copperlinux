@@ -247,9 +247,9 @@ has "$BUILD" '--firmware-root "$TGT/usr/lib/firmware"' \
     "the helper also searches /usr/lib/firmware"
 has "$BUILD" '--dest "$INITRD/lib/firmware"' \
     "the helper writes firmware into the initramfs"
-has "$BUILD" 'require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs" --intel' \
+has "$BUILD" 'require_wifi_firmware_payload "$INITRD/lib/firmware" "initramfs"' \
     "the initramfs asserts the wireless firmware payload before packing"
-has "$BUILD" 'require_wifi_firmware_payload "$TGT/lib/firmware" "iso" --intel' \
+has "$BUILD" 'require_wifi_firmware_payload "$TGT/lib/firmware" "iso"' \
     "the ISO stage asserts the wireless firmware payload"
 has "$BUILD" '--enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD' \
     "the kernel enables compressed firmware loading for Noble's .zst/.xz files"
@@ -356,20 +356,11 @@ if [ $# -gt 0 ]; then
     else
         bad "the staged image has iwd and EAD state directories"
     fi
-    for fw_name in regulatory.db regulatory.db.p7s \
-        mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin \
-        mediatek/WIFI_RAM_CODE_MT7922_1.bin \
-        mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin \
-        mediatek/WIFI_RAM_CODE_MT7961_1.bin \
-        mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin \
-        mediatek/WIFI_RAM_CODE_MT7961_1a.bin \
-        rtw89/rtw8852b_fw-1.bin; do
-        if firmware_present "$root" "$fw_name"; then
-            ok "the staged image has $fw_name (raw, .zst or .xz)"
-        else
-            bad "the staged image has $fw_name (raw, .zst or .xz)"
-        fi
-    done
+    if firmware_present "$root" regulatory.db; then
+        ok "the staged image has the generic regulatory database"
+    else
+        bad "the staged image has the generic regulatory database"
+    fi
 fi
 
 if [ "$fails" -ne 0 ]; then

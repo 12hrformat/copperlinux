@@ -480,7 +480,11 @@ class SettingsTests(IsolatedEnvTestCase):
         iface = settings.FIELDS["waybar.network_interface"]
         self.assertEqual(iface.coerce(" wlan0 "), "wlan0")
         self.assertEqual(iface.coerce("eth0.2"), "eth0.2")
+        self.assertEqual(iface.coerce("wlan0+"), "wlan0+")
         self.assertEqual(iface.coerce(""), "")
+        with self.assertRaises(CopperError) as caught:
+            iface.coerce("x" * 16)
+        self.assertEqual(caught.exception.code, "invalid-interface")
         with self.assertRaises(CopperError) as caught:
             iface.coerce("wlan0;rm")
         self.assertEqual(caught.exception.code, "invalid-interface")
@@ -1328,6 +1332,8 @@ class NetworkTests(IsolatedEnvTestCase):
         self.assertEqual(caught.exception.code, "missing-nmcli")
 
     def test_validation_rejects_bad_inputs_before_running(self) -> None:
+        self.assertEqual(network._valid_interface("wlan0+"), "wlan0+")
+        self.assertEqual(network._valid_interface("wlx001122334455"), "wlx001122334455")
         cases = (
             ("ssid", dict(ssid=""), "invalid-ssid"),
             ("ssid", dict(ssid="-leading-dash"), "invalid-ssid"),
@@ -1337,6 +1343,8 @@ class NetworkTests(IsolatedEnvTestCase):
             ("password", dict(ssid="Net", password="bad\npass"), "invalid-password"),
             ("password", dict(ssid="Net", password="a" * 129), "invalid-password"),
             ("interface", dict(ssid="Net", interface="wlan0;rm"), "invalid-interface"),
+            ("interface", dict(ssid="Net", interface=".hidden"), "invalid-interface"),
+            ("interface", dict(ssid="Net", interface="x" * 16), "invalid-interface"),
         )
         for label, kwargs, code in cases:
             with self.subTest(label=label, kwargs=kwargs):
@@ -1396,6 +1404,8 @@ class NetworkTests(IsolatedEnvTestCase):
             "plain0": "virtual",  # no device link
             "dangling": "virtual",  # dangling device link
             "wlan9": "unknown",  # absent sysfs entry is a fallback
+            "wlan0+": "unknown",  # Linux permits plus in interface names
+            "x" * 16: "virtual",  # Linux interface names are limited to 15 bytes
             "": "virtual",
             ".": "virtual",
             "..": "virtual",
