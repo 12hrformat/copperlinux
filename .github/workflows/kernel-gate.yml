@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   verify-kernel:
-    name: Verify newest active upstream LTS
+    name: Verify newest upstream stable
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -28,13 +28,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ca-certificates gpgv python3 wget
 
-      - name: Compare Copper's kernel lock with the newest active LTS
+      - name: Compare Copper's kernel lock with the newest stable
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          # Read the committed lock, then resolve kernel.org's current active
-          # longterm release. The live resolver authenticates sha256sums.asc
+          # Read the committed lock, then resolve kernel.org's current stable
+          # release. The live resolver authenticates sha256sums.asc
           # with Copper's pinned kernel.org autosigner key before returning.
           locked_record="$(bash iso/kernel-release.sh --from-lock)"
           upstream_record="$(bash iso/kernel-release.sh)"
@@ -43,7 +43,7 @@ jobs:
           upstream_version="${upstream_record%% *}"
 
           echo "Copper locked kernel: ${locked_version}"
-          echo "Newest active upstream LTS: ${upstream_version}"
+          echo "Newest upstream stable: ${upstream_version}"
 
           # Compare the full lock record, not only the version. This also
           # catches stale source URLs, release dates, or signed SHA-256 values.
@@ -57,5 +57,5 @@ jobs:
             exit 1
           fi
 
-          echo "Kernel gate passed: iso/kernel.lock matches the verified active LTS release." \
+          echo "Kernel gate passed: iso/kernel.lock matches the verified latest stable release." \
             >> "${GITHUB_STEP_SUMMARY}"

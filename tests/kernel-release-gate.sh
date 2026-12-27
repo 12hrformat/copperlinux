@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # kernel-release-gate.sh -- prove the kernel version is resolved automatically
 # from kernel.org and authenticated against kernel.org's signed checksums,
-# with no hardcoded version in build.sh or CI.
+# with no hardcoded version in build.sh or CI; the selected channel is stable.
 #
 # Rootless and network-free: wget/gpgv are stubbed with fixtures so every
 # branch (EOL filtering, wrong key, bad signature, missing digest, lock
@@ -93,6 +93,9 @@ cat > "$TMP/releases.json" <<'EOF'
     {"moniker": "stable", "version": "7.3.11", "iseol": false,
      "released": {"isodate": "2026-12-23"},
      "source": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz"},
+    {"moniker": "stable", "version": "7.3.10", "iseol": false,
+     "released": {"isodate": "2026-12-19"},
+     "source": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.10.tar.xz"},
     {"moniker": "longterm", "version": "6.18.71", "iseol": false,
      "released": {"isodate": "2026-12-23"},
      "source": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.71.tar.xz"},
@@ -113,20 +116,22 @@ EOF
 cat > "$TMP/releases-bad.json" <<'EOF'
 {
   "releases": [
-    {"moniker": "longterm", "version": "6.19.1", "iseol": false,
+    {"moniker": "stable", "version": "7.5.1", "iseol": false,
      "released": {"isodate": "2026-12-24"},
      "source": "https://evil.example/linux-6.19.1.tar.xz"}
   ]
 }
 EOF
 cat > "$TMP/manifest.txt" <<'EOF'
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ChangeLog-6.18
-1111111111111111111111111111111111111111111111111111111111111111  linux-6.18.71.tar.xz
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ChangeLog-7.3
+8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e  linux-7.3.11.tar.xz
+3333333333333333333333333333333333333333333333333333333333333333  linux-7.3.10.tar.xz
 2222222222222222222222222222222222222222222222222222222222222222  linux-6.12.123.tar.xz
-3333333333333333333333333333333333333333333333333333333333333333  linux-6.18.70.tar.xz
+1111111111111111111111111111111111111111111111111111111111111111  linux-6.18.71.tar.xz
+4444444444444444444444444444444444444444444444444444444444444444  linux-6.18.70.tar.xz
 EOF
 cat > "$TMP/manifest-missing.txt" <<'EOF'
-1111111111111111111111111111111111111111111111111111111111111111  linux-6.18.70.tar.xz
+3333333333333333333333333333333333333333333333333333333333333333  linux-7.3.10.tar.xz
 EOF
 export RELEASES_JSON="$TMP/releases.json" SIG_TEXT="$TMP/manifest.txt"
 export WGET_URLS="$TMP/wget.urls" GPGV_STATUS="$TMP/gpgv.status" GPGV_MODE=valid
@@ -197,27 +202,26 @@ reset() {
 # ---- live resolution policy ------------------------------------------------
 reset
 out=$(bash "$RESOLVER" 2>"$TMP/err") && rc=0 || rc=$?
-want='6.18.71 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.71.tar.xz 1111111111111111111111111111111111111111111111111111111111111111 2026-12-23'
+want='7.3.11 https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz 8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e 2026-12-23'
 if [ "$rc" -eq 0 ] && [ "$out" = "$want" ] \
    && grep -qFx 'https://www.kernel.org/releases.json' "$WGET_URLS" \
-   && grep -qFx 'https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc' "$WGET_URLS"; then
-    ok "selects the highest non-EOL longterm release and verifies its signed digest"
+   && grep -qFx 'https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc' "$WGET_URLS"; then
+    ok "selects the highest non-EOL stable release and verifies its signed digest"
 else
-    bad "selects the highest non-EOL longterm release and verifies its signed digest" \
+    bad "selects the highest non-EOL stable release and verifies its signed digest" \
         "rc=$rc out='$out' err='$(cat "$TMP/err")'"
 fi
 
 reset
-if [ "$(bash "$RESOLVER" --series 6.12)" = \
-     '6.12.123 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.123.tar.xz 2222222222222222222222222222222222222222222222222222222222222222 2026-12-19' ]; then
-    ok "--series restricts resolution to one active LTS branch"
+if [ "$(bash "$RESOLVER" --series 7.3)" = "$want" ]; then
+    ok "--series restricts resolution to one stable branch"
 else
-    bad "--series restricts resolution to one active LTS branch"
+    bad "--series restricts resolution to one stable branch"
 fi
 
 reset
 if [ "$(bash "$RESOLVER" --version 6.18.70)" = \
-     '6.18.70 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.70.tar.xz 3333333333333333333333333333333333333333333333333333333333333333 2026-12-16' ]; then
+     '6.18.70 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.70.tar.xz 4444444444444444444444444444444444444444444444444444444444444444 2026-12-16' ]; then
     ok "--version resolves a specific active release from the signed manifest"
 else
     bad "--version resolves a specific active release from the signed manifest"

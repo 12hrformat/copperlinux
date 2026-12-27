@@ -1,5 +1,5 @@
-# Automatically follow upstream Linux LTS releases.
-# Resolves the newest active longterm kernel from kernel.org/releases.json,
+# Automatically follow upstream Linux stable releases.
+# Resolves the newest non-EOL stable kernel from kernel.org/releases.json,
 # verifies its tarball SHA-256 against kernel.org's PGP-signed sha256sums.asc,
 # and commits iso/kernel.lock when upstream bumps, then dispatches the ISO
 # publish workflow. A token push does not start other workflows by itself.
@@ -30,7 +30,7 @@ jobs:
           persist-credentials: true
       - name: Install signature verification tool
         run: sudo apt-get install -y gpgv
-      - name: Resolve and verify the latest active LTS
+      - name: Resolve and verify the latest stable
         run: bash iso/kernel-release.sh --update-lock | tee /tmp/kernel.release
       - name: Commit a kernel bump if the lock changed
         if: github.ref == 'refs/heads/main'
@@ -40,14 +40,14 @@ jobs:
         run: |
           set -euo pipefail
           if git diff --quiet -- iso/kernel.lock; then
-            echo "iso/kernel.lock is already at the latest active LTS"
+            echo "iso/kernel.lock is already at the latest stable release"
             exit 0
           fi
           version=$(awk 'NF && $1 !~ /^#/ { print $1; exit }' /tmp/kernel.release)
           git add iso/kernel.lock
           git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit -m "Bump Linux LTS to $version" \
+              commit -m "Bump Linux stable to $version" \
               -m "Resolved automatically from kernel.org releases.json and verified against kernel.org's PGP-signed sha256sums.asc (kernel autosigner key)."
           git fetch origin main
           git -c user.name='github-actions[bot]' \

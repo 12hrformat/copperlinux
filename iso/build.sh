@@ -47,10 +47,10 @@ export FORCE_UNSAFE_CONFIGURE=1
 
 # Kernel version to build. No version is hardcoded here. A normal build reads
 # iso/kernel.lock. kernel-release.sh produces that lock by selecting the newest
-# active LTS from kernel.org and authenticating its SHA-256 against the
+# non-EOL stable release from kernel.org and authenticating its SHA-256 against the
 # PGP-signed sha256sums.asc. The lock makes builds reproducible and
 # offline-capable; the scheduled kernel-bump workflow refreshes it as upstream
-# LTS releases advance. This follows kernel.org longterm, not mainline.
+# stable releases advance. This follows kernel.org stable, not mainline.
 # KREL=X.Y.Z overrides to a specific active upstream release (also verified
 # from kernel.org); COPPER_KERNEL_AUTO=1 refreshes the lock before building.
 KERNEL_RELEASE="$ROOT/kernel-release.sh"
