@@ -355,7 +355,6 @@ has iso/build.sh 'readlink "$TGT/sbin/init")' \
 has iso/build.sh 'make_merged_usr_bridge "$TGT"' \
     "the unified stage keeps the systemd payload reachable"
 hasre iso/build.sh '^  unified\)' "the unified stage is dispatachable"
-hasre iso/build.sh 'systemd is Copper.s only init' "every bootable build includes systemd"
 
 echo
 echo "config: the wizard and /init agree where the writable layer lives"

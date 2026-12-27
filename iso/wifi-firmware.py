@@ -224,6 +224,18 @@ def stage_firmware(
 
     selected: dict[str, Path] = {}
     missing: list[str] = []
+
+    # The regulatory database and its signature are image-wide inputs, not
+    # module firmware declarations. cfg80211 commonly declares regulatory.db
+    # but does not declare regulatory.db.p7s in modules.builtin.modinfo.
+    # Add both when present; the common missing_critical check below fails
+    # closed if either is absent.
+    for critical in CRITICAL_FIRMWARE:
+        hit = find_exact(roots, critical)
+        if hit is not None:
+            rel, source = hit
+            selected.setdefault(rel, source)
+
     for name in declared:
         validate_relative(name)
         if any(ch in name for ch in "*?["):

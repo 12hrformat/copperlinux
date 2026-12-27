@@ -173,11 +173,33 @@ run_case "FW_LOADER_COMPRESS_ZSTD dropped from the assert loop" \
              ZSTD_DECOMPRESS XZ_DEC ; do' \
     "FW_LOADER_COMPRESS_ZSTD|not in the asserted symbol list"
 
-# 9. wireless discovery is removed, which would silently omit adapters.
-run_case "wireless Kconfig discovery removed" \
-    '    while IFS= read -r wireless_sym; do' \
-    '    while IFS= read -r not_a_wireless_sym; do' \
-    "wireless|Kconfig|discovered"
+# 9. wireless Kconfig discovery is removed from both generated symbol walks.
+T=$(mktemp -d /tmp/kernel-sabotage.XXXXXX) || exit 1
+copy_gate_tree "$T/repo"
+python3 - "$T/repo/iso/build.sh" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding='utf-8').read()
+old = 'find "$KD/drivers/net/wireless"'
+if s.count(old) != 2:
+    sys.exit(f'NO-MATCH: expected two wireless discovery walks, found {s.count(old)}')
+s = s.replace(old, 'find "$KD/drivers/net/ethernet"')
+open(p, 'w', encoding='utf-8').write(s)
+PY
+if [ $? -ne 0 ]; then
+    echo "BROKEN sabotage (did not apply): wireless Kconfig discovery removed"
+    fails=$((fails + 1))
+else
+    out=$(bash "$T/repo/tests/kernel-gate.sh" 2>&1); rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -qE 'wireless driver discovery walks'; then
+        echo "  ok    gate rejects: wireless Kconfig discovery removed"
+    else
+        echo "  FAIL  gate MISSED: wireless Kconfig discovery removed (rc=$rc)"
+        printf '%s\n' "$out" | grep -iE 'FAIL' | head -4 | sed 's/^/          /'
+        fails=$((fails + 1))
+    fi
+fi
+rm -rf "$T"
 
 # 11. the simulated-driver rejection block is removed: olddefconfig could leave
 # mac80211_hwsim or virt_wifi enabled and userspace would see fake WLANs.

@@ -186,7 +186,7 @@ with tempfile.TemporaryDirectory(prefix="wifi-fw-gate-") as td:
     record(report["modules"] == 6, "counts only built-in wireless modules", f"got {report['modules']}")
     record(report["declared"] == 13, "counts unique declared firmware names", f"got {report['declared']}")
     record(report["missing"] == expected_missing, "tolerates unavailable legacy firmware and reports it", f"got {report['missing']}")
-    record(report["copied"] == 13, "copies critical firmware plus wildcard and symlink matches", f"got {report['copied']}")
+    record(report["copied"] == 14, "copies both critical regulatory files plus wildcard and symlink matches", f"got {report['copied']}")
     for name in CRITICAL:
         copied = dest / (name + ".zst")
         record(copied.is_file() and copied.read_bytes().startswith(b"critical-"), f"critical {name} staged with .zst suffix")

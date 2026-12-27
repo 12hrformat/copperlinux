@@ -657,7 +657,7 @@ short
         bad "a multibyte hotspot password over 63 bytes is rejected"
     fi
 
-    if run_wifi '2\nCopperTest\npass\tword\n5\n'; then
+    if run_wifi "$(printf '2\nCopperTest\npass\tword\n5\n')"; then
         if ! grep -q '^connection add ' "$NM_LOG" \
            && grep -q 'Password must not contain control characters' "$TMP/wifi.out"; then
             ok "a hotspot password containing control characters is rejected"

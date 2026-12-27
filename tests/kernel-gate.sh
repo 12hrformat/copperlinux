@@ -180,10 +180,14 @@ done
 
 # Driver symbols are discovered from the resolved kernel Kconfig tree, rather
 # than a manually maintained list of chipset names.
-if grep -Fq 'find "$KD/drivers/net/wireless"' "$BUILD" && grep -Fq '(menuconfig|config)' "$BUILD" && grep -Fq 'config[[:space:]]+WLAN_VENDOR_' "$BUILD"; then
-    ok "wireless driver groups and symbols are discovered from Kconfig"
+wireless_discovery_count=$(grep -Fc 'find "$KD/drivers/net/wireless"' "$BUILD" || true)
+if [ "$wireless_discovery_count" -eq 2 ] \
+   && grep -Fq '(menuconfig|config)' "$BUILD" \
+   && grep -Fq 'config[[:space:]]+WLAN_VENDOR_' "$BUILD"; then
+    ok "both wireless driver discovery walks read the kernel Kconfig tree"
 else
-    bad "wireless driver groups and symbols are discovered from Kconfig"
+    bad "both wireless driver discovery walks read the kernel Kconfig tree" \
+        "found $wireless_discovery_count wireless Kconfig walks, expected 2"
 fi
 
 # ---- 4. generic compressed-firmware support is requested -----------------
