@@ -1,4 +1,4 @@
-<h1 align="center">🟠 Copper Linux</h1>
+<h1 align="center">Copper Linux - Official Github repository</h1>
 
 <p align="center">
   <img src="Copper-main.png" alt="Copper Linux logo" width="90%" />
@@ -83,7 +83,7 @@ More coming soon!
 
 Use "copper-desktop" for automatic desktop fallback. Desktop launchers also support a "--check" option to verify their required components.
 
-See the "desktop recovery guide" (docs/desktop-recovery.md).
+See the [desktop recovery guide](docs/desktop-recovery.md).
 
 ---
 
@@ -114,7 +114,7 @@ sudo ingot update
 ```
 Browse the repository:
 
-"12hrformat/copper-ingot-repo" (https://github.com/12hrformat/copper-ingot-repo)
+[12hrformat/copper-ingot-repo](https://github.com/12hrformat/copper-ingot-repo)
 
 ---
 
@@ -190,7 +190,7 @@ Do not rely on the current Live USB session for permanent storage of important f
 
 Copper Linux is currently in beta.
 
-"Download the latest release →" (https://github.com/12hrformat/copperlinux/releases/latest)
+[**Download the latest release →**](https://github.com/12hrformat/copperlinux/releases/latest)
 
 You can also browse previous releases and their accompanying changelogs.
 
@@ -211,17 +211,17 @@ We recommend testing Copper in a virtual machine or on spare hardware before usi
 Want to build Copper yourself?
 
 Clone the repository:
-
+```
 git clone https://github.com/12hrformat/copperlinux.git
 cd copperlinux
-
+```
 Start the build:
-
+```
 sudo bash iso/build.sh
-
+```
 For build dependencies, configuration, and additional instructions, see:
 
-""iso/README.md"" (iso/README.md)
+[iso/README.md](iso/README.md)
 
 ---
 
@@ -238,19 +238,18 @@ You can help by:
 - Improving documentation.
 - Working on hardware support and system development.
 
-Check the "open issues" (https://github.com/12hrformat/copperlinux/issues) or submit a pull request.
+Check the [open issues](https://github.com/12hrformat/copperlinux/issues) or submit a pull request.
 
 ---
 
 ## 🔗 Links
 
 Resource| Link
-Official website| "Copper Linux" (https://12hrformat.github.io/copperlinux-site/)
-Source code| "GitHub" (https://github.com/12hrformat/copperlinux)
-Downloads| "Releases" (https://github.com/12hrformat/copperlinux/releases)
-Package manager repository| "Copper Ingot Repository" (https://github.com/12hrformat/copper-ingot-repo)
-Issues| "Report a bug" (https://github.com/12hrformat/copperlinux/issues)
-Community| "Discord" (https://discord.gg/qCQdxNV9Va)
+Official website| [Copper Linux](https://12hrformat.github.io/copperlinux-site/)
+Source code| [GitHub](https://github.com/12hrformat/copperlinux)
+Downloads| [Releases](https://github.com/12hrformat/copperlinux/releases)
+Package manager repository| [Copper Ingot Repository](https://github.com/12hrformat/copper-ingot-repo)
+Issues| [Report a bug](https://github.com/12hrformat/copperlinux/issues)
 Contact| 12hrformat@proton.me
 
 ---
