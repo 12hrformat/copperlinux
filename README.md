@@ -1,12 +1,18 @@
-# 🟠 Copper Linux
+<h1 align="center">🟠 Copper Linux</h1>
 
 <p align="center">
   <img src="Copper-main.png" alt="Copper Linux logo" width="90%" />
-</p>An independent Linux distribution. Built from source.
+</p>
 
-"Latest Release" (https://img.shields.io/github/v/release/12hrformat/copperlinux?include_prereleases&style=flat-square&color=C59BFF)
-"Repository Size" (https://img.shields.io/github/repo-size/12hrformat/copperlinux?style=flat-square&color=A66CCD)
-"License" (https://img.shields.io/github/license/12hrformat/copperlinux?style=flat-square&color=C59BFF)
+<p align="center">
+  An independent Linux distribution. Built from source.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/github/v/release/12hrformat/copperlinux?include_prereleases&style=flat-square&color=C59BFF" />
+  <img src="https://img.shields.io/github/repo-size/12hrformat/copperlinux?style=flat-square&color=A66CCD" />
+  <img src="https://img.shields.io/github/license/12hrformat/copperlinux?style=flat-square&color=C59BFF" />
+</p>
 
 <p align="center">
   <a href="#what-is-copper">About</a> •
@@ -23,9 +29,13 @@
 
 Copper is an independent Linux distribution built from source. It features systemd as PID 1, Bash and Zsh, its own package manager (Ingot), and multiple desktop environments.
 
-No, Copper isn't based on Arch, Debian, Ubuntu, or another pre-built distribution. It's Copper.
+**No, Copper isn't based on Arch, Debian, Ubuntu, or another pre-built distribution. It's Copper.**
 
-"Website" (https://12hrformat.github.io/copperlinux-site/) · "Download" (https://github.com/12hrformat/copperlinux/releases/latest) · "Contribute" (https://github.com/12hrformat/copperlinux/issues)
+<p align="center">
+  <a href="https://12hrformat.github.io/copperlinux-site/">Website</a> •
+  <a href="https://github.com/12hrformat/copperlinux/releases/latest">Download</a> •
+  <a href="https://github.com/12hrformat/copperlinux/issues">Contribute</a>
+</p>
 
 ---
 
