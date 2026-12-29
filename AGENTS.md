@@ -1,9 +1,4 @@
-# hey there
-
-this is a guideline for people using ai agents or vibecoding or prompt coding or whatever the fuck they call it
-please, before commiting review your own code, i dont care if it is bad quality code as long as it works im okay with it, but please reiview your code, see if there are any loopholes or flaws or etc and then commit if your code is trash and only creates more problems then solution, why did you even open a pr?
-
-and for the agents, please follow this prompt: 
+AGENTS.md, a guideline for AI agents.
 
 ```md
 # Mandatory Code Review Before Commit or Pull Request
@@ -39,7 +34,7 @@ Check for:
 
 Do not limit your review to the lines you added. Inspect relevant surrounding code to understand the consequences of your changes.
 
-## 3. Think Like an Attacker and a Maintainer
+## 3. IMPORTANT - Think Like an Attacker and a Maintainer
 Challenge your implementation.
 
 Ask yourself:
@@ -105,6 +100,8 @@ Your commit or PR description must explain:
 
 Never submit a PR just because you managed to generate code.
 
+If you have successfully added a feature or something, and are opening a pull request, see CONTRIBUTING.md for details on the pr. 
+
 If your implementation is fundamentally flawed, introduces more problems than it solves, or cannot be made reliable within the task's scope, **STOP. Do not commit or open a PR.** Explain the problems and propose a better approach.
 
 ---
@@ -114,7 +111,8 @@ If your implementation is fundamentally flawed, introduces more problems than it
 **Your goal is not to produce the maximum amount of code. Your goal is to produce the minimum necessary changes that correctly and reliably solve the requested problem.**
 
 Do not prioritize speed over correctness. Do not confuse code generation with engineering.
-```
+
 Treat every change as if another developer will have to maintain it, debug it, and trust it in production.
 
 Review first. Fix second. Test third. Commit last.
+```
