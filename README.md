@@ -242,10 +242,5 @@ Check the [open issues](https://github.com/12hrformat/copperlinux/issues) or sub
 
 ---
 
-<p align="center">Copper Linux is built in the open.
-
-Understand your system. Control your environment. Build something independent.
-
-🟠
-
+<p align="center">Copper Linux is built in the open. Understand your system. Control your environment. Build something independent.
 </p>
