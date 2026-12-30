@@ -1,7 +1,7 @@
 <h1 align="center">Copper Linux - Official Github repository</h1>
 
 <p align="center">
-  <img src="Copper-main.png" alt="Copper Linux logo" width="90%" />
+  <img src="Copper.png" alt="Copper Linux logo" width="90%" />
 </p>
 
 <p align="center">
