@@ -1,6 +1,7 @@
 #!/bin/sh
-# LiquidMetal smoke/regression gate. No root, network, display server or GTK
-# import is required; Ingot itself is exercised separately by ingot-gate.sh.
+# LiquidMetal smoke/regression gate. No root or network is required.
+# GTK UI tests run when PyGObject, a D-Bus session and Xvfb are available;
+# Ingot's install transaction is exercised separately by ingot-gate.sh.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
@@ -92,9 +93,21 @@ else
     printf '  skip GTK 3 stylesheet parser (PyGObject is not installed on this host)\n'
 fi
 
+if command -v dbus-run-session >/dev/null 2>&1 && command -v xvfb-run >/dev/null 2>&1 && python3 -c 'import gi' >/dev/null 2>&1; then
+    if dbus-run-session -- xvfb-run -a env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_liquidmetal_ui.py; then
+        ok "GTK window, catalog paging, filters, update state and dialog lifecycle"
+    else
+        bad "GTK window, catalog paging, filters, update state and dialog lifecycle"
+    fi
+else
+    printf '  skip GTK UI integration tests (requires PyGObject, D-Bus session and Xvfb)\n'
+fi
+
 if grep -q 'liquidmetal-gate.sh' tests/branch-gate.sh \
    && grep -q 'tests/liquidmetal-gate.sh' .github/workflows/build-iso.yml \
-   && grep -q 'test_liquidmetal.py' .github/workflows/build-iso.yml; then
+   && grep -q 'test_liquidmetal.py' .github/workflows/build-iso.yml \
+   && grep -q 'test_liquidmetal_ui.py' tests/liquidmetal-gate.sh \
+   && grep -q 'tests/liquidmetal-gate.sh' .github/workflows/liquidmetal-compat.yml; then
     ok "LiquidMetal regression checks are wired into CI"
 else
     bad "LiquidMetal regression checks are wired into CI"

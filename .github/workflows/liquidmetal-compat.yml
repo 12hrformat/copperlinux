@@ -1,0 +1,32 @@
+# Focused guard for LiquidMetal's GTK surface and Ingot adapter.
+# Runs on main as well as feature branches so upstream Ingot/build changes
+# are checked immediately after they land, not only when a feature branch builds.
+name: liquidmetal-compatibility
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  liquidmetal:
+    name: LiquidMetal backend and GTK compatibility
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install GTK and headless display test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            python3-gi gir1.2-gtk-3.0 xvfb dbus-daemon
+      - name: LiquidMetal compatibility and regression suite
+        run: time env PYTHONDONTWRITEBYTECODE=1 sh tests/liquidmetal-gate.sh

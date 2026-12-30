@@ -13,13 +13,15 @@ file ownership, installation, removal, transaction journaling and recovery.
 
 ## User experience
 
-- **Discover:** browse the signed Ingot index, search package names and
-  categories, and open package details.
-- **Installed:** see the package names and versions recorded by Ingot, and
-  request removal after confirmation.
+- **Discover:** browse the signed Ingot index in pages, search package names
+  and categories, and open package details. Signed descriptions are loaded on
+  demand and cached only for the current catalog snapshot.
+- **Installed:** see the package names and versions recorded by Ingot, filter
+  the list, and request removal after confirmation.
 - **Updates:** manually check installed packages against signed package
-  metadata, inspect the available changes and explicitly request one update or
-  an Ingot update-all transaction. LiquidMetal never silently applies updates.
+  metadata, see per-package progress and partial-check failures, inspect the
+  available changes and explicitly request one update or an Ingot update-all
+  transaction. LiquidMetal never silently applies updates.
 - **Activity:** see a session-local record of operations initiated through
   this window and their outcomes.
 
@@ -55,11 +57,12 @@ Only the following mutations are exposed:
 - `update [NAME]`
 
 The GUI asks for confirmation before every mutation. When run as an ordinary
-user, the backend invokes the fixed `/usr/bin/ingot` path through `pkexec`,
-so the existing Polkit agent handles authentication. When explicitly run as
-root, it calls Ingot directly. The privileged child gets a minimal environment
-with a fixed system PATH; caller-provided loader, Python, repository and test
-environment overrides are not inherited.
+user, the backend invokes the fixed `/usr/bin/pkexec` path with the fixed
+`/usr/bin/ingot` path, so caller-controlled PATH entries cannot select the
+privileged executable. The existing Polkit agent handles authentication. When
+explicitly run as root, it calls Ingot directly. The child gets a minimal
+environment with a fixed system PATH; caller-provided loader, Python,
+repository and test environment overrides are not inherited.
 
 The UI does not extract package archives, write into system directories,
 modify Ingot manifests or reproduce Ingot's transaction logic. It delegates
@@ -80,9 +83,11 @@ whose payload bytes are identical.
   main loop.
 - A single operation is allowed at a time. Repeated clicks cannot start
   overlapping package transactions through the same window.
-- Read calls and mutations have time limits.
-- Mutation output is redirected to a temporary file instead of an unbounded
-  pipe, then only a bounded tail is kept for the activity log.
+- Read calls and mutations have time limits and run in their own process
+  group, so timed-out Ingot commands and their helper processes are terminated.
+- Read and mutation output is drained concurrently and retained in bounded
+  buffers while the process is running; output volume cannot grow application
+  memory without limit.
 - A running transaction prevents the window from being closed accidentally.
 - Errors, authentication failures and non-zero Ingot exits are shown as
   failures, not converted into success states.
@@ -99,16 +104,20 @@ installs the launcher and verifies that the application modules, desktop entry
 and icon are present. The GUI stage verifies the LiquidMetal payload after
 staging and uses the same GTK runtime already required by Copper Veil.
 
-Run the focused rootless checks from the repository root:
+Run the focused checks from the repository root:
 
 ```sh
 sh tests/liquidmetal-gate.sh
 python3 -B -m unittest discover -s tests -p test_liquidmetal.py
+dbus-run-session -- xvfb-run -a python3 -B -m unittest discover -s tests -p test_liquidmetal_ui.py
 ```
 
-The LiquidMetal gate is also included in `tests/branch-gate.sh` and the
-GitHub Actions test inventory. A dedicated backend unit-test job is a
-prerequisite for the ISO build.
+The LiquidMetal gate is included in `tests/branch-gate.sh` and the ISO
+workflow's test inventory. The `liquidmetal-compat.yml` workflow also runs on
+pushes to every branch (including `main`), pull requests and manual dispatch.
+This matters because Copper's main build workflow intentionally does not run
+on pushes to `main`; the focused workflow keeps the adapter and GTK checks
+running after upstream changes have landed.
 
 ## Current limitations
 

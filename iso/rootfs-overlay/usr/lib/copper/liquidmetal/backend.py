@@ -1,8 +1,8 @@
 """Safe, testable adapter between LiquidMetal and Copper's Ingot package manager.
 
-The UI never parses shell command output itself and never invokes a shell.
-Read operations use Ingot's signature-verifying commands; mutations are handed
-back to Ingot, which remains the only component allowed to change the system.
+Ingot remains the authority for repository trust, package integrity, dependency
+handling, file ownership, transactions, and recovery. This module is a narrow
+adapter for Ingot's documented CLI contract; it never invokes a shell.
 """
 from __future__ import annotations
 
@@ -11,16 +11,17 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
-import tempfile
+import threading
 from typing import Callable, Iterable
 
 PACKAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
 SHA256_RE = re.compile(r"[a-fA-F0-9]{64}\Z")
 VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+:~_-]{0,127}\Z")
 SAFE_TEXT_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+INGOT_PATH = Path("/usr/bin/ingot")
+PKEXEC_PATH = Path("/usr/bin/pkexec")
 
 
 class LiquidMetalError(RuntimeError):
@@ -60,7 +61,18 @@ class MutationResult:
 class UpdateCheck:
     updates: tuple[Package, ...]
     checked: int
+    total: int
     errors: tuple[str, ...]
+    installed: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class _CapturedProcess:
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
 
 
 def _clean_text(value: object, limit: int = 500) -> str:
@@ -71,29 +83,30 @@ def _clean_text(value: object, limit: int = 500) -> str:
 
 
 def parse_index_json(raw: str) -> dict[str, str]:
-    """Validate the simple name -> category object returned by `ingot index`."""
+    """Validate the name -> category JSON object emitted by ingot index."""
     try:
         value = json.loads(raw)
     except (TypeError, json.JSONDecodeError) as exc:
         raise LiquidMetalError("The signed package index was not valid JSON.", "bad-index") from exc
     if not isinstance(value, dict) or not value or len(value) > 20000:
         raise LiquidMetalError("The package index has an unexpected structure.", "bad-index")
+
     result: dict[str, str] = {}
     for name, category in value.items():
         if not isinstance(name, str) or not PACKAGE_RE.fullmatch(name):
             continue
         if not isinstance(category, str):
             continue
-        category = _clean_text(category, 64) or "other"
-        result[name] = category
+        result[name] = _clean_text(category, 64) or "other"
+
     if not result:
         raise LiquidMetalError("The verified package index contains no usable packages.", "empty-index")
     return result
 
 
 def parse_package_info(raw: str, expected_name: str, category: str = "other") -> Package:
-    """Validate one package page returned by `ingot info`."""
-    if not PACKAGE_RE.fullmatch(expected_name):
+    """Validate one JSON package page emitted by ingot info NAME."""
+    if not isinstance(expected_name, str) or not PACKAGE_RE.fullmatch(expected_name):
         raise LiquidMetalError("Invalid package name.", "invalid-package")
     try:
         value = json.loads(raw)
@@ -101,6 +114,7 @@ def parse_package_info(raw: str, expected_name: str, category: str = "other") ->
         raise LiquidMetalError(f"Ingot returned invalid metadata for {expected_name}.", "bad-metadata") from exc
     if not isinstance(value, dict):
         raise LiquidMetalError(f"Ingot returned invalid metadata for {expected_name}.", "bad-metadata")
+
     name = value.get("name")
     version = value.get("version")
     digest = value.get("sha256")
@@ -110,36 +124,41 @@ def parse_package_info(raw: str, expected_name: str, category: str = "other") ->
         raise LiquidMetalError(f"Package {expected_name} has an invalid version.", "bad-metadata")
     if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
         raise LiquidMetalError(f"Package {expected_name} has an invalid SHA-256 digest.", "bad-metadata")
+
     size = value.get("size")
     if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > 4 * 1024**3:
         size = None
+
     raw_depends = value.get("depends", [])
     if not isinstance(raw_depends, list):
         raw_depends = []
-    depends = tuple(
-        item for item in raw_depends
-        if isinstance(item, str) and PACKAGE_RE.fullmatch(item)
-    )[:128]
+    depends: list[str] = []
+    for item in raw_depends:
+        if isinstance(item, str) and PACKAGE_RE.fullmatch(item) and item not in depends:
+            depends.append(item)
+        if len(depends) >= 128:
+            break
+
     return Package(
         name=name,
-        category=_clean_text(value.get("category"), 64) or category,
+        category=_clean_text(value.get("category"), 64) or _clean_text(category, 64) or "other",
         version=version,
         description=_clean_text(value.get("description") or value.get("summary"), 500),
         size=size,
-        depends=depends,
+        depends=tuple(depends),
         sha256=digest.lower(),
     )
 
 
 def parse_installed_output(raw: str) -> list[tuple[str, str]]:
-    """Parse the stable two-column output of `ingot list`."""
+    """Parse the two-column ingot list output without accepting extra fields."""
     packages: list[tuple[str, str]] = []
     seen: set[str] = set()
     for line in raw.splitlines():
         line = line.strip()
         if not line or line.lower().startswith("ingot:"):
             continue
-        fields = line.split(None, 1)
+        fields = line.split()
         if len(fields) != 2:
             continue
         name, version = fields
@@ -150,19 +169,33 @@ def parse_installed_output(raw: str) -> list[tuple[str, str]]:
 
 
 def parse_inspect_output(raw: str, expected_name: str) -> tuple[str, str]:
-    """Extract the installed version and digest from `ingot inspect`."""
+    """Read the version and SHA from the header fields of ingot inspect NAME.
+
+    Keep the exact indentation emitted by Ingot. File paths in the manifest are
+    printed below the header with deeper indentation and must never be mistaken
+    for metadata fields.
+    """
+    if not isinstance(expected_name, str) or not PACKAGE_RE.fullmatch(expected_name):
+        raise LiquidMetalError("Invalid package name.", "invalid-package")
+
     version = ""
     digest = ""
+    digest_count = 0
     for line in raw.splitlines():
-        line = line.strip()
-        match = re.match(r"^ingot:\s+([^\s]+)\s+([^\s]+)$", line)
+        match = re.fullmatch(r"ingot:\s+([^\s]+)\s+([^\s]+)", line)
         if match and match.group(1) == expected_name:
             version = match.group(2)
-        match = re.match(r"^sha256:\s*([a-fA-F0-9]{64})$", line)
+        # Current Ingot prints exactly two leading spaces before this header.
+        match = re.fullmatch(r"  sha256:\s*([a-fA-F0-9]{64})", line)
         if match:
             digest = match.group(1).lower()
-    if not version or not VERSION_RE.fullmatch(version) or not digest:
-        raise LiquidMetalError(f"Installed record for {expected_name} is missing or damaged.", "bad-installed-record")
+            digest_count += 1
+
+    if not version or not VERSION_RE.fullmatch(version) or digest_count != 1:
+        raise LiquidMetalError(
+            f"Installed record for {expected_name} is missing, ambiguous, or damaged.",
+            "bad-installed-record",
+        )
     return version, digest
 
 
@@ -171,14 +204,14 @@ def find_updates(
     remote: dict[str, Package],
 ) -> tuple[Package, ...]:
     """Return installed packages whose verified payload digest changed."""
-    updates = []
-    for name, current_version, current_sha in installed:
+    updates: list[Package] = []
+    for name, _current_version, current_sha in installed:
         package = remote.get(name)
         if package is None:
             continue
         # Ingot's updater intentionally keys replacement on the verified
-        # payload SHA, not the display version. Reporting a version-only bump
-        # would offer an Update button that Ingot correctly treats as a no-op.
+        # payload SHA, not the display version. A version-only bump whose
+        # bytes are identical is not an update Ingot would apply.
         if current_sha.lower() != package.sha256.lower():
             updates.append(Package(
                 name=package.name,
@@ -200,103 +233,275 @@ class IngotClient:
     READ_TIMEOUT = 150
     MUTATION_TIMEOUT = 1800
     MAX_OUTPUT = 2 * 1024 * 1024
+    MAX_ERROR_OUTPUT = 64 * 1024
 
     def __init__(
         self,
-        ingot_path: str | Path = "/usr/bin/ingot",
-        pkexec_path: str | Path | None = None,
+        ingot_path: str | Path = INGOT_PATH,
+        pkexec_path: str | Path | None = PKEXEC_PATH,
         *,
         is_root: bool | None = None,
     ) -> None:
         self.ingot_path = str(ingot_path)
-        self.pkexec_path = str(pkexec_path) if pkexec_path else shutil.which("pkexec")
+        # Never resolve pkexec from the user's PATH. It is part of the
+        # privileged boundary and comes from the OS-owned system location.
+        self.pkexec_path = str(pkexec_path) if pkexec_path is not None else None
         self._is_root = (hasattr(os, "geteuid") and os.geteuid() == 0) if is_root is None else is_root
 
     @staticmethod
     def _environment() -> dict[str, str]:
-        # Ingot is a privileged package writer. Give it a deliberately small
-        # environment so PATH, loader, Python and test overrides from the GUI
-        # session cannot influence the privileged process. Repository trust
-        # settings come only from Ingot's root-owned /etc/ingot.conf.
+        # Do not forward caller-controlled loader, Python, Ingot test or
+        # repository overrides into the privileged package-manager process.
         return {
             "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
             "LC_ALL": "C",
             "LANG": "C",
         }
 
-    def _read(self, *arguments: str) -> str:
-        if not Path(self.ingot_path).is_file():
-            raise LiquidMetalError("Ingot is not installed at /usr/bin/ingot.", "ingot-missing")
+    @staticmethod
+    def _drain(stream: object, limit: int, result: dict[str, object]) -> None:
+        """Drain a subprocess pipe while retaining only its bounded tail."""
+        retained = bytearray()
+        truncated = False
         try:
-            result = subprocess.run(
-                [self.ingot_path, *arguments],
+            while True:
+                chunk = stream.read(65536)  # type: ignore[attr-defined]
+                if not chunk:
+                    break
+                retained.extend(chunk)
+                if len(retained) > limit:
+                    del retained[:len(retained) - limit]
+                    truncated = True
+        except (OSError, ValueError):
+            # The process may have been terminated while a pipe was draining.
+            pass
+        result["data"] = bytes(retained)
+        result["truncated"] = truncated
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen[bytes]) -> None:
+        """Stop the whole process group, including helpers spawned by Ingot."""
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        elif proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+        # A child may outlive its parent while retaining a pipe descriptor.
+        # Kill any remaining members of the private process group as well.
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        elif proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _run_bounded(
+        self,
+        argv: list[str],
+        timeout: int,
+        *,
+        combine_stderr: bool = False,
+    ) -> _CapturedProcess:
+        """Run without a shell and cap retained output while it is produced."""
+        try:
+            proc = subprocess.Popen(
+                argv,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                stderr=subprocess.STDOUT if combine_stderr else subprocess.PIPE,
                 env=self._environment(),
-                timeout=self.READ_TIMEOUT,
-                check=False,
+                start_new_session=(os.name == "posix"),
+                close_fds=True,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise LiquidMetalError("Ingot timed out while contacting the signed repository.", "timeout") from exc
         except OSError as exc:
-            raise LiquidMetalError(f"Could not start Ingot: {exc}", "ingot-unavailable") from exc
-        if len(result.stdout) > self.MAX_OUTPUT or len(result.stderr) > self.MAX_OUTPUT:
-            raise LiquidMetalError("Ingot returned more data than LiquidMetal can safely display.", "output-too-large")
+            raise LiquidMetalError(f"Could not start {Path(argv[0]).name}: {exc}", "spawn-failed") from exc
+
+        stdout_state: dict[str, object] = {}
+        stderr_state: dict[str, object] = {}
+
+        def close_pipes() -> None:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+        assert proc.stdout is not None
+        readers = [
+            threading.Thread(
+                target=self._drain,
+                args=(proc.stdout, self.MAX_OUTPUT, stdout_state),
+                name="liquidmetal-stdout",
+                daemon=True,
+            )
+        ]
+        if not combine_stderr:
+            assert proc.stderr is not None
+            readers.append(threading.Thread(
+                target=self._drain,
+                args=(proc.stderr, self.MAX_ERROR_OUTPUT, stderr_state),
+                name="liquidmetal-stderr",
+                daemon=True,
+            ))
+
+        for reader in readers:
+            reader.start()
+
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            self._terminate(proc)
+            for reader in readers:
+                reader.join(timeout=3)
+            close_pipes()
+            raise LiquidMetalError("Ingot timed out before the operation completed.", "timeout") from exc
+        except BaseException:
+            self._terminate(proc)
+            for reader in readers:
+                reader.join(timeout=3)
+            close_pipes()
+            raise
+
+        for reader in readers:
+            reader.join(timeout=3)
+        if any(reader.is_alive() for reader in readers):
+            self._terminate(proc)
+            for reader in readers:
+                reader.join(timeout=3)
+            if any(reader.is_alive() for reader in readers):
+                close_pipes()
+                raise LiquidMetalError(
+                    "Ingot left an output process running after it exited.",
+                    "orphaned-output-process",
+                )
+        close_pipes()
+
+        stdout = stdout_state.get("data", b"")
+        stderr = stderr_state.get("data", b"")
+        if combine_stderr:
+            stderr = b""
+            stderr_truncated = False
+        else:
+            stderr_truncated = bool(stderr_state.get("truncated", False))
+
+        return _CapturedProcess(
+            returncode=returncode,
+            stdout=stdout if isinstance(stdout, bytes) else b"",
+            stderr=stderr if isinstance(stderr, bytes) else b"",
+            stdout_truncated=bool(stdout_state.get("truncated", False)),
+            stderr_truncated=stderr_truncated,
+        )
+
+    def _read(self, *arguments: str) -> str:
+        if not Path(self.ingot_path).is_file():
+            raise LiquidMetalError(f"Ingot was not found at {self.ingot_path}.", "ingot-missing")
+
+        result = self._run_bounded([self.ingot_path, *arguments], self.READ_TIMEOUT)
+        # stdout contains the structured package data and must be complete.
+        # stderr is diagnostic only; retain a bounded tail and report it if
+        # Ingot fails, but do not reject a valid response for verbose warnings.
+        if result.stdout_truncated:
+            raise LiquidMetalError(
+                "Ingot returned more package data than LiquidMetal can safely process.",
+                "output-too-large",
+            )
         if result.returncode != 0:
-            detail = _clean_text(result.stderr or result.stdout, 700)
+            detail_bytes = result.stderr or result.stdout
+            detail = detail_bytes.decode("utf-8", errors="replace")
+            if result.stderr_truncated:
+                detail = "[Earlier error output omitted.] " + detail
+            detail = _clean_text(detail, 700)
             raise LiquidMetalError(detail or f"Ingot exited with status {result.returncode}.", "ingot-error")
-        return result.stdout
+        return result.stdout.decode("utf-8", errors="replace")
 
     def catalog(self) -> dict[str, str]:
         return parse_index_json(self._read("index"))
 
     def package_info(self, name: str, category: str = "other") -> Package:
-        if not PACKAGE_RE.fullmatch(name):
+        if not isinstance(name, str) or not PACKAGE_RE.fullmatch(name):
             raise LiquidMetalError("Invalid package name.", "invalid-package")
         return parse_package_info(self._read("info", name), name, category)
 
     def installed(self) -> list[tuple[str, str]]:
         return parse_installed_output(self._read("list"))
 
-    def check_updates(self) -> UpdateCheck:
+    def check_updates(
+        self,
+        on_progress: Callable[[int, int, str], None] | None = None,
+    ) -> UpdateCheck:
         installed = self.installed()
-        checked: list[tuple[str, str, str]] = []
+        total = len(installed)
+        checked = 0
+        comparable: list[tuple[str, str, str]] = []
         errors: list[str] = []
         remote: dict[str, Package] = {}
+
         for name, current_version in installed:
             try:
                 installed_version, installed_sha = parse_inspect_output(self._read("inspect", name), name)
-                current_version = installed_version or current_version
                 package = self.package_info(name)
-                checked.append((name, current_version, installed_sha))
+                comparable.append((name, installed_version or current_version, installed_sha))
                 remote[name] = package
             except LiquidMetalError as exc:
                 errors.append(f"{name}: {exc}")
+            finally:
+                checked += 1
+                if on_progress:
+                    on_progress(checked, total, name)
+
         return UpdateCheck(
-            updates=find_updates(checked, remote),
-            checked=len(checked),
+            updates=find_updates(comparable, remote),
+            checked=checked,
+            total=total,
             errors=tuple(errors),
+            installed=tuple(installed),
         )
 
     def mutation_argv(self, action: str, name: str | None = None) -> list[str]:
         if action not in {"install", "remove", "update"}:
             raise LiquidMetalError("That package operation is not supported.", "invalid-action")
         if action == "update":
-            if name is not None and not PACKAGE_RE.fullmatch(name):
+            if name is not None and (not isinstance(name, str) or not PACKAGE_RE.fullmatch(name)):
                 raise LiquidMetalError("Invalid package name.", "invalid-package")
-        elif name is None or not PACKAGE_RE.fullmatch(name):
+        elif name is None or not isinstance(name, str) or not PACKAGE_RE.fullmatch(name):
             raise LiquidMetalError("Choose a valid package first.", "invalid-package")
+
         argv = [self.ingot_path, action]
         if name is not None:
             argv.append(name)
         if self._is_root:
             return argv
-        if not self.pkexec_path or not Path(self.pkexec_path).is_file():
-            raise LiquidMetalError("The Polkit authentication tool (pkexec) is unavailable.", "pkexec-missing")
+
+        if (
+            not self.pkexec_path
+            or not Path(self.pkexec_path).is_absolute()
+            or not Path(self.pkexec_path).is_file()
+            or not os.access(self.pkexec_path, os.X_OK)
+        ):
+            raise LiquidMetalError(
+                "The trusted Polkit executable is unavailable at /usr/bin/pkexec.",
+                "pkexec-missing",
+            )
         return [self.pkexec_path, *argv]
 
     def mutate(
@@ -307,70 +512,36 @@ class IngotClient:
         on_output: Callable[[str], None] | None = None,
     ) -> MutationResult:
         argv = self.mutation_argv(action, name)
-        # A temporary file avoids a pipe deadlock and prevents unbounded
-        # stdout accumulation while a long transaction runs.
-        with tempfile.TemporaryFile(mode="w+b") as output_file:
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=output_file,
-                    stderr=subprocess.STDOUT,
-                    env=self._environment(),
-                    start_new_session=(os.name == "posix"),
-                    close_fds=True,
-                )
-            except OSError as exc:
-                raise LiquidMetalError(f"Could not start the package operation: {exc}", "spawn-failed") from exc
+        result = self._run_bounded(argv, self.MUTATION_TIMEOUT, combine_stderr=True)
 
-            try:
-                returncode = proc.wait(timeout=self.MUTATION_TIMEOUT)
-            except subprocess.TimeoutExpired as exc:
-                self._terminate(proc)
-                raise LiquidMetalError("The package operation exceeded its 30-minute safety limit.", "timeout") from exc
-            except BaseException:
-                self._terminate(proc)
-                raise
-
-            output_file.flush()
-            output_size = output_file.tell()
-            truncated = output_size > self.MAX_OUTPUT
-            output_file.seek(max(0, output_size - self.MAX_OUTPUT))
-            stdout = output_file.read(self.MAX_OUTPUT).decode("utf-8", errors="replace")
-
-        output = [_clean_text(line, 4000) for line in stdout.splitlines()]
-        output = [line for line in output if line][-500:]
-        if truncated:
-            output.insert(0, "[Earlier output omitted to keep the activity log bounded.]")
+        output = result.stdout.decode("utf-8", errors="replace")
+        lines = [_clean_text(line, 4000) for line in output.splitlines()]
+        lines = [line for line in lines if line][-500:]
+        if result.stdout_truncated:
+            lines.insert(0, "[Earlier output omitted to keep the activity log bounded.]")
         if on_output:
-            for line in output:
+            for line in lines:
                 on_output(line)
+
         return MutationResult(
             action=action,
             package=name,
-            returncode=returncode,
-            output="\n".join(output),
+            returncode=result.returncode,
+            output="\n".join(lines),
         )
 
-    @staticmethod
-    def _terminate(proc: subprocess.Popen[bytes]) -> None:
-        if proc.poll() is not None:
-            return
-        try:
-            if os.name == "posix":
-                os.killpg(proc.pid, signal.SIGTERM)
-            else:
-                proc.terminate()
-            proc.wait(timeout=3)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+
+__all__ = [
+    "INGOT_PATH",
+    "PKEXEC_PATH",
+    "IngotClient",
+    "LiquidMetalError",
+    "MutationResult",
+    "Package",
+    "UpdateCheck",
+    "find_updates",
+    "parse_index_json",
+    "parse_inspect_output",
+    "parse_installed_output",
+    "parse_package_info",
+]

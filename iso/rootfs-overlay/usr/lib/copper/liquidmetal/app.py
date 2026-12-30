@@ -10,8 +10,9 @@ from typing import Any, Callable
 
 import gi
 
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from backend import IngotClient, LiquidMetalError, Package  # noqa: E402
@@ -128,9 +129,14 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         self.set_position(Gtk.WindowPosition.CENTER)
         self.client = IngotClient()
         self.catalog: dict[str, str] = {}
+        self.catalog_limit = 60
+        self.package_cache: dict[str, Package] = {}
         self.installed: dict[str, str] = {}
         self.updates: tuple[Package, ...] = ()
         self.update_errors: tuple[str, ...] = ()
+        self.update_checked = 0
+        self.update_total = 0
+        self.update_check_complete = False
         self.activity: list[str] = []
         self.busy = False
         self.active_page = "discover"
@@ -259,7 +265,7 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=17)
         page.get_style_context().add_class("lm-content")
-        scroll.add_with_viewport(page)
+        scroll.add(page)
         return page, scroll
 
     def _build_discover_page(self) -> Gtk.Widget:
@@ -279,12 +285,12 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.search_entry = Gtk.SearchEntry()
         self.search_entry.set_placeholder_text("Search applications and packages")
-        self.search_entry.connect("search-changed", lambda *_: self._render_catalog())
+        self.search_entry.connect("search-changed", self._on_catalog_filter_changed)
         controls.pack_start(self.search_entry, True, True, 0)
         self.category_combo = Gtk.ComboBoxText()
         self.category_combo.append_text("All categories")
         self.category_combo.set_active(0)
-        self.category_combo.connect("changed", lambda *_: self._render_catalog())
+        self.category_combo.connect("changed", self._on_catalog_filter_changed)
         controls.pack_end(self.category_combo, False, False, 0)
         page.pack_start(controls, False, False, 0)
 
@@ -304,6 +310,10 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         page.pack_start(self.catalog_grid, False, False, 0)
         self.catalog_empty = _label("The catalog is not loaded yet.", "lm-muted")
         page.pack_start(self.catalog_empty, False, False, 0)
+        self.catalog_more = _button("Load more packages")
+        self.catalog_more.connect("clicked", self._load_more_catalog)
+        self.catalog_more.set_no_show_all(True)
+        page.pack_start(self.catalog_more, False, False, 0)
         return scroll
 
     def _build_installed_page(self) -> Gtk.Widget:
@@ -314,6 +324,11 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.installed_count = _label("Loading…", "lm-muted")
         header.pack_start(self.installed_count, True, True, 0)
+        self.installed_search = Gtk.SearchEntry()
+        self.installed_search.set_placeholder_text("Filter installed packages")
+        self.installed_search.set_size_request(220, -1)
+        self.installed_search.connect("search-changed", lambda *_: self._render_installed())
+        header.pack_end(self.installed_search, False, False, 0)
         refresh = _button("Refresh list")
         refresh.connect("clicked", lambda *_: self.refresh_catalog())
         header.pack_end(refresh, False, False, 0)
@@ -417,6 +432,8 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
             return
         self.busy = True
         self.refresh_button.set_sensitive(False)
+        if hasattr(self, "check_updates_button"):
+            self.check_updates_button.set_sensitive(False)
         self.progress.show()
         self.progress.set_fraction(0.0)
         self._pulse_id = GLib.timeout_add(90, self._pulse_progress)
@@ -448,6 +465,8 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
     ) -> bool:
         self.busy = False
         self.refresh_button.set_sensitive(True)
+        if hasattr(self, "check_updates_button"):
+            self.check_updates_button.set_sensitive(True)
         self.progress.hide()
         if hasattr(self, "_pulse_id"):
             GLib.source_remove(self._pulse_id)
@@ -455,34 +474,79 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         return False
 
     def refresh_catalog(self) -> bool:
-        def load() -> tuple[dict[str, str], dict[str, str]]:
+        def load() -> tuple[dict[str, str], dict[str, str] | None, str | None]:
+            # The repository and local installed database are independent
+            # sources. A local list failure should not discard a valid signed
+            # catalog that was fetched successfully.
             catalog = self.client.catalog()
-            installed = dict(self.client.installed())
-            return catalog, installed
+            try:
+                installed: dict[str, str] | None = dict(self.client.installed())
+                installed_error = None
+            except LiquidMetalError as exc:
+                installed = None
+                installed_error = str(exc)
+            return catalog, installed, installed_error
 
         def complete(result: Any, error: Exception | None) -> None:
             if error:
-                self._set_status(str(error), "error")
-                self.catalog_count.set_text("Catalog unavailable")
-                self._show_error("Could not load the package catalog", error)
+                self.catalog_count.set_text(
+                    "Refresh failed · previous catalog shown"
+                    if self.catalog else "Catalog unavailable"
+                )
+                self._set_status(
+                    "Catalog refresh failed; keeping the last verified catalog.",
+                    "error",
+                )
+                self._show_error("Could not refresh the package catalog", error)
                 return
-            self.catalog, self.installed = result
+
+            catalog, installed, installed_error = result
+            self.catalog = catalog
+            if installed is not None:
+                self.installed = installed
+            self.package_cache.clear()
+            self.catalog_limit = 60
             self.updates = ()
+            self.update_errors = ()
+            self.update_checked = 0
+            self.update_total = 0
+            self.update_check_complete = False
+
             categories = sorted(set(self.catalog.values()), key=str.casefold)
-            previous = self.category_combo.get_active_text() if hasattr(self, "category_combo") else "All categories"
+            previous = self.category_combo.get_active_text() or "All categories"
             self.category_combo.remove_all()
             self.category_combo.append_text("All categories")
             for category in categories:
                 self.category_combo.append_text(category)
             choices = ["All categories", *categories]
             self.category_combo.set_active(choices.index(previous) if previous in choices else 0)
+
             self._render_catalog()
             self._render_installed()
-            self._set_status(f"Catalog verified · {len(self.catalog)} packages · {len(self.installed)} installed", "ok")
+            self._render_updates()
+            if installed_error:
+                self._set_status(
+                    f"Catalog verified · {len(self.catalog)} packages · installed list unavailable",
+                    "warn",
+                )
+                self._show_error("Installed package list could not be refreshed", installed_error)
+            else:
+                self._set_status(
+                    f"Catalog verified · {len(self.catalog)} packages · {len(self.installed)} installed",
+                    "ok",
+                )
             self._add_activity(f"Loaded signed catalog ({len(self.catalog)} packages).")
 
         self._run_worker("Refreshing signed catalog", load, complete)
         return False
+
+    def _on_catalog_filter_changed(self, *_args: Any) -> None:
+        self.catalog_limit = 60
+        self._render_catalog()
+
+    def _load_more_catalog(self, *_args: Any) -> None:
+        self.catalog_limit += 60
+        self._render_catalog()
 
     def _render_catalog(self) -> None:
         if not hasattr(self, "catalog_grid"):
@@ -496,14 +560,26 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
             if (category == "All categories" or group.casefold() == category.casefold())
             and (not term or term in name.casefold() or term in group.casefold())
         ]
-        shown = names[:120]
-        self.catalog_count.set_text(f"{len(names)} packages" if len(names) <= 120 else f"Showing 120 of {len(names)} · refine search")
+        shown = names[:self.catalog_limit]
+        self.catalog_count.set_text(
+            f"{len(names)} packages" if len(shown) == len(names)
+            else f"Showing {len(shown)} of {len(names)} packages"
+        )
         self.catalog_empty.set_no_show_all(True)
+        self.catalog_empty.set_text(
+            "The signed catalog is empty."
+            if not self.catalog and not self.busy
+            else "No packages match this search and category."
+        )
         self.catalog_empty.set_visible(not shown)
         for name in shown:
             child = Gtk.FlowBoxChild()
             child.add(self._make_package_card(name, self.catalog[name]))
             self.catalog_grid.add(child)
+        remaining = max(0, len(names) - len(shown))
+        self.catalog_more.set_label(f"Load 60 more packages · {remaining} remaining")
+        self.catalog_more.set_no_show_all(True)
+        self.catalog_more.set_visible(remaining > 0)
         self.catalog_grid.show_all()
 
     def _make_package_card(self, name: str, category: str) -> Gtk.Widget:
@@ -519,13 +595,20 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         detail.pack_start(_label(category.upper(), "lm-category"), False, False, 0)
         head.pack_start(detail, True, True, 0)
         card.pack_start(head, False, False, 0)
-        card.pack_start(_label("Listed in Copper's verified package catalog.", "lm-card-copy", True), False, False, 0)
+
+        package = self.package_cache.get(name)
+        summary = (
+            package.description if package and package.description
+            else "Open package details to load its signed repository description."
+        )
+        card.pack_start(_label(summary, "lm-card-copy", True), False, False, 0)
+
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
         details = _button("Details")
         details.connect("clicked", lambda *_args, n=name, c=category: self.show_package_details(n, c))
         buttons.pack_start(details, False, False, 0)
         if name in self.installed:
-            installed_label = _label("Installed", "lm-status-ok")
+            installed_label = _label(f"Installed · {self.installed[name]}", "lm-status-ok")
             buttons.pack_end(installed_label, False, False, 0)
         else:
             install = _button("Install", "lm-primary")
@@ -539,9 +622,21 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
             return
         for child in self.installed_list.get_children():
             self.installed_list.remove(child)
-        items = sorted(self.installed.items(), key=lambda item: item[0].casefold())
-        self.installed_count.set_text(f"{len(items)} installed packages")
+        all_items = sorted(self.installed.items(), key=lambda item: item[0].casefold())
+        term = self.installed_search.get_text().strip().casefold()
+        items = [
+            (name, version) for name, version in all_items
+            if not term or term in name.casefold() or term in version.casefold()
+        ]
+        self.installed_count.set_text(
+            f"{len(items)} of {len(all_items)} installed packages"
+            if len(items) != len(all_items) else f"{len(all_items)} installed packages"
+        )
         self.installed_empty.set_no_show_all(True)
+        self.installed_empty.set_text(
+            "No packages are recorded as installed."
+            if not all_items else "No installed packages match this filter."
+        )
         self.installed_empty.set_visible(not items)
         for name, version in items:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -561,18 +656,31 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
             return
         for child in self.updates_list.get_children():
             self.updates_list.remove(child)
-        self.update_badge.set_text(str(len(self.updates)) if self.updates else "—")
+        self.update_badge.set_text(
+            str(len(self.updates)) if self.updates else ("!" if self.update_errors else "—")
+        )
         self.update_all_button.set_sensitive(bool(self.updates) and not self.busy)
+
         if not self.updates:
             if self.update_errors:
-                summary = f"Checked {len(self.installed)} installed packages. {len(self.update_errors)} package checks could not be completed."
-            elif self.updates_summary.get_text() == "Updates have not been checked yet.":
+                summary = (
+                    f"Checked {self.update_checked}/{self.update_total} installed packages. "
+                    f"{len(self.update_errors)} package check(s) need attention."
+                )
+            elif not self.update_check_complete:
                 summary = "Updates have not been checked yet."
             else:
-                summary = "No updates found in the latest signed repository metadata."
+                summary = f"No updates found across {self.update_total} installed packages."
             self.updates_summary.set_text(summary)
         else:
-            self.updates_summary.set_text(f"{len(self.updates)} update(s) are available. Review each package or update them together.")
+            summary = (
+                f"{len(self.updates)} update(s) available after checking "
+                f"{self.update_checked}/{self.update_total} installed packages."
+            )
+            if self.update_errors:
+                summary += f" {len(self.update_errors)} package check(s) need attention."
+            self.updates_summary.set_text(summary)
+
         for package in self.updates:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             row.get_style_context().add_class("lm-row")
@@ -592,34 +700,76 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         self.updates_list.show_all()
 
     def check_updates(self) -> None:
+        # Do not invalidate a valid update snapshot when another operation
+        # prevents this check from starting.
+        if self.busy:
+            self._set_status("Another operation is already running.", "warn")
+            return
+
+        # A failed second check must never leave old Update buttons enabled.
+        self.updates = ()
+        self.update_errors = ()
+        self.update_checked = 0
+        self.update_total = 0
+        self.update_check_complete = False
+        self._render_updates()
+        self.updates_summary.set_text("Checking installed package manifests and signed repository metadata…")
+
+        def progress(done: int, total: int, name: str) -> None:
+            GLib.idle_add(
+                self._set_status,
+                f"Checking updates · {done}/{total} · {name}",
+            )
+
         def complete(result: Any, error: Exception | None) -> None:
             if error:
-                self._set_status(str(error), "error")
+                self.updates = ()
+                self.update_errors = (str(error),)
+                self.update_checked = 0
+                self.update_total = len(self.installed)
+                self.update_check_complete = True
+                self._render_updates()
+                self._set_status("Update check failed; no stale update actions are available.", "error")
                 self._show_error("Update check failed", error)
                 return
+
+            self.installed = dict(result.installed)
             self.updates = result.updates
             self.update_errors = result.errors
-            self.updates_summary.set_text(
-                f"Checked {result.checked} installed packages. "
-                f"{len(result.updates)} update(s) available."
-                + (f" {len(result.errors)} check(s) need attention." if result.errors else "")
-            )
+            self.update_checked = result.checked
+            self.update_total = result.total
+            self.update_check_complete = True
+            self._render_catalog()
+            self._render_installed()
             self._render_updates()
             tone = "warn" if result.errors else "ok"
-            self._set_status(f"Update check complete · {len(result.updates)} available", tone)
-            self._add_activity(f"Checked updates: {len(result.updates)} available, {len(result.errors)} errors.")
+            self._set_status(
+                f"Update check complete · {len(result.updates)} available",
+                tone,
+            )
+            self._add_activity(
+                f"Checked updates: {result.checked}/{result.total} packages, "
+                f"{len(result.updates)} available, {len(result.errors)} errors."
+            )
             if result.errors:
                 self._show_error("Some packages could not be checked", "\n".join(result.errors[:8]))
 
-        self._run_worker("Checking signed package updates", self.client.check_updates, complete)
+        self._run_worker(
+            "Checking signed package updates",
+            lambda: self.client.check_updates(on_progress=progress),
+            complete,
+        )
 
     def show_package_details(self, name: str, category: str) -> None:
         if self.busy:
             self._set_status("Wait for the current operation to finish before opening package details.", "warn")
             return
-        dialog = Gtk.Dialog(title=name, transient_for=self, flags=Gtk.DialogFlags.MODAL)
+        dialog = Gtk.Dialog(title=name, transient_for=self, modal=True, destroy_with_parent=True)
         dialog.set_default_size(480, 360)
         dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+        dialog.connect("response", lambda widget, _response: widget.destroy())
+        dialog_closed = {"value": False}
+        dialog.connect("destroy", lambda *_: dialog_closed.__setitem__("value", True))
         content = dialog.get_content_area()
         content.set_spacing(12)
         content.set_margin_top(18)
@@ -634,23 +784,42 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         dialog.show_all()
 
         def complete(package: Any, error: Exception | None) -> None:
+            # The user may close the dialog while metadata is still loading.
+            # Do not touch destroyed GTK widgets from the worker completion.
+            if dialog_closed["value"]:
+                return
             if error:
                 status.set_text(str(error))
                 status.get_style_context().add_class("lm-status-error")
                 return
+
+            self.package_cache[name] = package
+            self._render_catalog()
             status.set_text(f"{package.version} · {package.category} · {_format_size(package.size)}")
             description = package.description or "The repository did not provide a description for this package."
             details_box.pack_start(_label(description, "lm-subtitle", True), False, False, 0)
+            if package.depends:
+                details_box.pack_start(
+                    _label("Dependencies: " + ", ".join(package.depends), "lm-muted", True),
+                    False,
+                    False,
+                    0,
+                )
             details_box.pack_start(_label("SHA-256", "lm-category"), False, False, 0)
             digest = Gtk.Label(label=package.sha256)
             digest.set_xalign(0.0)
             digest.set_line_wrap(True)
             digest.get_style_context().add_class("lm-muted")
             details_box.pack_start(digest, False, False, 0)
-            if package.depends:
-                details_box.pack_start(_label("Dependencies: " + ", ".join(package.depends), "lm-muted", True), False, False, 0)
+
             action_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            if name not in self.installed:
+            if name in self.installed:
+                installed = _label(f"Installed · {self.installed[name]}", "lm-status-ok")
+                action_box.pack_start(installed, False, False, 0)
+                remove = _button("Remove", "lm-danger")
+                remove.connect("clicked", lambda *_: (dialog.destroy(), self._confirm_remove(name)))
+                action_box.pack_end(remove, False, False, 0)
+            else:
                 install = _button("Install", "lm-primary")
                 install.connect("clicked", lambda *_: (dialog.destroy(), self._confirm_install(name)))
                 action_box.pack_start(install, False, False, 0)
@@ -680,9 +849,13 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
             self._run_mutation("update", None)
 
     def _confirm(self, title: str, message: str) -> bool:
+        if self.busy:
+            self._set_status("Another operation is already running.", "warn")
+            return False
         dialog = Gtk.MessageDialog(
             transient_for=self,
-            flags=Gtk.DialogFlags.MODAL,
+            modal=True,
+            destroy_with_parent=True,
             message_type=Gtk.MessageType.QUESTION,
             buttons=Gtk.ButtonsType.NONE,
             text=title,
@@ -728,28 +901,68 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         # non-zero exit can therefore mean that some packages were updated
         # successfully. Always reload the installed database after a mutation
         # attempt so the UI never leaves stale state on screen.
+        # An install/remove/update invalidates any previous update check,
+        # even when the Updates page is not currently visible.
+        self.updates = ()
+        self.update_errors = ()
+        self.update_checked = 0
+        self.update_total = 0
+        self.update_check_complete = False
+        self.package_cache.clear()
+        self._render_updates()
         self._set_status(f"{action.title()} finished · refreshing package state", "warn" if failure else "ok")
 
-        def load() -> tuple[dict[str, str], dict[str, str]]:
-            return self.client.catalog(), dict(self.client.installed())
+        def load() -> tuple[dict[str, str] | None, dict[str, str] | None, tuple[str, ...]]:
+            catalog: dict[str, str] | None = None
+            installed: dict[str, str] | None = None
+            errors: list[str] = []
+            # Refresh each source independently: a network/catalog failure
+            # must not leave a successfully changed local installed list stale.
+            try:
+                catalog = self.client.catalog()
+            except Exception as exc:
+                errors.append(f"Signed catalog: {exc}")
+            try:
+                installed = dict(self.client.installed())
+            except Exception as exc:
+                errors.append(f"Installed database: {exc}")
+            return catalog, installed, tuple(errors)
 
         def refreshed(data: Any, refresh_error: Exception | None) -> None:
             if refresh_error:
-                detail = str(refresh_error)
-                if failure:
-                    detail = f"{failure}\n\nThe installed state could not be refreshed: {detail}"
-                self._set_status(f"{action.title()} finished, but package state could not be refreshed", "error")
-                self._show_error("Package state refresh failed", detail)
-                return
-            self.catalog, self.installed = data
+                errors = (str(refresh_error),)
+                catalog = installed = None
+            else:
+                catalog, installed, errors = data
+
+            if catalog is not None:
+                self.catalog = catalog
+            if installed is not None:
+                self.installed = installed
+            self.package_cache.clear()
             self._render_catalog()
             self._render_installed()
-            if self.active_page == "updates":
-                self.updates = ()
-                self.update_errors = ()
-                self.updates_summary.set_text("Run Check for updates to refresh the update list.")
-                self._render_updates()
+            self._render_updates()
+
+            problems = list(errors)
             if failure:
+                problems.insert(0, f"Package operation: {failure}")
+            if errors:
+                refreshed_sources = []
+                if catalog is not None:
+                    refreshed_sources.append("catalog")
+                if installed is not None:
+                    refreshed_sources.append("installed package list")
+                suffix = (
+                    " Refreshed " + " and ".join(refreshed_sources) + "."
+                    if refreshed_sources else " Kept the last available package state."
+                )
+                self._set_status(
+                    f"{action.title()} finished · package state only partially refreshed",
+                    "error",
+                )
+                self._show_error("Package state refresh incomplete", "\n".join(problems) + suffix)
+            elif failure:
                 self._set_status(f"{action.title()} reported an error · package state refreshed", "error")
                 self._show_error(f"{action.title()} needs attention", failure)
             else:
@@ -761,7 +974,8 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
         text = str(detail)
         dialog = Gtk.MessageDialog(
             transient_for=self,
-            flags=Gtk.DialogFlags.MODAL,
+            modal=True,
+            destroy_with_parent=True,
             message_type=Gtk.MessageType.ERROR,
             buttons=Gtk.ButtonsType.CLOSE,
             text=title,
@@ -772,8 +986,15 @@ class LiquidMetalWindow(Gtk.ApplicationWindow):
 
 
 class LiquidMetalApplication(Gtk.Application):
-    def __init__(self) -> None:
-        super().__init__(application_id=APP_ID, flags=0)
+    def __init__(
+        self,
+        application_id: str = APP_ID,
+        *,
+        flags: Gio.ApplicationFlags = Gio.ApplicationFlags.FLAGS_NONE,
+    ) -> None:
+        # Injectable identity/flags make headless tests isolated from the
+        # installed desktop's single-instance D-Bus service.
+        super().__init__(application_id=application_id, flags=flags)
         self.window: LiquidMetalWindow | None = None
 
     def do_activate(self) -> None:

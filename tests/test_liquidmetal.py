@@ -199,5 +199,110 @@ class ClientSafetyTests(unittest.TestCase):
                 os.environ["INGOT_TEST_PUBKEY"] = old_key
 
 
+class DynamicCompatibilityTests(unittest.TestCase):
+    """Guard the adapter against silent changes to Ingot's real CLI contract."""
+
+    INGOT_SOURCE = (ROOT / "iso/rootfs-overlay/usr/bin/ingot").read_text(encoding="utf-8")
+
+    def test_inspect_file_path_cannot_be_mistaken_for_sha_header(self) -> None:
+        raw = "ingot: demo 1.0\n    sha256: " + DIGEST_A + "\n"
+        with self.assertRaises(LiquidMetalError):
+            parse_inspect_output(raw, "demo")
+
+    def test_installed_parser_rejects_extra_columns(self) -> None:
+        self.assertEqual(
+            parse_installed_output("good 1.0\nmalformed 2.0 extra\n"),
+            [("good", "1.0")],
+        )
+
+    def test_pkexec_default_is_not_resolved_from_user_path(self) -> None:
+        client = IngotClient(is_root=False)
+        self.assertEqual(client.pkexec_path, "/usr/bin/pkexec")
+
+    def test_read_output_is_bounded_while_process_is_running(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            fake = Path(temp) / "noisy-ingot"
+            fake.write_text(
+                f"#!{sys.executable}\nimport sys\nsys.stdout.write('x' * 3000000)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            client = IngotClient(ingot_path=str(fake), is_root=True)
+            with self.assertRaises(LiquidMetalError) as caught:
+                client._read("index")
+            self.assertEqual(caught.exception.code, "output-too-large")
+
+    def test_successful_read_ignores_bounded_diagnostic_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            fake = Path(temp) / "noisy-stderr-ingot"
+            fake.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "sys.stdout.write('{\\\"demo\\\":\\\"utility\\\"}')\n"
+                "sys.stderr.write('warning ' * 30000)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            client = IngotClient(ingot_path=str(fake), is_root=True)
+            self.assertEqual(client.catalog(), {"demo": "utility"})
+
+    def test_read_timeout_terminates_child_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            fake = Path(temp) / "slow-ingot"
+            fake.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+            fake.chmod(0o755)
+            client = IngotClient(ingot_path=str(fake), is_root=True)
+            client.READ_TIMEOUT = 0.1
+            with self.assertRaises(LiquidMetalError) as caught:
+                client._read("index")
+            self.assertEqual(caught.exception.code, "timeout")
+
+    def test_update_check_reports_partial_progress_and_current_installed_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            fake = Path(temp) / "fake-ingot"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  list) printf 'demo 1.0\\nsame 1.0\\n' ;;\n"
+                "  inspect)\n"
+                "    case \"$2\" in\n"
+                f"      demo) printf 'ingot: demo 1.0\\n  url: https://example.invalid/demo\\n  sha256: {DIGEST_A}\\n' ;;\n"
+                f"      same) printf 'ingot: same 1.0\\n  url: https://example.invalid/same\\n  sha256: {DIGEST_B}\\n' ;;\n"
+                "    esac ;;\n"
+                "  info)\n"
+                "    case \"$2\" in\n"
+                f"      demo) printf '{{\"name\":\"demo\",\"version\":\"2.0\",\"sha256\":\"{DIGEST_B}\"}}\\n' ;;\n"
+                f"      same) printf '{{\"name\":\"same\",\"version\":\"2.0\",\"sha256\":\"{DIGEST_B}\"}}\\n' ;;\n"
+                "    esac ;;\n"
+                "  *) exit 2 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            progress: list[tuple[int, int, str]] = []
+            result = IngotClient(ingot_path=str(fake), is_root=True).check_updates(
+                on_progress=lambda done, total, name: progress.append((done, total, name))
+            )
+
+        self.assertEqual((result.checked, result.total), (2, 2))
+        self.assertEqual(result.installed, (("demo", "1.0"), ("same", "1.0")))
+        self.assertEqual([item.name for item in result.updates], ["demo"])
+        self.assertEqual(progress, [(1, 2, "demo"), (2, 2, "same")])
+
+    def test_ingot_read_command_contract_is_explicitly_guarded(self) -> None:
+        source = self.INGOT_SOURCE
+        self.assertIn('fetch_verified_meta "$_idx_tmp" "$_idx_repo/iso/copper/pkg/index.json"', source)
+        self.assertIn('if ! cat "$_idx_tmp"; then', source)
+        self.assertIn('meta=$(fetch_meta "$name") || return 1', source)
+        self.assertIn('  cat "$meta"', source)
+        self.assertIn('echo "ingot: $name $(mf_ver "$mf")"', source)
+        self.assertIn('echo "  sha256: $(mf_sha "$mf")"', source)
+        self.assertIn('echo "$(basename "$mf" .installed) $(mf_ver "$mf")"', source)
+        self.assertIn('index)      [ $# -eq 1 ] || { usage; exit 1; }; cmd_index ;;', source)
+        self.assertIn('info)       [ $# -eq 2 ] || { usage; exit 1; }; cmd_info "$2" ;;', source)
+        self.assertIn('list)       [ $# -eq 1 ] || { usage; exit 1; }; cmd_list ;;', source)
+        self.assertIn('inspect)    [ $# -eq 2 ] || { usage; exit 1; }; cmd_inspect "$2" ;;', source)
+        self.assertIn('update)     if [ $# -eq 1 ]; then cmd_update; else shift; bulk cmd_update "$@"; fi ;;', source)
+
+
 if __name__ == "__main__":
     unittest.main()

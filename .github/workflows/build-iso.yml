@@ -70,7 +70,7 @@ jobs:
                    iso/veil/copper-veil-ui iso/veil/copper-veil; do
             bash -n "$s" || { echo "::error::syntax:$s"; bad=1; }
           done
-          for s in tests/test_desktop_runtime.py tests/test_niri_desktop.py tests/test_liquidmetal.py; do
+          for s in tests/test_desktop_runtime.py tests/test_niri_desktop.py tests/test_liquidmetal.py tests/test_liquidmetal_ui.py; do
             if [ ! -f "$s" ]; then
               echo "::error::missing:$s -- the workflow runs it but it is not in the tree"
               bad=1
@@ -136,7 +136,7 @@ jobs:
       - name: Niri unit tests (timed)
         run: time env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py
   liquidmetal-unit-checks:
-    name: LiquidMetal backend unit tests
+    name: LiquidMetal backend and GTK integration tests
     needs: [kernel-gate]
     runs-on: ubuntu-24.04
     permissions:
@@ -149,7 +149,7 @@ jobs:
       - name: Install GTK stylesheet validation runtime
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y python3-gi gir1.2-gtk-3.0
+          sudo apt-get install --no-install-recommends -y python3-gi gir1.2-gtk-3.0 xvfb dbus-daemon
       - name: LiquidMetal backend and GTK tests (timed)
         run: time env PYTHONDONTWRITEBYTECODE=1 sh tests/liquidmetal-gate.sh
 
