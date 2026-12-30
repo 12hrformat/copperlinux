@@ -1347,6 +1347,16 @@ build_rootfs() {
   echo "==> rootfs config"
   cp -a "$ROOT/rootfs-overlay/." "$TGT/"
   install -m 0755 "$ROOT/rootfs-overlay/usr/bin/copper-desktop" "$TGT/usr/bin/copper-desktop"
+  # LiquidMetal is a desktop-independent GTK front end to Ingot. Keep its
+  # launcher mode explicit: the source tree is also edited from NTFS/WSL.
+  install -D -m 0755 "$ROOT/rootfs-overlay/usr/bin/liquidmetal" "$TGT/usr/bin/liquidmetal"
+  [ -r "$TGT/usr/lib/copper/liquidmetal/app.py" ] \
+    && [ -r "$TGT/usr/lib/copper/liquidmetal/backend.py" ] \
+    && [ -r "$TGT/usr/share/applications/liquidmetal.desktop" ] \
+    && [ -r "$TGT/usr/share/icons/hicolor/scalable/apps/liquidmetal.svg" ] || {
+    echo "rootfs: LiquidMetal application payload is incomplete" >&2
+    exit 1
+  }
   [ -r "$TGT/usr/share/copper/hyprland-overlay/.config/hypr/custom.lua" ] || {
     echo "rootfs: Copper Hyprland defaults are missing" >&2
     exit 1
@@ -2258,9 +2268,23 @@ EOF
   if [ ! -x "$TGT/usr/bin/python3" ] \
      || [ ! -r "$TGT/usr/lib/python3/dist-packages/gi/__init__.py" ] \
      || [ ! -r "$TGT/usr/lib/x86_64-linux-gnu/girepository-1.0/Gtk-3.0.typelib" ]; then
-    echo "gui: Copper Veil GUI runtime (python3 + python3-gi + gir1.2-gtk-3.0) is unusable" >&2
+    echo "gui: GTK 3 runtime (python3 + python3-gi + gir1.2-gtk-3.0) is unusable" >&2
     exit 1
   fi
+  # LiquidMetal shares this already-required GTK 3 runtime with Copper Veil.
+  # Fail the image build if an overlay update leaves a half-installed app.
+  for f in usr/bin/liquidmetal \
+           usr/lib/copper/liquidmetal/app.py \
+           usr/lib/copper/liquidmetal/backend.py \
+           usr/share/applications/liquidmetal.desktop \
+           usr/share/icons/hicolor/scalable/apps/liquidmetal.svg; do
+    if [ ! -s "$TGT/$f" ]; then
+      echo "gui: LiquidMetal payload $f is missing from the staged rootfs" >&2
+      exit 1
+    fi
+  done
+  # pkexec is staged by the later Niri/Polkit stage; the final ISO readback
+  # gate verifies its root:root 4755 mode before a release can be produced.
   # AppImages call fusermount as the logged-in (non-root) user. The kernel only
   # permits that when the helper is root-owned and setuid. The fuse package
   # ships it at /bin/fusermount (Copper's tree is deliberately not merged-usr),
@@ -4546,6 +4570,35 @@ build_iso() {
     exit 1
   fi
   echo "  iso: /usr/bin/pkexec is 4755 root:root, on the disc"
+
+  # LiquidMetal is an end-user package manager, so verify the actual ISO
+  # carries the launcher, GTK application, backend, desktop entry and icon.
+  for spec in \
+      "/usr/bin/liquidmetal|$ex/liquidmetal-launcher" \
+      "/usr/lib/copper/liquidmetal/app.py|$ex/liquidmetal-app.py" \
+      "/usr/lib/copper/liquidmetal/backend.py|$ex/liquidmetal-backend.py" \
+      "/usr/share/applications/liquidmetal.desktop|$ex/liquidmetal.desktop" \
+      "/usr/share/icons/hicolor/scalable/apps/liquidmetal.svg|$ex/liquidmetal.svg"; do
+    src=${spec%%|*}
+    dst=${spec#*|}
+    rm -f "$dst"
+    xorriso -osirrox on -indev "$OUT/copper.iso" -extract "$src" "$dst" >/dev/null 2>&1 || true
+    if [ ! -s "$dst" ]; then
+      echo "iso: $src is missing from the final image; LiquidMetal would be incomplete" >&2
+      exit 1
+    fi
+  done
+  if [ "$(stat -c '%a' "$ex/liquidmetal-launcher" 2>/dev/null)" != "755" ]; then
+    echo "iso: /usr/bin/liquidmetal is not executable in the final image" >&2
+    exit 1
+  fi
+  if ! grep -q '^Name=LiquidMetal$' "$ex/liquidmetal.desktop" \
+     || ! grep -q '^Exec=liquidmetal$' "$ex/liquidmetal.desktop" \
+     || ! grep -q '^Icon=liquidmetal$' "$ex/liquidmetal.desktop"; then
+    echo "iso: LiquidMetal desktop entry is inconsistent on the final image" >&2
+    exit 1
+  fi
+  echo "  iso: LiquidMetal launcher, application, backend, desktop entry and icon are on the disc"
 
   # polkit's helper, same readback discipline. Missing is allowed only when the
   # image has no polkitd at all; present-but-not-setuid is the failure that

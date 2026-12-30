@@ -16,6 +16,7 @@ BUILD="$WF/build-iso.yml"
 DOCKER="$WF/copper-to-docker.yml"
 PUBLISH="$WF/publish-latest-iso.yml"
 BUMP="$WF/kernel-bump.yml"
+LIQUIDMETAL="$WF/liquidmetal-compat.yml"
 
 pass=0; fail=0
 ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
@@ -28,7 +29,7 @@ job_block() { # job_block <workflow> <job-id>
     ' "$1"
 }
 
-for f in "$BUILD" "$DOCKER" "$PUBLISH" "$BUMP"; do
+for f in "$BUILD" "$DOCKER" "$PUBLISH" "$BUMP" "$LIQUIDMETAL"; do
     [ -f "$f" ] || { echo "FAIL missing $f" >&2; exit 1; }
 done
 
@@ -149,11 +150,11 @@ else
     bad "release assembly uses a restricted successful-main workflow_run without checking out untrusted code" \
         "workflow_run must be exclusive to release-iso-artifact.yml and restricted to successful main builds"
 fi
-build_needs='needs: [kernel-gate, checks, desktop-recovery-checks, desktop-runtime-checks, hyprland-checks, niri-unit-checks]'
+build_needs='needs: [kernel-gate, checks, desktop-recovery-checks, desktop-runtime-checks, hyprland-checks, niri-unit-checks, liquidmetal-unit-checks]'
 if grep -qE '^  checks:' "$WF/build-iso.yml" \
    && grep -qF "$build_needs" "$WF/build-iso.yml"; then
     missing=0
-    for job in checks desktop-recovery-checks desktop-runtime-checks hyprland-checks niri-unit-checks; do
+    for job in checks desktop-recovery-checks desktop-runtime-checks hyprland-checks niri-unit-checks liquidmetal-unit-checks; do
         if ! grep -qE "^  $job:" "$WF/build-iso.yml"; then
             bad "ISO build declares independent check job $job"
             missing=1
@@ -340,6 +341,20 @@ if printf '%s\n' "$release_block" | grep -qF 'sudo mkdir -p release' \
 else
     bad "build-iso prepares the release directory writable by the unprivileged runner" \
         "iso/out is root-owned after sudo build.sh; release must be chowned before writing"
+fi
+
+if grep -Fq "branches: ['**']" "$LIQUIDMETAL" \
+   && grep -qE '^  pull_request:$' "$LIQUIDMETAL" \
+   && grep -qE '^  workflow_dispatch:$' "$LIQUIDMETAL" \
+   && grep -qF 'uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6' "$LIQUIDMETAL" \
+   && grep -qF 'persist-credentials: false' "$LIQUIDMETAL" \
+   && grep -qF 'contents: read' "$LIQUIDMETAL" \
+   && grep -qF 'xvfb dbus-daemon' "$LIQUIDMETAL" \
+   && grep -qF 'tests/liquidmetal-gate.sh' "$LIQUIDMETAL" \
+   && grep -qF 'liquidmetal-compat.yml' "$REPO/tests/liquidmetal-gate.sh"; then
+    ok "LiquidMetal compatibility workflow runs on main, branches and PRs with pinned read-only CI"
+else
+    bad "LiquidMetal compatibility workflow runs on main, branches and PRs with pinned read-only CI"
 fi
 
 echo

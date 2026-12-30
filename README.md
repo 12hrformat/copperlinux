@@ -18,6 +18,7 @@
   <a href="#what-is-copper">About</a> •
   <a href="#choose-your-desktop">Desktop</a> •
   <a href="#ingot-coppers-package-manager">Ingot</a> •
+  <a href="#liquidmetal-graphical-software-center">LiquidMetal</a> •
   <a href="#networking-and-connectivity">Networking</a> •
   <a href="#audio-support">Audio</a> •
   <a href="#live-usb-support">Live USB</a> •
@@ -60,6 +61,7 @@ What you get
 - systemd: systemd runs as PID 1.
 - Shells: Bash and Zsh.
 - Ingot: Copper's own package manager.
+- LiquidMetal: a GTK graphical software center powered by Ingot.
 - Desktop choice: XFCE and Niri included in the current image.
 - Hardware support: Networking and audio support, with compatibility continuing to expand.
 - Open development: Contributions, testing, and feedback are welcome.
@@ -115,6 +117,27 @@ sudo ingot update
 Browse the repository:
 
 [12hrformat/copper-ingot-repo](https://github.com/12hrformat/copper-ingot-repo)
+
+---
+
+## LiquidMetal: graphical software center
+
+LiquidMetal is Copper's GTK 3 software center, built on top of Ingot. It
+provides a graphical way to discover packages, inspect signed metadata, view
+installed packages, check for updates, and request package installation or
+removal with Polkit authentication. Ingot remains responsible for signature
+verification, payload integrity and transactional system changes.
+
+Launch it from the application menu or run:
+
+```sh
+liquidmetal
+```
+
+LiquidMetal does not silently apply updates. Update checks and package changes
+are explicitly initiated by the user.
+
+See the [LiquidMetal architecture and test guide](docs/liquidmetal.md).
 
 ---
 

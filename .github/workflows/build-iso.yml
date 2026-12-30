@@ -50,7 +50,8 @@ jobs:
                    tests/font-gate.sh tests/boot-gate.sh tests/firstboot-eof-gate.sh \
                    tests/starthyprland-gate.sh tests/config-gate.sh tests/live-init-gate.sh \
                    tests/unit-hardening-gate.sh tests/workflow-gate.sh tests/bootloader-gate.sh \
-                   tests/niri-desktop-gate.sh tests/desktop-resilience-gate.sh tests/hyprland-personalization-gate.sh; do
+                   tests/niri-desktop-gate.sh tests/desktop-resilience-gate.sh tests/hyprland-personalization-gate.sh \
+                   tests/liquidmetal-gate.sh; do
             if [ ! -e "$s" ]; then
               echo "::error::missing:$s -- the workflow runs it but it is not in the tree"
               bad=1
@@ -69,7 +70,7 @@ jobs:
                    iso/veil/copper-veil-ui iso/veil/copper-veil; do
             bash -n "$s" || { echo "::error::syntax:$s"; bad=1; }
           done
-          for s in tests/test_desktop_runtime.py tests/test_niri_desktop.py; do
+          for s in tests/test_desktop_runtime.py tests/test_niri_desktop.py tests/test_liquidmetal.py tests/test_liquidmetal_ui.py; do
             if [ ! -f "$s" ]; then
               echo "::error::missing:$s -- the workflow runs it but it is not in the tree"
               bad=1
@@ -134,8 +135,26 @@ jobs:
           persist-credentials: false
       - name: Niri unit tests (timed)
         run: time env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_niri_desktop.py
+  liquidmetal-unit-checks:
+    name: LiquidMetal backend and GTK integration tests
+    needs: [kernel-gate]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install GTK stylesheet validation runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y python3-gi gir1.2-gtk-3.0 xvfb dbus-daemon
+      - name: LiquidMetal backend and GTK tests (timed)
+        run: time env PYTHONDONTWRITEBYTECODE=1 sh tests/liquidmetal-gate.sh
+
   build:
-    needs: [kernel-gate, checks, desktop-recovery-checks, desktop-runtime-checks, hyprland-checks, niri-unit-checks]
+    needs: [kernel-gate, checks, desktop-recovery-checks, desktop-runtime-checks, hyprland-checks, niri-unit-checks, liquidmetal-unit-checks]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
