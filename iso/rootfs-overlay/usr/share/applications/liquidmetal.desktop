@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LiquidMetal
+GenericName=Software Center
+Comment=Discover, install and update Copper applications
+Exec=liquidmetal
+Icon=liquidmetal
+Terminal=false
+StartupNotify=true
+Categories=System;PackageManager;Settings;
+Keywords=software;packages;install;update;ingot;

@@ -149,11 +149,11 @@ else
     bad "release assembly uses a restricted successful-main workflow_run without checking out untrusted code" \
         "workflow_run must be exclusive to release-iso-artifact.yml and restricted to successful main builds"
 fi
-build_needs='needs: [kernel-gate, checks, desktop-recovery-checks, desktop-runtime-checks, hyprland-checks, niri-unit-checks]'
+build_needs='needs: [kernel-gate, checks, desktop-recovery-checks, desktop-runtime-checks, hyprland-checks, niri-unit-checks, liquidmetal-unit-checks]'
 if grep -qE '^  checks:' "$WF/build-iso.yml" \
    && grep -qF "$build_needs" "$WF/build-iso.yml"; then
     missing=0
-    for job in checks desktop-recovery-checks desktop-runtime-checks hyprland-checks niri-unit-checks; do
+    for job in checks desktop-recovery-checks desktop-runtime-checks hyprland-checks niri-unit-checks liquidmetal-unit-checks; do
         if ! grep -qE "^  $job:" "$WF/build-iso.yml"; then
             bad "ISO build declares independent check job $job"
             missing=1

@@ -673,6 +673,23 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/liquidmetal-gate.sh: LiquidMetal backend, UI payload and packaging ---"
+if out=$(sh tests/liquidmetal-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    ns=$(printf '%s\n' "$out" | grep -c '^  skip' || true)
+    if [ "$ns" -gt 0 ]; then
+        record liquidmetal-gate.sh skipped "$n checks ran; $ns skipped (GTK 3 bindings unavailable)"
+        printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
+    else
+        record liquidmetal-gate.sh ok "$n checks"
+    fi
+else
+    record liquidmetal-gate.sh bad "a LiquidMetal check failed"
+    printf '%s\n' "$out" | tail -50 | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "=== summary ==="
 echo "  passed    $pass"
 echo "  skipped   $skip"

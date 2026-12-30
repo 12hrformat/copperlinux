@@ -1,0 +1,3 @@
+#!/bin/sh
+# Launch LiquidMetal without a shell-expanded command line.
+exec /usr/bin/python3 /usr/lib/copper/liquidmetal/app.py "$@"
