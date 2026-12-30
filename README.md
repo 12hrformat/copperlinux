@@ -14,19 +14,6 @@
   <img src="https://img.shields.io/github/license/12hrformat/copperlinux?style=flat-square&color=C59BFF" />
 </p>
 
-<p align="center">
-  <a href="#what-is-copper">About</a> •
-  <a href="#choose-your-desktop">Desktop</a> •
-  <a href="#ingot-coppers-package-manager">Ingot</a> •
-  <a href="#networking-and-connectivity">Networking</a> •
-  <a href="#audio-support">Audio</a> •
-  <a href="#live-usb-support">Live USB</a> •
-  <a href="#download-copper">Download</a> •
-  <a href="#build-from-source">Build</a> •
-  <a href="#contributing">Contribute</a> •
-  <a href="#links">Links</a>
-</p>
-
 Copper is an independent Linux distribution built from source. It features systemd as PID 1, Bash and Zsh, its own package manager (Ingot), and multiple desktop environments.
 
 **No, Copper isn't based on Arch, Debian, Ubuntu, or another pre-built distribution. It's Copper.**
@@ -244,13 +231,14 @@ Check the [open issues](https://github.com/12hrformat/copperlinux/issues) or sub
 
 ## 🔗 Links
 
-Resource| Link
-Official website| [Copper Linux](https://12hrformat.github.io/copperlinux-site/)
-Source code| [GitHub](https://github.com/12hrformat/copperlinux)
-Downloads| [Releases](https://github.com/12hrformat/copperlinux/releases)
-Package manager repository| [Copper Ingot Repository](https://github.com/12hrformat/copper-ingot-repo)
-Issues| [Report a bug](https://github.com/12hrformat/copperlinux/issues)
-Contact| 12hrformat@proton.me
+Resource | Link
+| -- |
+Official website | [Copper Linux](https://12hrformat.github.io/copperlinux-site/) |
+Source code | [GitHub](https://github.com/12hrformat/copperlinux) |
+Downloads | [Releases](https://github.com/12hrformat/copperlinux/releases) |
+Package manager repository | [Copper Ingot Repository](https://github.com/12hrformat/copper-ingot-repo) |
+Issues | [Report a bug](https://github.com/12hrformat/copperlinux/issues) |
+Contact | 12hrformat@proton.me |
 
 ---
 
