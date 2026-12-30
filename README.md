@@ -231,14 +231,14 @@ Check the [open issues](https://github.com/12hrformat/copperlinux/issues) or sub
 
 ## 🔗 Links
 
-Resource | Link
-| -- |
-Official website | [Copper Linux](https://12hrformat.github.io/copperlinux-site/) |
-Source code | [GitHub](https://github.com/12hrformat/copperlinux) |
-Downloads | [Releases](https://github.com/12hrformat/copperlinux/releases) |
-Package manager repository | [Copper Ingot Repository](https://github.com/12hrformat/copper-ingot-repo) |
-Issues | [Report a bug](https://github.com/12hrformat/copperlinux/issues) |
-Contact | 12hrformat@proton.me |
+| Resource | Link |
+|:---|:---|
+| Official website | [Copper Linux](https://12hrformat.github.io/copperlinux-site/) |
+| Source code | [GitHub](https://github.com/12hrformat/copperlinux) |
+| Downloads | [Releases](https://github.com/12hrformat/copperlinux/releases) |
+| Package manager repository | [Copper Ingot Repository](https://github.com/12hrformat/copper-ingot-repo) |
+| Issues | [Report a bug](https://github.com/12hrformat/copperlinux/issues) |
+| Contact | [12hrformat@proton.me](mailto:12hrformat@proton.me) |
 
 ---
 
