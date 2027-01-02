@@ -27,6 +27,7 @@ CLI="$REPO/iso/veil/copper-veil"
 EXEC_C="$REPO/iso/veil/copper-veil-exec.c"
 HANDOFF_C="$REPO/iso/veil/copper-veil-handoff.c"
 PTY_C="$REPO/iso/veil/copper-veil-pty.c"
+CAP_PROBE="$REPO/iso/veil/copper-veil-capabilities"
 BUILD="$REPO/iso/build.sh"
 TMPFILES="$REPO/iso/rootfs-overlay/etc/tmpfiles.d/99-copper.conf"
 WORKFLOW="$REPO/.github/workflows/build-iso.yml"
@@ -42,7 +43,7 @@ ok()   { printf '  ok    %s\n' "$1"; pass=$((pass + 1)); }
 bad()  { printf '  FAIL  %s -- %s\n' "$1" "${2:-}"; fail=$((fail + 1)); }
 skipn(){ printf '  skip  %s: %s\n' "$1" "$2"; skip=$((skip + 1)); }
 
-for f in "$CLI" "$EXEC_C" "$HANDOFF_C" "$PTY_C" "$BUILD" "$TMPFILES" "$WORKFLOW" "$BRANCH_GATE" "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$DESKTOP"; do
+for f in "$CLI" "$EXEC_C" "$HANDOFF_C" "$PTY_C" "$CAP_PROBE" "$BUILD" "$TMPFILES" "$WORKFLOW" "$BRANCH_GATE" "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$DESKTOP"; do
     [ -f "$f" ] || { echo "FAIL missing $f" >&2; exit 1; }
 done
 
@@ -115,7 +116,7 @@ run_cap() { "$@" >"$OUT" 2>"$ERR"; RC=$?; }
 # ---------------------------------------------------------------- static
 echo "=== static: sources, build wiring, schema invariants"
 
-if [ -s "$CLI" ] && [ -s "$EXEC_C" ] && [ -s "$HANDOFF_C" ] && [ -s "$PTY_C" ] && [ -s "$BUILD" ]; then
+if [ -s "$CLI" ] && [ -s "$EXEC_C" ] && [ -s "$HANDOFF_C" ] && [ -s "$PTY_C" ] && [ -s "$CAP_PROBE" ] && [ -s "$BUILD" ]; then
     ok "Copper Veil sources and build.sh are present and non-empty"
 else
     bad "Copper Veil sources and build.sh are present and non-empty" "missing or empty file"
@@ -125,7 +126,7 @@ if [ "$(head -n 1 "$CLI")" = "#!/bin/sh" ]; then
 else
     bad "CLI shebang is #!/bin/sh" "got: $(head -n 1 "$CLI")"
 fi
-if LC_ALL=C grep -q "$(printf '\r')" "$CLI" "$EXEC_C" "$HANDOFF_C" "$PTY_C" "$BUILD" "$TMPFILES" "$WORKFLOW" "$BRANCH_GATE" "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$DESKTOP" 2>/dev/null; then
+if LC_ALL=C grep -q "$(printf '\r')" "$CLI" "$EXEC_C" "$HANDOFF_C" "$PTY_C" "$CAP_PROBE" "$BUILD" "$TMPFILES" "$WORKFLOW" "$BRANCH_GATE" "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$DESKTOP" 2>/dev/null; then
     bad "veil sources and edited files use LF line endings" "CR byte found"
 else
     ok "veil sources and edited files use LF line endings"
@@ -136,7 +137,7 @@ else
     bad "Copper Veil GUI launcher, Python modules and desktop entry are present and non-empty" "missing or empty file"
 fi
 _eol_ok=1
-for f in "$CLI" "$EXEC_C" "$HANDOFF_C" "$PTY_C"; do
+for f in "$CLI" "$EXEC_C" "$HANDOFF_C" "$PTY_C" "$CAP_PROBE"; do
     [ "$(tail -c 1 -- "$f" | wc -l | tr -d ' ')" = 1 ] || _eol_ok=0
 done
 if [ "$_eol_ok" = 1 ]; then ok "veil sources end with a newline"; else bad "veil sources end with a newline" "missing trailing LF"; fi
@@ -216,19 +217,20 @@ if [ -n "$_bc" ]; then
         ok "build_copper never grants setuid/setgid to veil artefacts"
     fi
     _ok=1
-    for pat in '"$ROOT/veil/copper-veil"' '"$ROOT/veil/copper-veil-exec.c"' '"$ROOT/veil/copper-veil-handoff.c"' '"$ROOT/veil/copper-veil-pty.c"' '"$ROOT/veil/copper-veil-ui"' '"$ROOT/veil/ui/backend.py"' '"$ROOT/veil/ui/main.py"' '"$ROOT/veil/ui/view.py"'; do
+    for pat in '"$ROOT/veil/copper-veil"' '"$ROOT/veil/copper-veil-exec.c"' '"$ROOT/veil/copper-veil-handoff.c"' '"$ROOT/veil/copper-veil-pty.c"' '"$ROOT/veil/copper-veil-capabilities"' '"$ROOT/veil/copper-veil-ui"' '"$ROOT/veil/ui/backend.py"' '"$ROOT/veil/ui/main.py"' '"$ROOT/veil/ui/view.py"'; do
         [ "$(printf '%s\n' "$_bc" | grep -cF -- "$pat")" -ge 2 ] || _ok=0
     done
     if [ "$_ok" = 1 ]; then
-        ok "build_copper skip-guard and stamp_set hash all eight veil inputs"
+        ok "build_copper skip-guard and stamp_set hash all nine veil inputs"
     else
-        bad "build_copper skip-guard and stamp_set hash all eight veil inputs" "input list mismatch"
+        bad "build_copper skip-guard and stamp_set hash all nine veil inputs" "input list mismatch"
     fi
     req "build_copper presence loop covers CLI, helpers, GUI launcher and UI modules" "$CAP/build_copper.txt" \
         'usr/bin/copper-veil usr/bin/copper-veil-ui \' \
         'usr/lib/copper/veil/copper-veil-exec \' \
         'usr/lib/copper/veil/copper-veil-handoff \' \
-        'usr/lib/copper/veil/copper-veil-pty; do' \
+        'usr/lib/copper/veil/copper-veil-pty' \
+        'usr/lib/copper/veil/copper-veil-capabilities; do' \
         'for f in usr/lib/copper/veil/ui/backend.py \' \
         'usr/lib/copper/veil/ui/main.py \' \
         'usr/lib/copper/veil/ui/view.py; do' \
@@ -274,7 +276,7 @@ if [ -n "$_bs" ]; then
         'usr/bin/copper-veil \' \
         'usr/lib/copper/veil/copper-veil-exec \' \
         'usr/lib/copper/veil/copper-veil-handoff \' \
-        'usr/lib/copper/veil/copper-veil-pty \' \
+        'usr/lib/copper/veil/copper-veil-pty' \
         'usr/bin/systemd-run usr/bin/systemctl usr/bin/flock \' \
         'usr/bin/mount usr/bin/umount; do'
 else

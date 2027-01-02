@@ -1236,6 +1236,7 @@ build_copper() {
      && [ -x "$TGT/usr/lib/copper/veil/copper-veil-exec" ] \
      && [ -x "$TGT/usr/lib/copper/veil/copper-veil-handoff" ] \
      && [ -x "$TGT/usr/lib/copper/veil/copper-veil-pty" ] \
+     && [ -x "$TGT/usr/lib/copper/veil/copper-veil-capabilities" ] \
      && [ -r "$TGT/usr/lib/copper/veil/ui/backend.py" ] \
      && [ -r "$TGT/usr/lib/copper/veil/ui/main.py" ] \
      && [ -r "$TGT/usr/lib/copper/veil/ui/view.py" ] \
@@ -1246,6 +1247,7 @@ build_copper() {
         "$ROOT/copper.sh" \
         "$ROOT/veil/copper-veil" "$ROOT/veil/copper-veil-exec.c" \
         "$ROOT/veil/copper-veil-handoff.c" "$ROOT/veil/copper-veil-pty.c" \
+        "$ROOT/veil/copper-veil-capabilities" \
         "$ROOT/veil/copper-veil-ui" "$ROOT/veil/ui/backend.py" \
         "$ROOT/veil/ui/main.py" "$ROOT/veil/ui/view.py"
   then
@@ -1272,6 +1274,7 @@ build_copper() {
      "$ROOT/veil/copper-veil-handoff.c"
   $CC $CFLAGS -std=c11 -o "$TGT/usr/lib/copper/veil/copper-veil-pty" \
      "$ROOT/veil/copper-veil-pty.c"
+  install -m 0755 "$ROOT/veil/copper-veil-capabilities" "$TGT/usr/lib/copper/veil/copper-veil-capabilities"
   chmod 0755 "$TGT/usr/lib/copper/veil/copper-veil-exec" \
              "$TGT/usr/lib/copper/veil/copper-veil-handoff" \
              "$TGT/usr/lib/copper/veil/copper-veil-pty"
@@ -1316,7 +1319,8 @@ build_copper() {
            usr/bin/copper usr/bin/copper-veil usr/bin/copper-veil-ui \
            usr/lib/copper/veil/copper-veil-exec \
            usr/lib/copper/veil/copper-veil-handoff \
-           usr/lib/copper/veil/copper-veil-pty; do
+           usr/lib/copper/veil/copper-veil-pty \
+           usr/lib/copper/veil/copper-veil-capabilities; do
     if [ ! -x "$TGT/$f" ]; then
       echo "copper: $f is missing from the staged rootfs" >&2
       exit 1
@@ -1336,6 +1340,7 @@ build_copper() {
     "$ROOT/copper.sh" \
     "$ROOT/veil/copper-veil" "$ROOT/veil/copper-veil-exec.c" \
     "$ROOT/veil/copper-veil-handoff.c" "$ROOT/veil/copper-veil-pty.c" \
+        "$ROOT/veil/copper-veil-capabilities" \
     "$ROOT/veil/copper-veil-ui" "$ROOT/veil/ui/backend.py" \
     "$ROOT/veil/ui/main.py" "$ROOT/veil/ui/view.py"
 }
@@ -1662,6 +1667,7 @@ assert_shell_scripts_parse() {
              iso/rootfs-overlay/usr/bin/ingot
              iso/rootfs-overlay/usr/bin/copper-audio
              iso/veil/copper-veil
+             iso/veil/copper-veil-capabilities
              iso/veil/copper-veil-ui
              iso/copperinstaller/copperinstaller
              iso/systemd/copper-tty-clear iso/systemd/copper-console
@@ -3619,6 +3625,7 @@ EOF
              usr/lib/copper/veil/copper-veil-exec \
              usr/lib/copper/veil/copper-veil-handoff \
              usr/lib/copper/veil/copper-veil-pty \
+             usr/lib/copper/veil/copper-veil-capabilities \
              usr/bin/systemd-run usr/bin/systemctl usr/bin/flock \
              usr/bin/mount usr/bin/umount; do
     if [ ! -x "$TGT/$cmd" ]; then

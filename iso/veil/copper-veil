@@ -72,6 +72,7 @@ Privacy ledger:
 Diagnostics:
   status
   snapshot [N]
+  capabilities
   help
 
 Environment overrides (clean absolute, mutually disjoint paths; tests/operators):
@@ -3549,6 +3550,13 @@ main() {
     fi
     [ "$(id -u)" = "0" ] || die "copper-veil must be run as root"
     validate_paths
+    if [ "${1:-}" = "capabilities" ]; then
+        [ "$#" -eq 1 ] || usage_fail "capabilities takes no arguments"
+        _cap_probe="$LIB/copper-veil-capabilities"
+        [ -x "$_cap_probe" ] || die "capability probe is missing or not executable: $_cap_probe"
+        "$_cap_probe"
+        return $?
+    fi
     init_layout
 
     _m_cmd=$1

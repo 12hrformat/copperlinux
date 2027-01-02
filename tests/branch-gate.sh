@@ -636,6 +636,17 @@ fi
 
 # ---------------------------------------------------------------------------
 echo
+echo "--- tests/veil-adaptive-gate.sh: capability protocol and compatibility contract ---"
+if out=$(bash tests/veil-adaptive-gate.sh 2>&1); then
+    n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
+    record veil-adaptive-gate.sh ok "$n checks"
+else
+    record veil-adaptive-gate.sh bad "a Veil capability compatibility check failed"
+    printf '%s\n' "$out" | grep -E '^  FAIL|summary' | sed 's/^/    /'
+fi
+
+# ---------------------------------------------------------------------------
+echo
 echo "--- tests/veil-ui-gate.sh: Copper Veil GUI, backend and desktop binds ---"
 # Root: integration through a fake elevate wrapper to the real CLI and compiled
 # helpers.  GTK 3 smoke runs on a headless display when available; otherwise
