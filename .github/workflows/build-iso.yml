@@ -26,6 +26,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Install GTK 3 regression-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y python3-gi gir1.2-gtk-3.0 xvfb dbus-daemon
       - name: Runner diagnostics
         run: |
           echo "UTC start: $(date -u +%FT%TZ)"
@@ -78,7 +82,7 @@ jobs:
           done
           exit "$bad"
       - name: Core gate suite (timed)
-        run: time sudo ./tests/branch-gate.sh
+        run: time sudo env -u XDG_RUNTIME_DIR ./tests/branch-gate.sh
 
   desktop-recovery-checks:
     name: Desktop recovery checks

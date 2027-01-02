@@ -678,7 +678,7 @@ if out=$(sh tests/liquidmetal-gate.sh 2>&1); then
     n=$(printf '%s\n' "$out" | grep -c '^  ok' || true)
     ns=$(printf '%s\n' "$out" | grep -c '^  skip' || true)
     if [ "$ns" -gt 0 ]; then
-        record liquidmetal-gate.sh skipped "$n checks ran; $ns optional GTK integration check(s) skipped (PyGObject, D-Bus or Xvfb unavailable)"
+        record liquidmetal-gate.sh skipped "$n checks ran; $ns optional GTK integration check(s) skipped (GTK 3 typelibs, PyGObject, D-Bus or Xvfb unavailable)"
         printf '%s\n' "$out" | grep '^  skip' | sed 's/^/    /'
     else
         record liquidmetal-gate.sh ok "$n checks"

@@ -73,7 +73,17 @@ else
     bad "GTK 3 runtime is part of the existing image"
 fi
 
-if python3 -c 'import gi' >/dev/null 2>&1; then
+gtk_available=0
+if python3 - <<'PY' >/dev/null 2>&1
+import gi
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+PY
+then
+    gtk_available=1
+fi
+
+if [ "$gtk_available" -eq 1 ]; then
     if PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
 import sys
 sys.path.insert(0, "iso/rootfs-overlay/usr/lib/copper/liquidmetal")
@@ -90,17 +100,17 @@ PY
         bad "GTK 3 parses the LiquidMetal stylesheet"
     fi
 else
-    printf '  skip GTK 3 stylesheet parser (PyGObject is not installed on this host)\n'
+    printf '  skip GTK 3 stylesheet parser (PyGObject or GTK 3 typelibs are unavailable)\n'
 fi
 
-if command -v dbus-run-session >/dev/null 2>&1 && command -v xvfb-run >/dev/null 2>&1 && python3 -c 'import gi' >/dev/null 2>&1; then
-    if dbus-run-session -- xvfb-run -a env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_liquidmetal_ui.py; then
+if [ "$gtk_available" -eq 1 ] && command -v dbus-run-session >/dev/null 2>&1 && command -v xvfb-run >/dev/null 2>&1; then
+    if env -u XDG_RUNTIME_DIR dbus-run-session -- xvfb-run -a env PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_liquidmetal_ui.py; then
         ok "GTK window, catalog paging, filters, update state and dialog lifecycle"
     else
         bad "GTK window, catalog paging, filters, update state and dialog lifecycle"
     fi
 else
-    printf '  skip GTK UI integration tests (requires PyGObject, D-Bus session and Xvfb)\n'
+    printf '  skip GTK UI integration tests (requires GTK 3 typelibs, D-Bus session and Xvfb)\n'
 fi
 
 if grep -q 'liquidmetal-gate.sh' tests/branch-gate.sh \

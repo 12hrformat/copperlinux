@@ -343,6 +343,16 @@ else
         "iso/out is root-owned after sudo build.sh; release must be chowned before writing"
 fi
 
+core_checks=$(job_block "$BUILD" checks)
+if printf '%s\n' "$core_checks" | grep -qF 'gir1.2-gtk-3.0' \
+   && printf '%s\n' "$core_checks" | grep -qF 'python3-gi' \
+   && printf '%s\n' "$core_checks" | grep -qF 'xvfb dbus-daemon' \
+   && printf '%s\n' "$core_checks" | grep -qF 'sudo env -u XDG_RUNTIME_DIR ./tests/branch-gate.sh'; then
+    ok "core regression job installs GTK 3 test dependencies and clears the root D-Bus runtime environment"
+else
+    bad "core regression job installs GTK 3 test dependencies and clears the root D-Bus runtime environment"
+fi
+
 if grep -Fq "branches: ['**']" "$LIQUIDMETAL" \
    && grep -qE '^  pull_request:$' "$LIQUIDMETAL" \
    && grep -qE '^  workflow_dispatch:$' "$LIQUIDMETAL" \
