@@ -1,0 +1,81 @@
+#!/bin/sh
+# Copper Veil capability probe protocol v1.
+# Reports observations only; it never changes host policy or security state.
+set -u
+LC_ALL=C
+export LC_ALL
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+LIB=${COPPER_VEIL_LIB:-/usr/lib/copper/veil}
+case "$LIB" in /*) ;; *) echo 'copper-veil-capabilities: library path must be absolute' >&2; exit 2 ;; esac
+case "$LIB" in *[!A-Za-z0-9._/-]*|*//*|*/../*|*/./*) echo 'copper-veil-capabilities: unsafe library path' >&2; exit 2 ;; esac
+
+state() { command -v "$1" >/dev/null 2>&1; }
+
+probe_landlock() {
+    LANDLOCK_STATUS=unavailable
+    LANDLOCK_ABI=unknown
+    _p_helper=$LIB/copper-veil-exec
+    [ -x "$_p_helper" ] || return 0
+    _p_out=$("$_p_helper" --check 2>/dev/null)
+    _p_rc=$?
+    _p_first=$(printf '%s\n' "$_p_out" | sed -n '1p')
+    _p_second=$(printf '%s\n' "$_p_out" | sed -n '2p')
+    _p_abi=${_p_second#landlock_abi=}
+    case "$_p_abi" in ''|*[!0-9]*) return 0 ;; esac
+    [ "${#_p_abi}" -le 12 ] || return 0
+    LANDLOCK_ABI=$_p_abi
+    if [ "$_p_rc" -eq 0 ] && [ "$_p_first" = 'landlock_scopes=abstract-unix-socket,signal' ] && [ "$_p_abi" -ge 6 ]; then
+        LANDLOCK_STATUS=available
+    fi
+}
+
+probe_netns() {
+    state unshare || { printf 'unavailable'; return; }
+    if unshare --net true >/dev/null 2>&1; then printf 'available'; else printf 'unavailable'; fi
+}
+
+probe_nftables() {
+    state nft || { printf 'unavailable'; return; }
+    state timeout || { printf 'unknown'; return; }
+    if timeout 3s nft list ruleset >/dev/null 2>&1; then printf 'available'; else printf 'unknown'; fi
+}
+
+probe_systemd_manager() {
+    SYSTEMD_STATUS=unavailable
+    SYSTEMD_VERSION=unknown
+    state systemctl || return 0
+    state timeout || { SYSTEMD_STATUS=unknown; return 0; }
+    _p_ver=$(timeout 3s systemctl show --property=Version --value 2>/dev/null) || { SYSTEMD_STATUS=unknown; return 0; }
+    case "$_p_ver" in
+        ''|*[!A-Za-z0-9.+_-]*) SYSTEMD_STATUS=unknown ;;
+        *) SYSTEMD_STATUS=available; SYSTEMD_VERSION=$_p_ver ;;
+    esac
+}
+
+probe_seccomp() {
+    if [ -r /proc/sys/kernel/seccomp/actions_avail ] && [ -s /proc/sys/kernel/seccomp/actions_avail ]; then
+        printf 'available'
+    else
+        printf 'unavailable'
+    fi
+}
+
+if [ "${1:-}" = '--help' ] || [ "${1:-}" = '-h' ]; then
+    echo 'usage: copper-veil-capabilities'
+    exit 0
+fi
+[ "$#" -eq 0 ] || { echo 'copper-veil-capabilities: no arguments accepted' >&2; exit 2; }
+
+_kernel=$(uname -r 2>/dev/null || printf unknown)
+case "$_kernel" in ''|*[!A-Za-z0-9._+-]*) _kernel=unknown ;; esac
+printf 'capability_schema=1\nprobe_version=1\nkernel_release=%s\n' "$_kernel"
+probe_landlock
+printf 'landlock=%s\nlandlock_abi=%s\n' "$LANDLOCK_STATUS" "$LANDLOCK_ABI"
+printf 'network_namespace=%s\n' "$(probe_netns)"
+printf 'nftables_runtime=%s\n' "$(probe_nftables)"
+probe_systemd_manager
+printf 'systemd_manager=%s\nsystemd_version=%s\n' "$SYSTEMD_STATUS" "$SYSTEMD_VERSION"
+printf 'seccomp=%s\n' "$(probe_seccomp)"
+printf 'adapter_catalog_schema=1\nadapter_candidates=landlock,network-namespace,nftables,systemd,seccomp\n'
