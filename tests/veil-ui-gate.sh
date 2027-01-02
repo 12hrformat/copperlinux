@@ -4,13 +4,14 @@
 #   - pure-stdlib backend (strict validators, bounded process runner, fixed
 #     pkexec -> /usr/bin/copper-veil argv, sanitized environment, strict
 #     output parsers, snapshot/domain/lease/handoff/ledger operations)
+#   - application discovery/inspection (read-only, no candidate execution);
 #   - GTK 3 view (unprivileged display of validated state only, typed
 #     confirmations, read-only lease run hint for issued leases only)
 #   - Niri Mod+Alt+V bind and Hyprland SUPER + ALT + V wrapper
 #
 # Sections:
 #   1. rootless static checks and headless main.py diagnostics;
-#   2. Python unit tests for backend.py and main.py (96 checks);
+#   2. Python unit tests for backend.py/main.py plus application discovery;
 #   3. root integration through a non-setuid fake elevate wrapper to the real
 #      root CLI and compiled helpers in temporary state (16 steps);
 #   4. GTK 3 view smoke tests, run headlessly through broadwayd when the
@@ -27,6 +28,7 @@ UI_LAUNCH="$REPO/iso/veil/copper-veil-ui"
 UI_BACKEND="$UI_DIR/backend.py"
 UI_MAIN="$UI_DIR/main.py"
 UI_VIEW="$UI_DIR/view.py"
+UI_APPLICATIONS="$UI_DIR/applications.py"
 DESKTOP="$REPO/iso/rootfs-overlay/usr/share/applications/copper-veil.desktop"
 NIRI_SKEL="$REPO/iso/rootfs-overlay/usr/share/copper/niri-skel/.config/niri/config.kdl"
 STARTHYP="$REPO/iso/starthyprland.sh"
@@ -43,7 +45,7 @@ ok()   { printf '  ok    %s\n' "$1"; pass=$((pass + 1)); }
 bad()  { printf '  FAIL  %s -- %s\n' "$1" "${2:-}"; fail=$((fail + 1)); }
 skipn(){ printf '  skip  %s: %s\n' "$1" "$2"; skip=$((skip + 1)); }
 
-for f in "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$DESKTOP" \
+for f in "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$UI_APPLICATIONS" "$DESKTOP" \
          "$NIRI_SKEL" "$STARTHYP" "$BUILD" "$WORKFLOW" "$BRANCH_GATE" \
          "$WORKFLOW_GATE" "$STARTNIRI_GATE" "$STARTHYP_GATE" "$CLI"; do
     [ -s "$f" ] || { echo "FAIL missing or empty $f" >&2; exit 1; }
@@ -97,7 +99,7 @@ PY=$(command -v python3 2>/dev/null || true)
 echo "=== static: files, launcher, desktop entry, Niri/Hyprland, build wiring"
 
 _ok=1
-for f in "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$DESKTOP" "$NIRI_SKEL" "$STARTHYP"; do
+for f in "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$UI_APPLICATIONS" "$DESKTOP" "$NIRI_SKEL" "$STARTHYP"; do
     [ -s "$f" ] || _ok=0
 done
 if [ "$_ok" = 1 ]; then
@@ -232,7 +234,8 @@ if [ -n "$_bc" ]; then
         'chmod 0755 "$TGT/usr/lib/copper/veil/ui"' \
         'install -m 0644 "$ROOT/veil/ui/backend.py" "$TGT/usr/lib/copper/veil/ui/backend.py"' \
         'install -m 0644 "$ROOT/veil/ui/main.py" "$TGT/usr/lib/copper/veil/ui/main.py"' \
-        'install -m 0644 "$ROOT/veil/ui/view.py" "$TGT/usr/lib/copper/veil/ui/view.py"'
+        'install -m 0644 "$ROOT/veil/ui/view.py" "$TGT/usr/lib/copper/veil/ui/view.py"' \
+        'install -m 0644 "$ROOT/veil/ui/applications.py" "$TGT/usr/lib/copper/veil/ui/applications.py"'
 else
     bad "build_copper function found in build.sh" "extraction returned nothing"
 fi
@@ -329,7 +332,7 @@ req "view help documents Niri/Hyprland shortcuts, terminal commands and no comma
     'The GUI never opens a terminal' \
     'exposes no command ' \
     'entry for that step.'
-no_pat "view never spawns processes, executes user text or opens choosers" "$UI_VIEW" \
+no_pat "view never spawns processes or executes user text; file selection is limited to GTK chooser" "$UI_VIEW" \
     'subprocess' \
     'os\.system' \
     'os\.popen' \
@@ -338,7 +341,6 @@ no_pat "view never spawns processes, executes user text or opens choosers" "$UI_
     '(^|[^A-Za-z_])eval\(' \
     '(^|[^A-Za-z_])exec\(' \
     'pickle' \
-    'Gtk\.FileChooser' \
     'Gtk\.EntryCompletion'
 if [ "$(grep -cF 'Gtk.Entry()' "$UI_VIEW")" = 8 ] \
    && [ "$(grep -cF 'self.lease_run_entry.set_editable(False)' "$UI_VIEW")" = 1 ]; then
@@ -3112,6 +3114,17 @@ VEIL_UI_INTEGRATION_PY
     fi
 fi
 
+# ------------------------------------------------------- application discovery
+echo
+echo "=== application discovery and executable validation ==="
+if [ -z "$PY" ]; then
+    skipn "Copper Veil application discovery tests" "python3 not installed"
+elif "$PY" -I -B "$REPO/tests/veil-applications-test.py" >"$OUT" 2>"$ERR"; then
+    ok "Copper Veil application discovery, desktop parsing and executable validation"
+else
+    bad "Copper Veil application discovery, desktop parsing and executable validation" "$(tail -n 12 "$ERR" | tr '\n' '|')"
+fi
+
 # -------------------------------------------------------- optional GTK 3 smoke
 echo
 echo "=== optional GTK 3 view smoke tests (broadwayd headless display when available) ==="
@@ -3164,7 +3177,7 @@ if SMOKE_MODE not in ("plain", "current", "broadway"):
     raise SystemExit("unknown smoke mode: %r" % (SMOKE_MODE,))
 
 CHECKS = (
-    "view App starts with six tabs and all actions disabled",
+    "view App starts with seven tabs and all actions disabled",
     "view refresh success populates overview, domains, leases and ledger",
     "view available Landlock shows ACTIVE banner and enables actions",
     "view degraded Landlock shows DEGRADED banner and refusal text",
@@ -3410,13 +3423,14 @@ def run_smoke():
 
 
 def test_initial(app):
-    assert app.notebook.get_n_pages() == 6
+    assert app.notebook.get_n_pages() == 7
     tabs = [
         app.notebook.get_tab_label_text(app.notebook.get_nth_page(i))
-        for i in range(6)
+        for i in range(7)
     ]
     assert tabs == [
         "Overview",
+        "Applications",
         "Domains",
         "Leases",
         "Handoff",

@@ -36,6 +36,7 @@ UI_LAUNCH="$REPO/iso/veil/copper-veil-ui"
 UI_BACKEND="$REPO/iso/veil/ui/backend.py"
 UI_MAIN="$REPO/iso/veil/ui/main.py"
 UI_VIEW="$REPO/iso/veil/ui/view.py"
+UI_APPLICATIONS="$REPO/iso/veil/ui/applications.py"
 DESKTOP="$REPO/iso/rootfs-overlay/usr/share/applications/copper-veil.desktop"
 
 pass=0; fail=0; skip=0
@@ -131,7 +132,7 @@ if LC_ALL=C grep -q "$(printf '\r')" "$CLI" "$EXEC_C" "$HANDOFF_C" "$PTY_C" "$CA
 else
     ok "veil sources and edited files use LF line endings"
 fi
-if [ -s "$UI_LAUNCH" ] && [ -s "$UI_BACKEND" ] && [ -s "$UI_MAIN" ] && [ -s "$UI_VIEW" ] && [ -s "$DESKTOP" ]; then
+if [ -s "$UI_LAUNCH" ] && [ -s "$UI_BACKEND" ] && [ -s "$UI_MAIN" ] && [ -s "$UI_VIEW" ] && [ -s "$UI_APPLICATIONS" ] && [ -s "$DESKTOP" ]; then
     ok "Copper Veil GUI launcher, Python modules and desktop entry are present and non-empty"
 else
     bad "Copper Veil GUI launcher, Python modules and desktop entry are present and non-empty" "missing or empty file"
@@ -142,7 +143,7 @@ for f in "$CLI" "$EXEC_C" "$HANDOFF_C" "$PTY_C" "$CAP_PROBE"; do
 done
 if [ "$_eol_ok" = 1 ]; then ok "veil sources end with a newline"; else bad "veil sources end with a newline" "missing trailing LF"; fi
 _gui_text_ok=1
-for f in "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$DESKTOP"; do
+for f in "$UI_LAUNCH" "$UI_BACKEND" "$UI_MAIN" "$UI_VIEW" "$UI_APPLICATIONS" "$DESKTOP"; do
     [ "$(tail -c 1 -- "$f" | wc -l | tr -d ' ')" = 1 ] || _gui_text_ok=0
     LC_ALL=C grep -q '[^ -~]' "$f" 2>/dev/null && _gui_text_ok=0
 done
@@ -198,10 +199,12 @@ if [ -n "$_bc" ]; then
         'install -m 0644 "$ROOT/veil/ui/backend.py" "$TGT/usr/lib/copper/veil/ui/backend.py"' \
         'install -m 0644 "$ROOT/veil/ui/main.py" "$TGT/usr/lib/copper/veil/ui/main.py"' \
         'install -m 0644 "$ROOT/veil/ui/view.py" "$TGT/usr/lib/copper/veil/ui/view.py"' \
+        'install -m 0644 "$ROOT/veil/ui/applications.py" "$TGT/usr/lib/copper/veil/ui/applications.py"' \
         '[ -x "$TGT/usr/bin/copper-veil-ui" ]' \
         '[ -r "$TGT/usr/lib/copper/veil/ui/backend.py" ]' \
         '[ -r "$TGT/usr/lib/copper/veil/ui/main.py" ]' \
-        '[ -r "$TGT/usr/lib/copper/veil/ui/view.py" ]'
+        '[ -r "$TGT/usr/lib/copper/veil/ui/view.py" ]' \
+        '[ -r "$TGT/usr/lib/copper/veil/ui/applications.py" ]'
     req "build_copper skips rebuild only when the CLI, helpers, GUI launcher and modules are present" "$CAP/build_copper.txt" \
         '&& [ -x "$TGT/usr/bin/copper-veil" ] \' \
         '&& [ -x "$TGT/usr/bin/copper-veil-ui" ] \' \
@@ -217,13 +220,13 @@ if [ -n "$_bc" ]; then
         ok "build_copper never grants setuid/setgid to veil artefacts"
     fi
     _ok=1
-    for pat in '"$ROOT/veil/copper-veil"' '"$ROOT/veil/copper-veil-exec.c"' '"$ROOT/veil/copper-veil-handoff.c"' '"$ROOT/veil/copper-veil-pty.c"' '"$ROOT/veil/copper-veil-capabilities"' '"$ROOT/veil/copper-veil-ui"' '"$ROOT/veil/ui/backend.py"' '"$ROOT/veil/ui/main.py"' '"$ROOT/veil/ui/view.py"'; do
+    for pat in '"$ROOT/veil/copper-veil"' '"$ROOT/veil/copper-veil-exec.c"' '"$ROOT/veil/copper-veil-handoff.c"' '"$ROOT/veil/copper-veil-pty.c"' '"$ROOT/veil/copper-veil-capabilities"' '"$ROOT/veil/copper-veil-ui"' '"$ROOT/veil/ui/backend.py"' '"$ROOT/veil/ui/main.py"' '"$ROOT/veil/ui/view.py"' '"$ROOT/veil/ui/applications.py"'; do
         [ "$(printf '%s\n' "$_bc" | grep -cF -- "$pat")" -ge 2 ] || _ok=0
     done
     if [ "$_ok" = 1 ]; then
-        ok "build_copper skip-guard and stamp_set hash all nine veil inputs"
+        ok "build_copper skip-guard and stamp_set hash all ten veil inputs"
     else
-        bad "build_copper skip-guard and stamp_set hash all nine veil inputs" "input list mismatch"
+        bad "build_copper skip-guard and stamp_set hash all ten veil inputs" "input list mismatch"
     fi
     req "build_copper presence loop covers CLI, helpers, GUI launcher and UI modules" "$CAP/build_copper.txt" \
         'usr/bin/copper-veil usr/bin/copper-veil-ui \' \
@@ -233,7 +236,8 @@ if [ -n "$_bc" ]; then
         'usr/lib/copper/veil/copper-veil-capabilities; do' \
         'for f in usr/lib/copper/veil/ui/backend.py \' \
         'usr/lib/copper/veil/ui/main.py \' \
-        'usr/lib/copper/veil/ui/view.py; do' \
+        'usr/lib/copper/veil/ui/view.py \' \
+        'usr/lib/copper/veil/ui/applications.py; do' \
         'if [ ! -r "$TGT/$f" ]; then'
 else
     bad "build_copper function found in build.sh" "extraction returned nothing"

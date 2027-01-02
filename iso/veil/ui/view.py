@@ -17,6 +17,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango
 
 import backend
+import applications
 
 APP_TITLE = "Copper Veil"
 ROWS_DEFAULT = 200
@@ -164,6 +165,9 @@ class App:
             self._build_overview(), Gtk.Label(label="Overview")
         )
         self.notebook.append_page(
+            self._build_applications(), Gtk.Label(label="Applications")
+        )
+        self.notebook.append_page(
             self._build_domains(), Gtk.Label(label="Domains")
         )
         self.notebook.append_page(
@@ -256,6 +260,96 @@ class App:
         )
         box.pack_start(note, False, False, 0)
         return box
+
+    def _build_applications(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(12)
+        intro = _wrap_label(
+            "Discover installed desktop applications and inspect a selected "
+            "ELF binary, AppImage or script. Discovery is read-only: this "
+            "screen never executes an application or weakens the current "
+            "Veil isolation policy. Launching is intentionally unavailable "
+            "until secure staging and the Wayland session bridge are ready."
+        )
+        box.pack_start(intro, False, False, 0)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.app_scan_button = _button(
+            "Scan installed applications", self._on_scan_apps
+        )
+        self.app_inspect_button = _button(
+            "Inspect executable...", self._on_inspect_app
+        )
+        actions.pack_start(self.app_scan_button, False, False, 0)
+        actions.pack_start(self.app_inspect_button, False, False, 0)
+        box.pack_start(actions, False, False, 0)
+        self.app_store, self.app_view = _make_tree(
+            ("Application", "Type", "Executable", "Desktop entry")
+        )
+        self.app_view.get_selection().connect("changed", self._on_app_selected)
+        box.pack_start(_wrap_scroll(self.app_view, 260), True, True, 0)
+        self.app_detail = _wrap_label("No application selected.", selectable=True)
+        detail_frame = _frame("Selection details")
+        detail_frame.add(self.app_detail)
+        box.pack_start(detail_frame, False, False, 0)
+        self.app_status = _wrap_label(
+            "Application discovery has not run.", selectable=True
+        )
+        box.pack_start(self.app_status, False, False, 0)
+        return box
+
+    def _on_app_selected(self, selection):
+        model, treeiter = selection.get_selected()
+        if treeiter is None:
+            self.app_detail.set_text("No application selected.")
+            return
+        name, kind, executable, source = model[treeiter]
+        self.app_detail.set_text(
+            "Name: %s\nType: %s\nExecutable: %s\nDesktop entry: %s\n"
+            "Inspection only; this application has not been executed."
+            % (name, kind, executable, source or "not applicable")
+        )
+
+    def _on_scan_apps(self):
+        self.app_store.clear()
+        try:
+            found = applications.discover_desktop_entries()
+        except applications.ApplicationError as exc:
+            self.app_status.set_text("Discovery failed: %s" % exc)
+            return
+        for app in found:
+            self.app_store.append([app.name, app.kind, app.path, app.source])
+        self.app_status.set_text(
+            "Found %d visible application(s). No application was started." % len(found)
+        )
+
+    def _on_inspect_app(self):
+        dialog = Gtk.FileChooserDialog(
+            title="Inspect an application",
+            parent=self.window,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dialog.add_buttons(
+            "Cancel", Gtk.ResponseType.CANCEL,
+            "Inspect", Gtk.ResponseType.OK,
+        )
+        response = dialog.run()
+        path = dialog.get_filename() if response == Gtk.ResponseType.OK else None
+        dialog.destroy()
+        if not path:
+            return
+        try:
+            app = applications.inspect_executable(path)
+        except applications.ApplicationError as exc:
+            self.app_detail.set_text("Rejected: %s" % exc)
+            self.app_status.set_text("Inspection rejected the selected file.")
+            return
+        self.app_store.append([app.name, app.kind, app.path, app.source])
+        self.app_detail.set_text(
+            "Name: %s\nType: %s\nPath: %s\nArguments: %r\n"
+            "Inspection only; this file has not been executed." %
+            (app.name, app.kind, app.path, app.argv)
+        )
+        self.app_status.set_text("Application metadata validated successfully.")
 
     def _build_domains(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)

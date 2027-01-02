@@ -1240,6 +1240,7 @@ build_copper() {
      && [ -r "$TGT/usr/lib/copper/veil/ui/backend.py" ] \
      && [ -r "$TGT/usr/lib/copper/veil/ui/main.py" ] \
      && [ -r "$TGT/usr/lib/copper/veil/ui/view.py" ] \
+     && [ -r "$TGT/usr/lib/copper/veil/ui/applications.py" ] \
      && stamped_skip "$WORK/copper.stamp" "$SELF" \
         "$ROOT/firstboot/copper-firstboot.c" \
         "$ROOT/startxfce.sh" "$ROOT/startniri.sh" \
@@ -1249,7 +1250,8 @@ build_copper() {
         "$ROOT/veil/copper-veil-handoff.c" "$ROOT/veil/copper-veil-pty.c" \
         "$ROOT/veil/copper-veil-capabilities" \
         "$ROOT/veil/copper-veil-ui" "$ROOT/veil/ui/backend.py" \
-        "$ROOT/veil/ui/main.py" "$ROOT/veil/ui/view.py"
+        "$ROOT/veil/ui/main.py" "$ROOT/veil/ui/view.py" \
+        "$ROOT/veil/ui/applications.py"
   then
     echo "copper: already built, skipping"; return
   fi
@@ -1288,6 +1290,7 @@ build_copper() {
   install -m 0644 "$ROOT/veil/ui/backend.py" "$TGT/usr/lib/copper/veil/ui/backend.py"
   install -m 0644 "$ROOT/veil/ui/main.py" "$TGT/usr/lib/copper/veil/ui/main.py"
   install -m 0644 "$ROOT/veil/ui/view.py" "$TGT/usr/lib/copper/veil/ui/view.py"
+  install -m 0644 "$ROOT/veil/ui/applications.py" "$TGT/usr/lib/copper/veil/ui/applications.py"
 
   # The XFCE launcher. It ships now, before XFCE does, because what it is for
   # today is failing informatively: it names the missing piece and returns a
@@ -1328,7 +1331,8 @@ build_copper() {
   done
   for f in usr/lib/copper/veil/ui/backend.py \
            usr/lib/copper/veil/ui/main.py \
-           usr/lib/copper/veil/ui/view.py; do
+           usr/lib/copper/veil/ui/view.py \
+           usr/lib/copper/veil/ui/applications.py; do
     if [ ! -r "$TGT/$f" ]; then
       echo "copper: $f is missing from the staged rootfs" >&2
       exit 1
