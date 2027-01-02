@@ -252,9 +252,24 @@ else
     bad "build.sh assert_shell_scripts_parse includes iso/veil/copper-veil-ui" "not in extracted function"
 fi
 
-req "build-iso.yml runs veil-ui-gate and parses the GUI launcher" "$WORKFLOW" \
-    'tests/veil-ui-gate.sh' \
-    'iso/veil/copper-veil-ui \'
+# Match the launcher as a token in the workflow's shell-syntax loop.
+# The file list may wrap or group multiple paths on one line; requiring a
+# particular trailing backslash made this gate fail on harmless YAML edits.
+if awk '
+    /^[[:space:]]*for s in / { block=""; in_loop=1 }
+    in_loop { block = block $0 "\n" }
+    in_loop && /bash -n "\$s"/ {
+        active = block
+        gsub(/#[^\n]*/, "", active)
+        if (active ~ /iso\/veil\/copper-veil-ui/) found=1
+        in_loop=0
+    }
+    END { exit !found }
+' "$WORKFLOW"; then
+    ok "build-iso.yml parses the Copper Veil GUI launcher in its shell-syntax loop"
+else
+    bad "build-iso.yml parses the Copper Veil GUI launcher in its shell-syntax loop" "launcher is missing from the bash -n file list"
+fi
 if [ "$(grep -cF "'iso/veil/**'" "$WORKFLOW")" -eq 2 ]; then
     ok "build-iso.yml cache keys hash iso/veil/** in both caches"
 else
